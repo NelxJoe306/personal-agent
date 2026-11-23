@@ -73,3 +73,20 @@ async def test_runtime_persists_and_resumes_across_restarts(tmp_path: Path) -> N
         assert stats_after.message_count == 4
     finally:
         await rt2.aclose()
+
+
+@pytest.mark.asyncio
+async def test_runtime_syncs_api_resolved_model_into_identity(tmp_path: Path) -> None:
+    paths = AgentPaths(home=tmp_path / "pa-home")
+    provider = ScriptedProvider(
+        [AssistantMessage.text("我是 DeepSeek。", model="deepseek-chat-2026")]
+    )
+    rt = AgentRuntime(cwd=tmp_path, paths=paths, provider=provider, model="group/daily")
+    try:
+        assert "Configured Model: group/daily" in rt.effective_system_prompt()
+        await rt.prompt("你是哪个模型？")
+        assert rt.resolved_model_name == "deepseek-chat-2026"
+        assert "Active Model (API): deepseek-chat-2026" in rt.effective_system_prompt()
+        assert rt.get_stats().resolved_model == "deepseek-chat-2026"
+    finally:
+        await rt.aclose()

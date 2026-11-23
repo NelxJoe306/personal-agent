@@ -6,13 +6,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from pi_python import Agent, Event, Message, RunLimits, SystemMessage, TextContent
+from pi_python import Agent, AssistantMessage, Event, Message, RunLimits, SystemMessage, TextContent
 
 from .config import (
     AppConfig,
     ModelProfile,
     ThinkingLevel,
     build_provider_and_model,
+    fetch_api_models,
     load_config,
     save_config,
 )
@@ -34,6 +35,7 @@ class SessionStats:
     cwd: str
     provider: str
     model: str
+    resolved_model: str
     thinking_level: str
     message_count: int
     estimated_tokens: int
@@ -85,6 +87,7 @@ class AgentRuntime:
         self._provider: Any | None = provider
         self._owns_provider: bool = provider is None
         self._model: Any | None = model
+        self._resolved_model: str = ""
         self._thinking_level: ThinkingLevel = "off"
         self._agent: Agent | None = None
         self._listeners: list[Callable[[Event], Any]] = []
@@ -97,6 +100,7 @@ class AgentRuntime:
                 prov, mdl = build_provider_and_model(self.config.active)
                 self._provider = prov
                 self._model = mdl
+                self._resolved_model = self.config.active.resolved_model or self.config.active.model
                 self._thinking_level = self.config.active.thinking_level
                 self._owns_provider = True
             except Exception:
@@ -145,21 +149,52 @@ class AgentRuntime:
         return ""
 
     @property
+    def resolved_model_name(self) -> str:
+        return self._resolved_model or self.active_model_name
+
+    @property
     def active_label(self) -> str:
         if self.config.active is not None:
             profile_tag = f"[{self.config.active_profile}] " if self.config.active_profile else ""
+            resolved = self.resolved_model_name
+            model_part = (
+                f"{self.config.active.model} -> {resolved}"
+                if resolved and resolved != self.config.active.model
+                else self.config.active.model
+            )
             think_tag = (
                 f" ({self.config.active.thinking_level})"
                 if self.config.active.thinking_level != "off"
                 else ""
             )
-            return f"{profile_tag}{self.config.active.provider}/{self.config.active.model}{think_tag}"
+            return f"{profile_tag}{self.config.active.provider}/{model_part}{think_tag}"
         if self._agent is not None:
-            return f"injected/{self.active_model_name or 'mock'}"
+            return f"injected/{self.resolved_model_name or 'mock'}"
         return "未配置 (按 F2 或输入 /setup)"
 
     def effective_system_prompt(self) -> str:
-        return f"{self.system_prompt}\nWorkspace: {self.cwd}"
+        provider = self.active_provider_name or "unconfigured"
+        configured = self.active_model_name or "unconfigured"
+        resolved = self.resolved_model_name or configured
+        return (
+            f"{self.system_prompt}\n\n"
+            f"Runtime Identity:\n"
+            f"- Workspace: {self.cwd}\n"
+            f"- Provider: {provider}\n"
+            f"- Configured Model: {configured}\n"
+            f"- Active Model (API): {resolved}\n"
+            f"- Thinking Level: {self._thinking_level}"
+        )
+
+    async def fetch_available_models(self, profile: ModelProfile | None = None) -> list[str]:
+        target = profile or self.config.active
+        if target is None:
+            raise RuntimeError("尚未配置模型 Profile，请先打开 /setup。")
+        return await fetch_api_models(
+            target.provider,
+            base_url=target.base_url,
+            api_key=target.api_key,
+        )
 
     def list_tools(self) -> list[tuple[str, str]]:
         result: list[tuple[str, str]] = []
@@ -211,6 +246,7 @@ class AgentRuntime:
 
         self._provider = prov
         self._model = mdl
+        self._resolved_model = profile.resolved_model or profile.model
         self._thinking_level = profile.thinking_level
         self._owns_provider = True
         self._build_agent(
@@ -298,6 +334,7 @@ class AgentRuntime:
             cwd=str(self.cwd),
             provider=self.active_provider_name or "(未配置)",
             model=self.active_model_name or "(未配置)",
+            resolved_model=self.resolved_model_name or "(未配置)",
             thinking_level=self._thinking_level,
             message_count=len(messages),
             estimated_tokens=_estimate_messages_tokens(messages),
@@ -317,12 +354,29 @@ class AgentRuntime:
         self._total_duration_ms += elapsed_ms
 
         new_messages = list(getattr(result, "messages", None) or [])
+        self._sync_resolved_model_from_messages(new_messages)
         if new_messages:
             self.store.append_messages(self.session.id, new_messages)
             refreshed = self.store.get_session(self.session.id)
             if refreshed is not None:
                 self.session = refreshed
         return result
+
+    def _sync_resolved_model_from_messages(self, messages: list[Message]) -> None:
+        for msg in reversed(messages):
+            if isinstance(msg, AssistantMessage):
+                reported = str(getattr(msg, "model", "") or "").strip()
+                if reported and reported != "mock" and reported != self._resolved_model:
+                    self._resolved_model = reported
+                    if self.config.active is not None:
+                        self.config.active.resolved_model = reported
+                        save_config(self.config, self.paths)
+                    self.store.update_session_model(
+                        self.session.id,
+                        provider=self.active_provider_name,
+                        model=reported,
+                    )
+                break
 
     def abort(self) -> None:
         if self._agent is not None:

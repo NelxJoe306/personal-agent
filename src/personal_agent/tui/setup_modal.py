@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from textual import work
 from textual.app import ComposeResult
 from textual.containers import Horizontal, Vertical
 from textual.screen import ModalScreen
@@ -12,6 +13,7 @@ from ..config import (
     ProviderKind,
     ThinkingLevel,
     detect_magpie_base_url,
+    fetch_api_models,
 )
 
 PROVIDER_OPTIONS: list[tuple[str, ProviderKind]] = [
@@ -75,6 +77,26 @@ class SetupModal(ModalScreen[tuple[str, ModelProfile] | None]):
         margin-top: 1;
         height: auto;
     }
+    #model-row {
+        height: auto;
+    }
+    #model-input {
+        width: 1fr;
+    }
+    #fetch-models-btn {
+        margin-left: 1;
+        min-width: 16;
+        background: #141922;
+        color: #a7f3f0;
+        border: tall #2d3748;
+    }
+    #fetched-models-select {
+        display: none;
+        margin-top: 1;
+    }
+    #fetched-models-select.visible {
+        display: block;
+    }
     #setup-actions {
         margin-top: 1;
         height: auto;
@@ -122,8 +144,11 @@ class SetupModal(ModalScreen[tuple[str, ModelProfile] | None]):
             yield Input(value=self._profile_name, placeholder="例如 magpie / deepseek / claude", id="name-input")
             yield Label("Provider 类型", classes="field-label")
             yield Select(PROVIDER_OPTIONS, value=self._current.provider, id="provider-select", allow_blank=False)
-            yield Label("Model ID（Magpie 填 provider/model 或 group/<id>）", classes="field-label")
-            yield Input(value=self._current.model, placeholder="deepseek/deepseek-chat", id="model-input")
+            yield Label("Model ID（可直接输入，或点击右侧从 API 实时拉取）", classes="field-label")
+            with Horizontal(id="model-row"):
+                yield Input(value=self._current.model, placeholder="deepseek/deepseek-chat", id="model-input")
+                yield Button("拉取 API 模型", id="fetch-models-btn")
+            yield Select([], prompt="选择从 API 拉取到的模型...", id="fetched-models-select", allow_blank=True)
             yield Label("Base URL（留空使用默认或自动探测 Magpie 网关）", classes="field-label")
             yield Input(value=self._current.base_url, placeholder="http://127.0.0.1:3425/v1", id="baseurl-input")
             yield Label("API Key（Magpie 默认可留空；其他 Provider 留空读环境变量）", classes="field-label")
@@ -136,6 +161,9 @@ class SetupModal(ModalScreen[tuple[str, ModelProfile] | None]):
                 yield Button("保存并启用", id="save-btn")
 
     def on_select_changed(self, event: Select.Changed) -> None:
+        if event.select.id == "fetched-models-select" and isinstance(event.value, str) and event.value:
+            self.query_one("#model-input", Input).value = event.value
+            return
         if event.select.id != "provider-select" or not isinstance(event.value, str):
             return
         kind = event.value
@@ -163,8 +191,38 @@ class SetupModal(ModalScreen[tuple[str, ModelProfile] | None]):
         if event.button.id == "cancel-btn":
             self.dismiss(None)
             return
+        if event.button.id == "fetch-models-btn":
+            self._fetch_models_worker()
+            return
         if event.button.id == "save-btn":
             self._submit()
+
+    @work(exclusive=True)
+    async def _fetch_models_worker(self) -> None:
+        error_box = self.query_one("#setup-error", Static)
+        provider_val = self.query_one("#provider-select", Select).value
+        base_url = self.query_one("#baseurl-input", Input).value.strip()
+        api_key = self.query_one("#apikey-input", Input).value.strip()
+        if not isinstance(provider_val, str) or provider_val not in PROVIDER_DEFAULTS:
+            error_box.update("请先选择 Provider 类型。")
+            return
+        error_box.update("[#a7f3f0]正在从 API 拉取模型列表...[/]")
+        try:
+            models = await fetch_api_models(
+                provider_val,  # type: ignore[arg-type]
+                base_url=base_url,
+                api_key=api_key,
+            )
+        except Exception as exc:
+            error_box.update(f"拉取模型失败：{exc}")
+            return
+        if not models:
+            error_box.update("API 返回了空的模型列表。")
+            return
+        select = self.query_one("#fetched-models-select", Select)
+        select.set_options([(m, m) for m in models])
+        select.add_class("visible")
+        error_box.update(f"[#9cffb1]✔ 已从 API 获取 {len(models)} 个模型，请在下方下拉框选择。[/]")
 
     def on_input_submitted(self, _event: Input.Submitted) -> None:
         self._submit()

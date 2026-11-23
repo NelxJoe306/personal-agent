@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import httpx
 import pytest
 
 from personal_agent.config import (
@@ -10,6 +11,7 @@ from personal_agent.config import (
     ModelProfile,
     build_provider_and_model,
     detect_magpie_base_url,
+    fetch_api_models,
     load_config,
     save_config,
 )
@@ -87,3 +89,29 @@ def test_magpie_env_detection_and_provider_build(monkeypatch: pytest.MonkeyPatch
     provider, model = build_provider_and_model(profile)
     assert getattr(model, "id", "") == "deepseek/deepseek-chat"
     assert provider is not None
+
+
+@pytest.mark.asyncio
+async def test_fetch_api_models_openai_and_anthropic() -> None:
+    seen_requests: list[tuple[str, str | None, str | None]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_requests.append(
+            (str(request.url), request.headers.get("authorization"), request.headers.get("x-api-key"))
+        )
+        if "anthropic.com" in str(request.url):
+            return httpx.Response(200, json={"data": [{"id": "claude-sonnet-4-5"}, {"id": "claude-opus-4-5"}]})
+        return httpx.Response(
+            200,
+            json={"data": [{"id": "deepseek/deepseek-chat"}, {"id": "group/daily"}, {"id": "deepseek/deepseek-chat"}]},
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        magpie_models = await fetch_api_models("magpie", "http://127.0.0.1:3425/v1", "magpie", client=client)
+        assert magpie_models == ["deepseek/deepseek-chat", "group/daily"]
+
+        claude_models = await fetch_api_models("anthropic", "https://api.anthropic.com", "sk-ant-test", client=client)
+        assert claude_models == ["claude-sonnet-4-5", "claude-opus-4-5"]
+
+    assert seen_requests[0] == ("http://127.0.0.1:3425/v1/models", "Bearer magpie", None)
+    assert seen_requests[1] == ("https://api.anthropic.com/v1/models", None, "sk-ant-test")

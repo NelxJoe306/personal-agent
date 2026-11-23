@@ -140,15 +140,34 @@ def create_default_command_registry() -> CommandRegistry:
 
     async def _session(runtime: AgentRuntime, _args: str) -> CommandResult:
         stats = runtime.get_stats()
+        resolved_note = (
+            f"  (API 返回: {stats.resolved_model})"
+            if stats.resolved_model and stats.resolved_model != stats.model
+            else ""
+        )
         lines = [
             f"[#667085]session[/]   [#a7f3f0]{stats.session_id}[/]  ({stats.title})",
-            f"[#667085]model[/]     [#9cffb1]{stats.provider}/{stats.model}[/]  thinking={stats.thinking_level}",
+            f"[#667085]model[/]     [#9cffb1]{stats.provider}/{stats.model}[/]{resolved_note}  thinking={stats.thinking_level}",
             f"[#667085]messages[/]  {stats.message_count} 条  ·  估算 ~{stats.estimated_tokens} tokens",
             f"[#667085]calls[/]     {stats.model_calls} 次  ·  累计耗时 {stats.total_duration_ms} ms",
             f"[#667085]cwd[/]       {stats.cwd}",
             f"[#667085]db[/]        {stats.database_path}",
             f"[#667085]config[/]    {stats.config_path}",
         ]
+        return CommandResult(output="\n".join(lines))
+
+    async def _models(runtime: AgentRuntime, _args: str) -> CommandResult:
+        try:
+            models = await runtime.fetch_available_models()
+        except Exception as exc:
+            return CommandResult(output=f"从 API 拉取模型列表失败：{exc}", is_error=True)
+        if not models:
+            return CommandResult(output="API 返回了空的模型列表。")
+        preview = models[:30]
+        lines = [f"[bold #a7f3f0]API 可用模型（共 {len(models)} 个）[/]"]
+        lines.extend(f"  [#9cffb1]•[/] {m}" for m in preview)
+        if len(models) > len(preview):
+            lines.append(f"  [#667085]... 其余 {len(models) - len(preview)} 个可在 /setup 中拉取查看[/]")
         return CommandResult(output="\n".join(lines))
 
     async def _tools(runtime: AgentRuntime, _args: str) -> CommandResult:
@@ -185,6 +204,7 @@ def create_default_command_registry() -> CommandRegistry:
 
     registry.register(SlashCommand("setup", "/setup", "新增或编辑模型 Profile（含 Magpie 网关）", _setup, aliases=("config",)))
     registry.register(SlashCommand("model", "/model [name] [thinking]", "切换已保存的模型 Profile 与推理强度", _model))
+    registry.register(SlashCommand("models", "/models", "从当前 Provider API 实时拉取可用模型列表", _models))
     registry.register(SlashCommand("new", "/new [title]", "新建持久化会话并清空当前视图", _new))
     registry.register(SlashCommand("resume", "/resume [session_id]", "浏览并恢复 SQLite 中的历史会话", _resume))
     registry.register(SlashCommand("name", "/name <title>", "重命名当前会话", _name))

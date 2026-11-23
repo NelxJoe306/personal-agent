@@ -7,6 +7,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
+import httpx
 from pi_python.providers import (
     AnthropicProvider,
     DeepSeekProvider,
@@ -78,6 +79,7 @@ class ModelProfile:
     thinking_level: ThinkingLevel = "off"
     context_window: int = 128_000
     max_tokens: int = 8_192
+    resolved_model: str = ""
 
     def effective_api_key(self) -> str:
         if self.api_key.strip():
@@ -153,6 +155,7 @@ def _parse_profile(raw: dict[str, Any]) -> ModelProfile:
         thinking_level=thinking,  # type: ignore[arg-type]
         context_window=int(raw.get("context_window", 128_000)),
         max_tokens=int(raw.get("max_tokens", 8_192)),
+        resolved_model=str(raw.get("resolved_model", "")).strip(),
     )
 
 
@@ -265,3 +268,69 @@ def build_provider_and_model(profile: ModelProfile) -> tuple[Any, Any]:
         return provider, model_id
 
     raise ValueError(f"Unsupported provider: {profile.provider}")
+
+
+async def fetch_api_models(
+    provider: ProviderKind,
+    base_url: str = "",
+    api_key: str = "",
+    *,
+    timeout_seconds: float = 10.0,
+    client: httpx.AsyncClient | None = None,
+) -> list[str]:
+    """Query the provider's live /models endpoint to retrieve exact model IDs."""
+    resolved_base = base_url.strip().rstrip("/")
+    if not resolved_base:
+        resolved_base = (
+            detect_magpie_base_url()
+            if provider == "magpie"
+            else str(PROVIDER_DEFAULTS[provider]["base_url"])
+        ).rstrip("/")
+
+    effective_key = api_key.strip()
+    if not effective_key:
+        env_var = PROVIDER_DEFAULTS[provider]["env_var"]
+        effective_key = os.environ.get(env_var, "").strip()
+        if not effective_key and provider == "magpie":
+            effective_key = "magpie"
+
+    headers: dict[str, str] = {"Accept": "application/json"}
+    if provider == "anthropic":
+        url = resolved_base if resolved_base.endswith("/models") else (
+            f"{resolved_base}/models" if resolved_base.endswith("/v1") else f"{resolved_base}/v1/models"
+        )
+        if effective_key:
+            headers["x-api-key"] = effective_key
+        headers["anthropic-version"] = "2023-06-01"
+    else:
+        if resolved_base.endswith("/models"):
+            url = resolved_base
+        elif resolved_base.endswith("/v1") or provider == "openai-compatible":
+            url = f"{resolved_base}/models"
+        else:
+            url = f"{resolved_base}/v1/models"
+        if effective_key:
+            headers["Authorization"] = f"Bearer {effective_key}"
+
+    owns_client = client is None
+    http = client or httpx.AsyncClient(timeout=timeout_seconds)
+    try:
+        response = await http.get(url, headers=headers)
+        response.raise_for_status()
+        payload = response.json()
+    finally:
+        if owns_client:
+            await http.aclose()
+
+    items = payload.get("data") if isinstance(payload, dict) else payload
+    if not isinstance(items, list):
+        return []
+
+    seen: set[str] = set()
+    models: list[str] = []
+    for item in items:
+        model_id = str(item.get("id", "")).strip() if isinstance(item, dict) else str(item).strip()
+        if model_id and model_id not in seen:
+            seen.add(model_id)
+            models.append(model_id)
+    return models
