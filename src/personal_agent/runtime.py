@@ -1,13 +1,37 @@
 from __future__ import annotations
 
+import time
 from collections.abc import Callable
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
-from pi_python import Agent, Event, RunLimits
+from pi_python import (
+    Agent,
+    AssistantMessage,
+    Event,
+    Hooks,
+    Message,
+    RunLimits,
+    SystemMessage,
+    TextContent,
+)
 
-from .config import AppConfig, ModelProfile, build_provider_and_model, load_config, save_config
+from .config import (
+    PROVIDER_DEFAULTS,
+    AppConfig,
+    ModelProfile,
+    ThinkingLevel,
+    build_provider_and_model,
+    fetch_api_models,
+    load_config,
+    save_config,
+    validate_thinking_level,
+)
 from .paths import AgentPaths
+from .storage import SQLiteSessionStore, SessionRecord
 from .tools import create_coding_tools
 
 DEFAULT_SYSTEM_PROMPT = (
@@ -17,8 +41,48 @@ DEFAULT_SYSTEM_PROMPT = (
 )
 
 
+def _utc_now() -> str:
+    return datetime.now(UTC).isoformat(timespec="seconds")
+
+
+@dataclass(frozen=True, slots=True)
+class SessionStats:
+    session_id: str
+    title: str
+    cwd: str
+    provider: str
+    model: str
+    resolved_model: str
+    thinking_level: str
+    message_count: int
+    estimated_tokens: int
+    model_calls: int
+    total_duration_ms: int
+    config_path: str
+    database_path: str
+
+
+def _estimate_messages_tokens(messages: list[Message]) -> int:
+    total_chars = 0
+    for msg in messages:
+        content = getattr(msg, "content", None)
+        if isinstance(content, str):
+            total_chars += len(content)
+        elif isinstance(content, list):
+            for block in content:
+                if isinstance(block, TextContent):
+                    total_chars += len(block.text)
+                elif hasattr(block, "text") and isinstance(block.text, str):
+                    total_chars += len(block.text)
+                else:
+                    total_chars += len(str(block))
+        else:
+            total_chars += len(str(content or ""))
+    return max(0, round(total_chars / 3.5))
+
+
 class AgentRuntime:
-    """Thin wrapper around pi_python.Agent keeping TUI decoupled from core execution."""
+    """Headless wrapper around pi_python.Agent + SQLite ledger + multi-profile config."""
 
     def __init__(
         self,
@@ -28,88 +92,474 @@ class AgentRuntime:
         provider: Any | None = None,
         model: Any | None = None,
         system_prompt: str = DEFAULT_SYSTEM_PROMPT,
+        session_id: str | None = None,
     ) -> None:
         self.cwd = cwd.resolve()
         self.paths = paths or AgentPaths()
         self.system_prompt = system_prompt
         self.config: AppConfig = load_config(self.paths)
+        self.store = SQLiteSessionStore(self.paths.database_path)
+        self._tools = create_coding_tools(self.cwd)
+
+        self._injected_provider: Any | None = provider
         self._provider: Any | None = provider
         self._owns_provider: bool = provider is None
         self._model: Any | None = model
+        self._resolved_model: str = ""
+        self._thinking_level: ThinkingLevel = "off"
         self._agent: Agent | None = None
         self._listeners: list[Callable[[Event], Any]] = []
         self._unsubscribes: list[Callable[[], None]] = []
+        self._model_calls = 0
+        self._total_duration_ms = 0
+        self._session_persisted = False
+
+        if self._provider is None and self.config.active is not None:
+            self._activate_from_profile(self.config.active)
+
+        existing = self.store.get_session(session_id) if session_id else None
+        if existing is not None:
+            self.session = existing
+            self._session_persisted = True
+            self._restore_model_for_session(existing)
+            initial_messages = self.store.load_messages(existing.id)
+        else:
+            self.session = self._make_ephemeral_session(session_id=session_id)
+            initial_messages = []
 
         if self._provider is not None:
-            self._build_agent(self._provider, self._model or "mock")
-        elif self.config.active is not None:
-            try:
-                prov, mdl = build_provider_and_model(self.config.active)
-                self._provider = prov
-                self._model = mdl
-                self._owns_provider = True
-                self._build_agent(prov, mdl)
-            except Exception:
-                # Leave unconfigured so TUI can prompt user to open /setup cleanly.
-                self._provider = None
-                self._agent = None
+            self._build_agent(
+                self._provider,
+                self._model or "mock",
+                thinking_level=self._thinking_level,
+                messages=initial_messages,
+            )
+
+    def _make_ephemeral_session(self, *, title: str = "", session_id: str | None = None) -> SessionRecord:
+        now = _utc_now()
+        return SessionRecord(
+            id=session_id or f"ses_{uuid4().hex[:12]}",
+            title=title.strip(),
+            cwd=str(self.cwd),
+            profile_name=self.config.active_profile or "",
+            provider=self.active_provider_name,
+            model=self.active_model_name,
+            resolved_model=self._resolved_model,
+            created_at=now,
+            updated_at=now,
+            message_count=0,
+        )
+
+    def _ensure_session_persisted(self) -> None:
+        if self._session_persisted:
+            return
+        existing = self.store.get_session(self.session.id)
+        if existing is None:
+            self.session = self.store.create_session(
+                self.cwd,
+                title=self.session.title,
+                profile_name=self.config.active_profile or self.session.profile_name,
+                provider=self.active_provider_name,
+                model=self.active_model_name,
+                resolved_model=self._resolved_model,
+                session_id=self.session.id,
+            )
+        self._session_persisted = True
+
+    def _activate_from_profile(self, profile: ModelProfile) -> bool:
+        try:
+            prov, mdl = build_provider_and_model(profile)
+            self._provider = prov
+            self._model = mdl
+            self._resolved_model = profile.resolved_model or profile.model
+            self._thinking_level = validate_thinking_level(profile.thinking_level)
+            self._owns_provider = True
+            return True
+        except Exception:
+            self._provider = None
+            self._model = None
+            return False
+
+    def _find_matching_profile_name(self, record: SessionRecord) -> str | None:
+        if record.profile_name and record.profile_name in self.config.profiles:
+            prof = self.config.profiles[record.profile_name]
+            if not record.model or prof.model == record.model:
+                return record.profile_name
+        if record.model:
+            for name, prof in self.config.profiles.items():
+                if prof.model == record.model and (
+                    not record.provider or prof.provider == record.provider
+                ):
+                    return name
+            for name, prof in self.config.profiles.items():
+                if prof.model == record.model:
+                    return name
+        if record.profile_name and record.profile_name in self.config.profiles:
+            return record.profile_name
+        return None
+
+    def _restore_model_for_session(self, record: SessionRecord) -> None:
+        matched_name = self._find_matching_profile_name(record)
+        if matched_name is not None:
+            profile = self.config.select_profile(matched_name)
+            save_config(self.config, self.paths)
+            if self._injected_provider is not None:
+                self._provider = self._injected_provider
+                self._owns_provider = False
+                self._model = profile.model
+                self._thinking_level = validate_thinking_level(profile.thinking_level)
+            else:
+                self._activate_from_profile(profile)
+            self._resolved_model = record.resolved_model or profile.resolved_model or profile.model
+            return
+
+        if record.provider == "injected" or self._injected_provider is not None:
+            self.config.active_profile = None
+            if self._injected_provider is not None:
+                self._provider = self._injected_provider
+                self._owns_provider = False
+            if record.model:
+                self._model = record.model
+            self._resolved_model = record.resolved_model or (record.model if record.model else "")
+            return
+
+        if record.provider in PROVIDER_DEFAULTS and record.model:
+            adhoc = ModelProfile(
+                provider=record.provider,  # type: ignore[arg-type]
+                model=record.model,
+                resolved_model=record.resolved_model,
+            )
+            self._activate_from_profile(adhoc)
 
     @property
     def is_ready(self) -> bool:
         return self._agent is not None
 
     @property
+    def active_provider_name(self) -> str:
+        if self.config.active is not None:
+            return self.config.active.provider
+        if self._provider is not None:
+            return "injected"
+        return ""
+
+    @property
+    def active_model_name(self) -> str:
+        if self.config.active is not None:
+            return self.config.active.model
+        if self._model is not None:
+            return str(getattr(self._model, "id", self._model))
+        return ""
+
+    @property
+    def resolved_model_name(self) -> str:
+        return self._resolved_model or self.active_model_name
+
+    @property
     def active_label(self) -> str:
         if self.config.active is not None:
-            return f"{self.config.active.provider} / {self.config.active.model}"
+            profile_tag = f"[{self.config.active_profile}] " if self.config.active_profile else ""
+            resolved = self.resolved_model_name
+            model_part = (
+                f"{self.config.active.model} -> {resolved}"
+                if resolved and resolved != self.config.active.model
+                else self.config.active.model
+            )
+            think_tag = (
+                f" ({self.config.active.thinking_level})"
+                if self.config.active.thinking_level != "off"
+                else ""
+            )
+            return f"{profile_tag}{self.config.active.provider}/{model_part}{think_tag}"
         if self._agent is not None:
-            return f"injected / {self._model or 'mock'}"
+            configured = self.active_model_name or "mock"
+            resolved = self.resolved_model_name
+            model_part = (
+                f"{configured} -> {resolved}"
+                if resolved and resolved != configured
+                else configured
+            )
+            return f"injected/{model_part}"
         return "未配置 (按 F2 或输入 /setup)"
+
+    def effective_system_prompt(self) -> str:
+        provider = self.active_provider_name or "unconfigured"
+        configured = self.active_model_name or "unconfigured"
+        resolved = self.resolved_model_name or configured
+        return (
+            f"{self.system_prompt}\n\n"
+            f"Runtime Identity:\n"
+            f"- Workspace: {self.cwd}\n"
+            f"- Provider: {provider}\n"
+            f"- Configured Model: {configured}\n"
+            f"- Active Model (API): {resolved}\n"
+            f"- Thinking Level: {self._thinking_level}"
+        )
+
+    async def fetch_available_models(self, profile: ModelProfile | None = None) -> list[str]:
+        target = profile or self.config.active
+        if target is None:
+            raise RuntimeError("尚未配置模型 Profile，请先打开 /setup。")
+        return await fetch_api_models(
+            target.provider,
+            base_url=target.base_url,
+            api_key=target.api_key,
+        )
+
+    def list_tools(self) -> list[tuple[str, str]]:
+        result: list[tuple[str, str]] = []
+        for t in self._tools:
+            name = str(getattr(t, "name", type(t).__name__))
+            desc = str(getattr(t, "description", "")).strip()
+            result.append((name, desc))
+        return result
 
     def subscribe(self, listener: Callable[[Event], Any]) -> None:
         self._listeners.append(listener)
         if self._agent is not None:
             self._unsubscribes.append(self._agent.subscribe(listener))
 
-    def _build_agent(self, provider: Any, model: Any) -> None:
+    def _current_messages(self) -> list[Message]:
+        if self._agent is not None:
+            return [m for m in self._agent.state.messages if not isinstance(m, SystemMessage)]
+        if self._session_persisted:
+            return self.store.load_messages(self.session.id)
+        return []
+
+    def _transform_context(self, messages: list[Message], *_args: Any) -> list[Message]:
+        updated: list[Message] = []
+        replaced_system = False
+        for msg in messages:
+            if isinstance(msg, SystemMessage) and not replaced_system:
+                updated.append(SystemMessage(self.effective_system_prompt()))
+                replaced_system = True
+            else:
+                updated.append(msg)
+        if not replaced_system:
+            updated.insert(0, SystemMessage(self.effective_system_prompt()))
+        return updated
+
+    def _build_agent(
+        self,
+        provider: Any,
+        model: Any,
+        *,
+        thinking_level: ThinkingLevel = "off",
+        messages: list[Message] | None = None,
+    ) -> None:
         self._unsubscribes.clear()
         self._agent = Agent(
             provider=provider,
             model=model,
-            system_prompt=f"{self.system_prompt}\nWorkspace: {self.cwd}",
-            tools=create_coding_tools(self.cwd),
+            system_prompt=self.effective_system_prompt(),
+            thinking_level=None if thinking_level == "off" else thinking_level,
+            tools=self._tools,
+            messages=list(messages) if messages else None,
+            hooks=Hooks(transform_context=self._transform_context),
             limits=RunLimits(max_model_requests=25, max_tool_calls=50),
         )
         for listener in self._listeners:
             self._unsubscribes.append(self._agent.subscribe(listener))
 
-    async def apply_profile(self, profile: ModelProfile) -> None:
+    async def apply_profile(self, profile: ModelProfile, *, name: str | None = None) -> str:
+        validated_thinking = validate_thinking_level(profile.thinking_level)
+        profile.thinking_level = validated_thinking
+
+        profile_name = (name or self.config.active_profile or profile.provider).strip()
+        existing_prof = self.config.profiles.get(profile_name)
+        if existing_prof is not None and not profile.resolved_model:
+            if (
+                existing_prof.provider == profile.provider
+                and existing_prof.model == profile.model
+                and existing_prof.base_url.strip() == profile.base_url.strip()
+            ):
+                profile.resolved_model = existing_prof.resolved_model
+
         prov, mdl = build_provider_and_model(profile)
-        await self.aclose()
-        self.config.active = profile
+        preserved = self._current_messages()
+        await self._close_agent_and_provider()
+
+        saved_name = self.config.upsert_profile(profile_name, profile, activate=True)
         save_config(self.config, self.paths)
+
         self._provider = prov
         self._model = mdl
+        self._resolved_model = profile.resolved_model or profile.model
+        self._thinking_level = validated_thinking
         self._owns_provider = True
-        self._build_agent(prov, mdl)
+        self._build_agent(
+            prov,
+            mdl,
+            thinking_level=validated_thinking,
+            messages=preserved,
+        )
+        if self._session_persisted and self.session.message_count == 0:
+            self.store.update_session_model(
+                self.session.id,
+                provider=profile.provider,
+                model=profile.model,
+                profile_name=saved_name,
+                resolved_model=self._resolved_model,
+            )
+            refreshed = self.store.get_session(self.session.id)
+            if refreshed is not None:
+                self.session = refreshed
+        elif not self._session_persisted:
+            self.session = replace(
+                self.session,
+                profile_name=saved_name,
+                provider=profile.provider,
+                model=profile.model,
+                resolved_model=self._resolved_model,
+            )
+        return saved_name
+
+    async def select_profile(
+        self, name: str, *, thinking_level: ThinkingLevel | str | None = None
+    ) -> ModelProfile:
+        clean = name.strip()
+        if clean not in self.config.profiles:
+            raise KeyError(f"未找到模型 Profile：{clean}")
+        target = self.config.profiles[clean]
+        validated_thinking = (
+            validate_thinking_level(thinking_level)
+            if thinking_level is not None
+            else validate_thinking_level(target.thinking_level)
+        )
+        updated = replace(target, thinking_level=validated_thinking)
+        await self.apply_profile(updated, name=clean)
+        return updated
+
+    async def new_session(self, *, title: str = "") -> SessionRecord:
+        clean_title = title.strip()
+        if clean_title:
+            self.session = self.store.create_session(
+                self.cwd,
+                title=clean_title,
+                profile_name=self.config.active_profile or "",
+                provider=self.active_provider_name,
+                model=self.active_model_name,
+                resolved_model=self._resolved_model,
+            )
+            self._session_persisted = True
+        else:
+            self.session = self._make_ephemeral_session()
+            self._session_persisted = False
+
+        self._model_calls = 0
+        self._total_duration_ms = 0
+        if self._provider is not None:
+            if self._agent is not None:
+                await self._agent.aclose()
+            self._build_agent(
+                self._provider,
+                self._model or "mock",
+                thinking_level=self._thinking_level,
+                messages=[],
+            )
+        return self.session
+
+    async def resume_session(self, session_id: str) -> tuple[SessionRecord, list[Message]]:
+        record = self.store.get_session(session_id)
+        if record is None:
+            raise KeyError(f"未找到会话：{session_id}")
+        messages = self.store.load_messages(record.id)
+        self.session = record
+        self._session_persisted = True
+        self._model_calls = 0
+        self._total_duration_ms = 0
+        await self._close_agent_and_provider()
+        self._restore_model_for_session(record)
+        if self._provider is not None:
+            self._build_agent(
+                self._provider,
+                self._model or "mock",
+                thinking_level=self._thinking_level,
+                messages=messages,
+            )
+        return record, messages
+
+    def rename_session(self, title: str) -> SessionRecord:
+        self._ensure_session_persisted()
+        self.session = self.store.rename_session(self.session.id, title)
+        return self.session
+
+    def list_sessions(self, *, limit: int = 30, include_empty: bool = False) -> list[SessionRecord]:
+        return self.store.list_sessions(limit=limit, include_empty=include_empty)
 
     async def reset_session(self) -> None:
-        if self._provider is None:
-            return
-        if self._agent is not None:
-            await self._agent.aclose()
-        self._build_agent(self._provider, self._model or "mock")
+        await self.new_session()
+
+    def get_stats(self) -> SessionStats:
+        messages = self._current_messages()
+        if self._session_persisted:
+            refreshed = self.store.get_session(self.session.id)
+            if refreshed is not None:
+                self.session = refreshed
+        return SessionStats(
+            session_id=self.session.id,
+            title=self.session.title or "(未命名)",
+            cwd=str(self.cwd),
+            provider=self.active_provider_name or "(未配置)",
+            model=self.active_model_name or "(未配置)",
+            resolved_model=self.resolved_model_name or "(未配置)",
+            thinking_level=self._thinking_level,
+            message_count=len(messages),
+            estimated_tokens=_estimate_messages_tokens(messages),
+            model_calls=self._model_calls,
+            total_duration_ms=self._total_duration_ms,
+            config_path=str(self.paths.config_path),
+            database_path=str(self.paths.database_path),
+        )
 
     async def prompt(self, text: str) -> Any:
         if self._agent is None:
             raise RuntimeError("尚未配置模型，请按 F2 或输入 /setup 完成配置。")
-        return await self._agent.prompt(text)
+        self._ensure_session_persisted()
+        self.store.update_session_model(
+            self.session.id,
+            provider=self.active_provider_name,
+            model=self.active_model_name,
+            profile_name=self.config.active_profile or "",
+            resolved_model=self._resolved_model,
+        )
+        started = time.perf_counter()
+        result = await self._agent.prompt(text)
+        elapsed_ms = int((time.perf_counter() - started) * 1000)
+        self._model_calls += 1
+        self._total_duration_ms += elapsed_ms
+
+        new_messages = list(getattr(result, "messages", None) or [])
+        self._sync_resolved_model_from_messages(new_messages)
+        if new_messages:
+            self.store.append_messages(self.session.id, new_messages)
+            refreshed = self.store.get_session(self.session.id)
+            if refreshed is not None:
+                self.session = refreshed
+        return result
+
+    def _sync_resolved_model_from_messages(self, messages: list[Message]) -> None:
+        for msg in reversed(messages):
+            if isinstance(msg, AssistantMessage):
+                reported = str(getattr(msg, "model", "") or "").strip()
+                if reported and reported != "mock" and reported != self._resolved_model:
+                    self._resolved_model = reported
+                    if self.config.active is not None:
+                        self.config.active.resolved_model = reported
+                        save_config(self.config, self.paths)
+                    if self._session_persisted:
+                        self.store.update_session_resolved_model(self.session.id, reported)
+                        refreshed = self.store.get_session(self.session.id)
+                        if refreshed is not None:
+                            self.session = refreshed
+                break
 
     def abort(self) -> None:
         if self._agent is not None:
+            self.runtime_aborted = True
             self._agent.abort()
 
-    async def aclose(self) -> None:
+    async def _close_agent_and_provider(self) -> None:
         if self._agent is not None:
             await self._agent.aclose()
             self._agent = None
@@ -117,5 +567,8 @@ class AgentRuntime:
             aclose = getattr(self._provider, "aclose", None)
             if callable(aclose):
                 await aclose()
-        self._provider = None
+        self._provider = self._injected_provider if not self._owns_provider else None
         self._unsubscribes.clear()
+
+    async def aclose(self) -> None:
+        await self._close_agent_and_provider()

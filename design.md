@@ -172,52 +172,76 @@ Akashic 的后台学习分为两条独立链路，分别产出长期知识与可
 
 ---
 
-## 2. 运行形态、存储边界与多端接口约束
+## 2. 运行形态、存储边界与接口预留
 
-为避免后期重构，Runtime 与存储层在设计阶段必须遵守以下三项硬约束：
+**当前阶段范围收敛**：本期专注 **本地 TUI / CLI** 与本地核心能力实现；**Web 端（Next.js / Electron）与云端部署（阿里云 ECS / Cloudflare）均先搁置**，仅在代码架构层面保留清晰的接口边界与跨平台卫生，避免后期推倒重来。
 
-### 2.1 无头核心 + 统一 Web 接口（兼容 TUI / Next.js / Electron）
-- **核心与前端彻底解耦**：`AgentRuntime`、`ContextHarness`、记忆与任务调度必须完全不依赖 Textual / TTY，作为无头（Headless）Python 引擎运行。
-- **统一服务协议**：预留标准 **HTTP + SSE**（按需扩展 WebSocket）服务层（`server/`），对外暴露：
-  - 会话生命周期（新建、列表、恢复、重命名、消息历史分页）；
-  - 对话流式输出与实时中断（SSE 事件流 + `abort` 接口）；
-  - 上下文与文件管理（文件上传绑定、版本查询、主动撤销、记忆/事实查询）；
-  - 后台任务状态与验收回执推送。
-- **多端平等接入**：Textual TUI、Next.js Web 前端、Electron 桌面壳全部作为薄客户端消费同一套协议与事件格式，业务逻辑只写一份在 Python 后端。
+### 2.1 无头核心 + Web 接口契约预留（当前专注 TUI / CLI）
+- **核心与前端彻底解耦**：`AgentRuntime`、`ContextHarness`、记忆与任务调度完全不依赖 Textual / TTY，作为无头（Headless）Python 引擎运行；当前由 Textual TUI 与 CLI 作为唯一实现客户端。
+- **未来 Web / Electron 接口预留**：后端 Service 层方法按以下能力域保持纯 Python / JSON 可序列化签名，未来挂 FastAPI / Starlette（HTTP + SSE）即可直接向 Next.js / Electron 暴露，**本期暂不实现前端与 HTTP 服务**：
+  - **会话历史**：新建、列表、分页读取历史消息、恢复、重命名、清空；
+  - **模型选择**：列出已配置 Profile / Magpie 模型与路由组、切换当前模型与 `thinking_level`；
+  - **工作区设置**：查看/切换当前 `cwd`、绑定/查看/主动撤销临时文件上下文；
+  - **MCP 与 Skills**：查看已连接 MCP Server 与工具清单、启停/重载本地 Skills 与 Prompt 模板；
+  - **对话流与任务**：发送消息、流式事件订阅、中断生成（`abort`）、查询后台任务与验收状态。
 
 ### 2.2 统一 SQLite 持久化接口（对话与记忆权威底座）
-- 在核心层抽象独立的 **SQLite Storage 接口**（WAL 模式 + 外键约束 + schema 版本迁移机制），作为所有持久化状态的唯一权威，统一承载：
+- 在核心层抽象独立的 **SQLite Storage 接口**（WAL 模式 + 外键约束 + schema 版本迁移机制），作为所有本地持久化状态的唯一权威，统一承载：
   - 原始会话日志（Ledger）与不可变消息 ID；
   - 会话压缩摘要与跨会话任务检查点；
   - 长期记忆（偏好、语义事实、提炼任务、学习游标、收据）；
   - 附件/工具产物元数据与文件绑定/撤销状态；
   - 后续 Multi-Agent 的 `task / run` 租约状态机。
-- 上层业务只依赖存储接口（Repository / Store 契约），不直接散落裸 SQL；路径统一通过 `AgentPaths` 解析，确保测试可用临时库、单机/服务器均可通过 `PERSONAL_AGENT_HOME` 自由指定挂载卷。
+- 上层业务只依赖存储接口（Repository / Store 契约），不直接散落裸 SQL；路径统一通过 `AgentPaths` 解析，确保测试可用临时库、本地可通过 `PERSONAL_AGENT_HOME` 自由指定目录。
 
-### 2.3 云服务器与公网部署兼容（阿里云 ECS / Cloudflare）
-- **无头服务器模式**：提供独立服务端启动入口（如 `personal-agent serve`），不加载 TUI 依赖即可在 Linux 服务器或 Docker 容器中 7×24 常驻运行。
-- **跨平台与无硬编码**：所有路径操作使用 `pathlib.Path`，严禁依赖 Windows 盘符、本机绝对路径或交互式浏览器弹窗；模型凭据、监听地址、存储路径与服务密钥全部支持环境变量配置。
-- **反代与安全预留（适配阿里云 ECS + Cloudflare）**：
-  - 支持监听自定义 `host:port`（默认 `127.0.0.1`，云端可配 `0.0.0.0`），并预留 Bearer Token 鉴权中间件与 CORS 白名单；
-  - SSE 流式接口显式设置防代理缓冲响应头（如 `Cache-Control: no-cache`、`X-Accel-Buffering: no`），避免经 Nginx / 阿里云 SLB / Cloudflare 转发时流式输出被攒包；
-  - 推荐部署分工：Python 有状态后端（SQLite WAL + 本地工作区/Worktree）部署在阿里云 ECS / 容器持久化卷，Next.js 前端与公网接入层可托管或经 Cloudflare（Tunnel / Proxy / Access）暴露，外部回调预留签名校验与持久去重接口。
+### 2.3 云端部署预留（当前搁置，仅保持代码卫生）
+- 阿里云 ECS / Cloudflare 公网部署、容器化、公网鉴权与远程对象存储接入**均暂不实施**。
+- 开发本地功能时仅遵守两条低成本卫生规范，为未来上云留好退路：
+  1. 路径统一使用 `pathlib.Path` + `AgentPaths`，不硬编码本机盘符或绝对路径；
+  2. 存储与对象层通过 `Store` / `BlobStore` 抽象接口访问，未来迁 Postgres / OSS / R2 时无需改上层业务逻辑。
 
 ---
 
-## 3. 模型网关与额度治理（接入 Magpie）
+## 3. 模块化架构与高韧性 Runtime（含 Magpie 网关）
 
-本机与云端部署均支持接入本地/自托管的 **[Magpie](https://usemagpie.ai)** 统一网关（默认监听 `http://127.0.0.1:3425`），将多模型路由、订阅账号复用、额度负载均衡与出站隐私脱敏下沉到网关层，保持 `personal-agent` 核心轻量。
+为保证系统从个人自用演进为可复用底座，Runtime 层围绕**可组合扩展、有界与超时控制、双层模型负载均衡、锁定依赖与损坏恢复**四项工程机制构建。
 
-### 3.1 接入方式
-1. **标准 OpenAI / Anthropic 协议直连（立即可用）**：
-   - OpenAI 兼容入口：`base_url = "http://127.0.0.1:3425/v1"`，Anthropic 入口：`base_url = "http://127.0.0.1:3425"`；
-   - `api_key` 使用 `magpie`（本机默认）或通过 `magpie gateway-key add personal-agent` 签发的专属受限密钥（可独立限制可用模型、账号组、并发数与日/月 Token 或费用上限）；
-   - `model` 支持直接填 `provider/model`（如 `deepseek/deepseek-chat`）或路由组 `group/<id>`（自动在多账号/多服务商间切换，额度用尽或 429 时无感故障转移）。
-2. **配置预设与服务发现（待实现）**：
-   - 在 `config.py` 新增 `magpie` Provider 预设：优先读取 `MAGPIE_ADDR` / `MAGPIE_GATEWAY_KEY`，本机未显式配置时可探测 `~/.config/magpie/gateway.json` 监听地址；
-   - 云端部署（阿里云 ECS）时，同机运行 `magpie serve` 与 `personal-agent serve`，通过环回地址通信，凭据不出本机/内网。
-3. **能力扩展复用**：
-   - 后续接入 `pi_python.mcp` 时，可直接通过 stdio 挂载 `magpie mcp image` 与搜索工具，复用于多模态生图/识图与联网检索，避免在 `personal-agent` 内重复维护各家检索/生图 SDK。
+### 3.1 五维可组合扩展层与持久化协同
+- 在 `src/personal_agent/runtime_ext.py` 定义统一的扩展装配契约（`setup(ctx)` / `health_check()` / `aclose()`），将 Runtime 能力显式拆分为五个可组合扩展点，禁止将业务逻辑写死在单一大类内：
+  1. **会话（`session`）**：Ledger 持久化、会话切换与重启恢复；
+  2. **任务（`tasks`）**：后台任务入队、租约认领与完成事件回流；
+  3. **工具（`tools`）**：工作区沙箱工具、MCP 工具与按角色过滤；
+  4. **记忆（`memory`）**：`transform_context` 按需注入、预算门控与后台提炼；
+  5. **交付（`delivery`）**：PR / patch、审批发信与真实外部回执记录。
+- **持久化驱动后台协同**：前后台与各子模块之间不依赖进程内内存状态传信，统一通过 SQLite WAL 持久表（`ledger_messages`、`event`、`memory_jobs`、`task`）协作，进程崩溃或重启后可断点续跑。
+
+### 3.2 有界队列与分阶段超时
+- **有界队列（Bounded Queues）**：
+  - 前台流式渲染使用 `pi_python.EventQueue(maxsize=128, drop_text_updates=True)`，背压满时仅丢弃可重绘的 `text_delta` 并显式计数 `dropped_updates`，绝不丢弃工具结果与终结事件；
+  - 后台 `event`、`memory_jobs`、`task` 队列均设显式未完成上限（默认 `max_pending = 100`）与单批上限（默认 `batch_size = 32`），满载时返回明确背压信号，防止突发流量撑爆内存或数据库。
+- **分阶段超时（`RuntimeTimeouts`）**：拆分为四段独立可配超时，避免单一全局超时掩盖故障点：
+  1. `model_request_timeout`（单次模型 HTTP/SSE 请求，默认 `60s`）；
+  2. `tool_execution_timeout`（单次工具或 Shell 子进程执行，默认 `60s`）；
+  3. `run_timeout`（整轮 Agent Run 上限，默认 `300s`，透传给 `pi_python.RunLimits`）；
+  4. `shutdown_grace_timeout`（优雅退出时等待在途落盘与后台尾部提交的宽限期，默认 `3s`，超时即释放租约安全退出）。
+
+### 3.3 模型额度负载均衡（Magpie 网关 + FailoverProvider 双层机制）
+1. **网关层（主力：接入 [Magpie](https://usemagpie.ai)）**：
+   - 默认直连本机/自托管网关 `http://127.0.0.1:3425/v1`（自动探测 `MAGPIE_ADDR` 或 `~/.config/magpie/gateway.json`），支持使用 `magpie gateway-key add personal-agent` 签发受限密钥；
+   - `model` 支持 `provider/model` 或路由组 `group/<id>`，将多订阅账号轮换、429 无感切流、配额追踪与出站敏感信息脱敏下沉到网关层；
+   - 后续接入 `pi_python.mcp` 时可直接挂载 `magpie mcp image` 与搜索工具，复用多模态与联网检索能力。
+2. **应用层兜底（`FailoverProvider`）**：
+   - 支持为任意 Profile 配置 `fallback_profiles: list[str]` 与冷却窗口（`cooldown_seconds = 60`）；
+   - 当脱离 Magpie 直连多家 API Key 遇到 `429 / 5xx / 额度耗尽` 时，自动标记当前 Profile 进入冷却期并无缝切流到下一个健康 Profile，离线可通过 `ScriptedProvider` 完整测试。
+
+### 3.4 锁定依赖、扩展哈希校验与自动恢复机制
+- **锁定依赖**：核心与开发依赖全部通过 `uv.lock` 锁定精确版本；对外发布或迁移部署时将 `pi-python-core` 锁定为精确 Git commit hash 或 PyPI 版本，杜绝隐式漂移。
+- **本地扩展哈希锁（`extensions/lockfile.py`）**：
+  - 在 `~/.personal-agent/extensions/lock.json` 记录每个本地扩展/Skill 包的路径、版本与整包文件树的 **SHA-256 校验和**；
+  - 启动加载扩展前强制校验哈希，发现文件被意外篡改或损坏时拒绝加载并输出诊断，不静默执行脏代码。
+- **原子替换与损坏自愈**：
+  - 本地扩展安装/更新遵循 `临时 staging 目录 → 校验哈希与启动自检 → 原子替换`；
+  - 写入 `config.json` 与扩展清单前自动保留 `last_known_good` 快照（`.bak`）；若新配置解析失败或新扩展自检报错，自动回滚到上一个已知可用快照并记录恢复诊断，保障主程序始终可启动。
 
 ---
 
@@ -331,13 +355,16 @@ Akashic 的后台学习分为两条独立链路，分别产出长期知识与可
 
 ## 7. 分阶段交付路线图（Milestones）
 
-严格遵循「单切片闭环 + 离线可验证」原则推进，每个阶段均以离线测试与真实场景验收作为完成判据：
+严格遵循「专注本地 TUI / CLI、单切片闭环、离线可验证」原则推进，每个阶段均以离线测试与真实场景验收作为完成判据：
 
-| 阶段 | 核心交付 | 验收标准 |
+| 阶段 | 核心交付（全本地） | 验收标准 |
 | :--- | :--- | :--- |
-| **M0（已完成）** | 独立仓库骨架、隔离状态目录、`read/write/edit/bash` 沙箱、轻量暗色 Textual TUI 与 `/setup` | `uv run pytest -v` 全绿，TUI 可独立配模型并跑通工具调用 |
-| **M1** | 命令注册表、`magpie` 与多 Profile `/model`（含 `thinking_level`）、SQLite WAL 会话持久化（`/new` `/resume` `/name`）与 Skills/Prompts 接入 | 断电重启恢复会话无损，可直连本地 `magpie` 网关 |
-| **M2** | 第 1 章上下文 Harness：Ledger 全文索引、四层记忆、双路语义召回、去重预算门控与文件绑定/主动撤销 | 通过 1.5 节跨会话接续与 `deploy.md` 撤销端到端验收 |
-| **M3** | 第 2 章无头 HTTP + SSE 服务（`personal-agent serve`）与 MCP / 浏览器扩展层 | 支持 Linux 容器无头运行、鉴权与 Next.js / Electron 接入 |
-| **M4** | 第 5 章 Multi-Agent 编排器：`task / run / event` 状态机、租约心跳、Worktree 子进程隔离、有限返工与三重校验 | 单机单 worker 跑通崩溃恢复、2 次返工转 `needs_human` 与独立 `sha256`/单测验收 |
-| **M5** | 第 4 章小号 Gmail 独立邮箱（三层存储 + 审批闸门）与签名 Webhook 发布通知 | 通过幂等去重、线程回复头、Prompt Injection 清洗与 L1 审批闸门测试 |
+| **M0（已完成）** | 独立仓库骨架、隔离状态目录、`read/write/edit/bash` 沙箱、暗色 Textual TUI 与 `/setup` | `uv run pytest -v` 全绿，TUI 可独立配模型并跑通工具调用 |
+| **M1（已完成）** | 命令注册表与 `/` 补全、`magpie` 与多 Profile `/model`（含 `thinking_level`）、SQLite WAL 会话持久化（`/new` `/resume` `/name`）与 `/session` `/tools` `/system` | 重启恢复会话无损，可直连本地 `magpie` 网关，日常可在终端稳定使用 |
+| **M1.5** | 第 3 章高韧性 Runtime：五维可组合扩展契约、有界队列与四段超时（`RuntimeTimeouts`）、`FailoverProvider` 冷却切流、本地扩展 SHA-256 哈希锁与 `last_known_good` 自动恢复 | 离线单测覆盖 429 冷却切换、超时释放、哈希篡改拦截与坏配置自动回滚 |
+| **M2-A** | 第 1 章确定性 Harness：预算门控与压缩记录、`MEMORY.md` 常驻偏好、跨会话任务检查点、SQLite `FTS5` 全文检索、`BlobStore` 附件身份与**主动撤销** | 通过 1.5 节跨会话接续、全文命中与 `deploy.md` 撤销端到端验收 |
+| **M2-B** | 第 1 章概率与后台层：向量直查（`dense`）+ 联想补全图（`completion`）三路汇合去重，后台异步提炼 `topics/` 语义事实（带收据原子提交） | 三路召回各自有效且按消息 ID 严格去重，重启可续跑提炼任务 |
+| **M3** | 本地扩展生态：复用 `pi_python.plugins` 接入 `/skills` `/prompts` `/reload`，启用 `pi_python.mcp` 挂载本地 MCP（如 `magpie mcp image` / Playwright MCP） | TUI 内可查看并调用 Skills 与 MCP 工具，按需加载不撑爆上下文 |
+| **M4** | 第 5 章本地 Multi-Agent 编排器：`task / run / event` 状态机、租约心跳、`git worktree` 子进程执行、有限返工与三重硬校验 | 单机单 worker 跑通崩溃恢复、2 次返工转 `needs_human` 与独立 `sha256`/单测验收 |
+| **M5** | 第 4 章小号 Gmail 独立邮箱：本地三层存储（`BlobStore` + SQLite WAL + FTS5）、只读检索、摘要简报与 L1 审批发信闸门 | 通过幂等去重、线程回复头、Prompt Injection 清洗与审批闸门测试 |
+| **远期预留（暂搁置）** | HTTP + SSE 服务端（暴露会话历史 / 模型选择 / 工作区 / MCP / Skills 接口）、Next.js / Electron 客户端、签名 Webhook 与阿里云 ECS / Cloudflare 云端部署 | 待本地 M1–M5 核心闭环跑稳后再独立立项推进 |
