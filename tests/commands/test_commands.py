@@ -66,6 +66,12 @@ async def test_command_registry_suggestions_and_execution(tmp_path: Path) -> Non
         assert not r_model.is_error
         assert "high" in runtime.active_label
 
+        # Invalid thinking level must fail immediately without mutating runtime or config
+        r_bad_level = await registry.execute(runtime, "/model magpie not-a-level")
+        assert r_bad_level.is_error
+        assert "high" in runtime.active_label
+        assert "not-a-level" not in paths.config_path.read_text(encoding="utf-8")
+
         r_unknown = await registry.execute(runtime, "/doesnotexist")
         assert r_unknown.is_error
     finally:

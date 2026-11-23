@@ -103,10 +103,12 @@ def create_default_command_registry() -> CommandRegistry:
         if not args:
             return CommandResult(action="open_model_picker")
         parts = args.split()
+        if len(parts) > 2:
+            return CommandResult(output="用法：/model [name] [thinking]", is_error=True)
         profile_name = parts[0]
         thinking = parts[1] if len(parts) > 1 else None
         try:
-            await runtime.select_profile(profile_name, thinking_level=thinking)  # type: ignore[arg-type]
+            await runtime.select_profile(profile_name, thinking_level=thinking)
         except Exception as exc:
             return CommandResult(output=f"切换模型失败：{exc}", is_error=True)
         return CommandResult(output=f"已切换至 {runtime.active_label}")

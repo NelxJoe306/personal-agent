@@ -23,6 +23,14 @@ ThinkingLevel = Literal["off", "minimal", "low", "medium", "high"]
 THINKING_LEVELS: tuple[ThinkingLevel, ...] = ("off", "minimal", "low", "medium", "high")
 CONFIG_SCHEMA_VERSION = 2
 
+
+def validate_thinking_level(level: str) -> ThinkingLevel:
+    clean = str(level).strip().lower()
+    if clean not in THINKING_LEVELS:
+        allowed = ", ".join(THINKING_LEVELS)
+        raise ValueError(f"无效的推理强度 '{level}'（可选值: {allowed}）")
+    return clean  # type: ignore[return-value]
+
 PROVIDER_DEFAULTS: dict[ProviderKind, dict[str, Any]] = {
     "magpie": {
         "base_url": "http://127.0.0.1:3425/v1",
@@ -140,18 +148,48 @@ class AppConfig:
         return list(self.profiles.keys())
 
 
-def _parse_profile(raw: dict[str, Any]) -> ModelProfile:
+def _load_credentials(paths: AgentPaths) -> dict[str, str]:
+    if not paths.credentials_path.exists():
+        return {}
+    try:
+        raw = json.loads(paths.credentials_path.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            return {str(k): str(v) for k, v in raw.items() if isinstance(v, str) and v}
+    except Exception:
+        pass
+    return {}
+
+
+def _save_credentials(paths: AgentPaths, secrets: dict[str, str]) -> None:
+    paths.home.mkdir(parents=True, exist_ok=True)
+    clean = {k: v for k, v in secrets.items() if v.strip()}
+    fd, tmp_name = tempfile.mkstemp(prefix=".creds-", dir=paths.home)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(clean, handle, ensure_ascii=False, indent=2)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if os.name != "nt":
+            os.chmod(tmp_name, 0o600)
+        os.replace(tmp_name, paths.credentials_path)
+    finally:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+
+
+def _parse_profile(raw: dict[str, Any], *, secret_key: str = "") -> ModelProfile:
     provider = raw.get("provider", "openai-compatible")
     if provider not in PROVIDER_DEFAULTS:
         provider = "openai-compatible"
     thinking = raw.get("thinking_level", "off")
     if thinking not in THINKING_LEVELS:
         thinking = "off"
+    inline_key = str(raw.get("api_key", "")).strip()
     return ModelProfile(
         provider=provider,  # type: ignore[arg-type]
         model=str(raw.get("model", "")).strip(),
         base_url=str(raw.get("base_url", "")).strip(),
-        api_key=str(raw.get("api_key", "")),
+        api_key=secret_key or inline_key,
         thinking_level=thinking,  # type: ignore[arg-type]
         context_window=int(raw.get("context_window", 128_000)),
         max_tokens=int(raw.get("max_tokens", 8_192)),
@@ -165,6 +203,7 @@ def load_config(paths: AgentPaths | None = None) -> AppConfig:
         return AppConfig()
     raw = json.loads(resolved.config_path.read_text(encoding="utf-8"))
     version = int(raw.get("schema_version", 1))
+    secrets = _load_credentials(resolved)
 
     # v2 multi-profile schema
     profiles_raw = raw.get("profiles")
@@ -172,7 +211,7 @@ def load_config(paths: AgentPaths | None = None) -> AppConfig:
         profiles: dict[str, ModelProfile] = {}
         for name, item in profiles_raw.items():
             if isinstance(name, str) and isinstance(item, dict):
-                profiles[name] = _parse_profile(item)
+                profiles[name] = _parse_profile(item, secret_key=secrets.get(name, ""))
         active_name = raw.get("active_profile")
         if not isinstance(active_name, str) or active_name not in profiles:
             active_name = next(iter(profiles), None)
@@ -185,7 +224,7 @@ def load_config(paths: AgentPaths | None = None) -> AppConfig:
     # Smooth migration from v1 single-profile schema
     active_raw = raw.get("active")
     if isinstance(active_raw, dict):
-        profile = _parse_profile(active_raw)
+        profile = _parse_profile(active_raw, secret_key=secrets.get("default", ""))
         return AppConfig(
             active_profile="default",
             profiles={"default": profile},
@@ -198,10 +237,22 @@ def load_config(paths: AgentPaths | None = None) -> AppConfig:
 def save_config(config: AppConfig, paths: AgentPaths | None = None) -> Path:
     resolved = paths or AgentPaths()
     resolved.home.mkdir(parents=True, exist_ok=True)
+    secrets: dict[str, str] = {}
+    profiles_payload: dict[str, dict[str, Any]] = {}
+    for name, prof in config.profiles.items():
+        validate_thinking_level(prof.thinking_level)
+        data = asdict(prof)
+        key_val = str(data.pop("api_key", "")).strip()
+        if key_val:
+            secrets[name] = key_val
+        profiles_payload[name] = data
+
+    _save_credentials(resolved, secrets)
+
     payload = {
         "schema_version": CONFIG_SCHEMA_VERSION,
         "active_profile": config.active_profile,
-        "profiles": {name: asdict(prof) for name, prof in config.profiles.items()},
+        "profiles": profiles_payload,
     }
     fd, tmp_name = tempfile.mkstemp(prefix=".config-", dir=resolved.home)
     try:

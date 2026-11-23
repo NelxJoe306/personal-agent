@@ -24,6 +24,10 @@ class AgentPaths:
         return self.home / "config.json"
 
     @property
+    def credentials_path(self) -> Path:
+        return self.home / "credentials.json"
+
+    @property
     def database_path(self) -> Path:
         return self.home / "personal_agent.db"
 

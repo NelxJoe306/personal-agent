@@ -51,6 +51,8 @@ class SessionRecord:
     created_at: str
     updated_at: str
     message_count: int
+    profile_name: str = ""
+    resolved_model: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -102,13 +104,27 @@ class SQLiteSessionStore:
                         id TEXT PRIMARY KEY,
                         title TEXT NOT NULL DEFAULT '',
                         cwd TEXT NOT NULL,
+                        profile_name TEXT NOT NULL DEFAULT '',
                         provider TEXT NOT NULL DEFAULT '',
                         model TEXT NOT NULL DEFAULT '',
+                        resolved_model TEXT NOT NULL DEFAULT '',
                         created_at TEXT NOT NULL,
                         updated_at TEXT NOT NULL
                     );
                     """
                 )
+                existing_cols = {
+                    str(r["name"])
+                    for r in conn.execute("PRAGMA table_info(sessions);").fetchall()
+                }
+                if "profile_name" not in existing_cols:
+                    conn.execute(
+                        "ALTER TABLE sessions ADD COLUMN profile_name TEXT NOT NULL DEFAULT '';"
+                    )
+                if "resolved_model" not in existing_cols:
+                    conn.execute(
+                        "ALTER TABLE sessions ADD COLUMN resolved_model TEXT NOT NULL DEFAULT '';"
+                    )
                 conn.execute(
                     """
                     CREATE TABLE IF NOT EXISTS ledger_messages (
@@ -156,8 +172,10 @@ class SQLiteSessionStore:
         cwd: Path | str,
         *,
         title: str = "",
+        profile_name: str = "",
         provider: str = "",
         model: str = "",
+        resolved_model: str = "",
         session_id: str | None = None,
     ) -> SessionRecord:
         sid = session_id or f"ses_{uuid4().hex[:12]}"
@@ -168,10 +186,12 @@ class SQLiteSessionStore:
             try:
                 conn.execute(
                     """
-                    INSERT INTO sessions(id, title, cwd, provider, model, created_at, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?);
+                    INSERT INTO sessions(
+                        id, title, cwd, profile_name, provider, model, resolved_model, created_at, updated_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
                     """,
-                    (sid, title.strip(), cwd_str, provider, model, now, now),
+                    (sid, title.strip(), cwd_str, profile_name, provider, model, resolved_model, now, now),
                 )
                 conn.execute("COMMIT;")
             except Exception:
@@ -181,8 +201,10 @@ class SQLiteSessionStore:
             id=sid,
             title=title.strip(),
             cwd=cwd_str,
+            profile_name=profile_name,
             provider=provider,
             model=model,
+            resolved_model=resolved_model,
             created_at=now,
             updated_at=now,
             message_count=0,
@@ -192,8 +214,8 @@ class SQLiteSessionStore:
         with self._connect() as conn:
             row = conn.execute(
                 """
-                SELECT s.id, s.title, s.cwd, s.provider, s.model, s.created_at, s.updated_at,
-                       COUNT(m.id) AS message_count
+                SELECT s.id, s.title, s.cwd, s.profile_name, s.provider, s.model, s.resolved_model,
+                       s.created_at, s.updated_at, COUNT(m.id) AS message_count
                 FROM sessions s
                 LEFT JOIN ledger_messages m ON m.session_id = s.id
                 WHERE s.id = ?
@@ -204,19 +226,21 @@ class SQLiteSessionStore:
             return self._row_to_session(row) if row is not None else None
 
     def list_sessions(
-        self, *, cwd: Path | str | None = None, limit: int = 50
+        self, *, cwd: Path | str | None = None, limit: int = 50, include_empty: bool = True
     ) -> list[SessionRecord]:
+        having_clause = "" if include_empty else "HAVING COUNT(m.id) > 0 OR s.title != ''"
         with self._connect() as conn:
             if cwd is not None:
                 cwd_str = str(Path(cwd).resolve()) if isinstance(cwd, Path) else cwd
                 rows = conn.execute(
-                    """
-                    SELECT s.id, s.title, s.cwd, s.provider, s.model, s.created_at, s.updated_at,
-                           COUNT(m.id) AS message_count
+                    f"""
+                    SELECT s.id, s.title, s.cwd, s.profile_name, s.provider, s.model, s.resolved_model,
+                           s.created_at, s.updated_at, COUNT(m.id) AS message_count
                     FROM sessions s
                     LEFT JOIN ledger_messages m ON m.session_id = s.id
                     WHERE s.cwd = ?
                     GROUP BY s.id
+                    {having_clause}
                     ORDER BY s.updated_at DESC, s.id DESC
                     LIMIT ?;
                     """,
@@ -224,12 +248,13 @@ class SQLiteSessionStore:
                 ).fetchall()
             else:
                 rows = conn.execute(
-                    """
-                    SELECT s.id, s.title, s.cwd, s.provider, s.model, s.created_at, s.updated_at,
-                           COUNT(m.id) AS message_count
+                    f"""
+                    SELECT s.id, s.title, s.cwd, s.profile_name, s.provider, s.model, s.resolved_model,
+                           s.created_at, s.updated_at, COUNT(m.id) AS message_count
                     FROM sessions s
                     LEFT JOIN ledger_messages m ON m.session_id = s.id
                     GROUP BY s.id
+                    {having_clause}
                     ORDER BY s.updated_at DESC, s.id DESC
                     LIMIT ?;
                     """,
@@ -259,14 +284,44 @@ class SQLiteSessionStore:
         assert record is not None
         return record
 
-    def update_session_model(self, session_id: str, *, provider: str, model: str) -> None:
+    def update_session_model(
+        self,
+        session_id: str,
+        *,
+        provider: str,
+        model: str,
+        profile_name: str | None = None,
+        resolved_model: str | None = None,
+    ) -> None:
         now = _utc_now()
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE;")
             try:
                 conn.execute(
-                    "UPDATE sessions SET provider = ?, model = ?, updated_at = ? WHERE id = ?;",
-                    (provider, model, now, session_id),
+                    """
+                    UPDATE sessions
+                    SET provider = ?,
+                        model = ?,
+                        profile_name = COALESCE(?, profile_name),
+                        resolved_model = COALESCE(?, resolved_model),
+                        updated_at = ?
+                    WHERE id = ?;
+                    """,
+                    (provider, model, profile_name, resolved_model, now, session_id),
+                )
+                conn.execute("COMMIT;")
+            except Exception:
+                conn.execute("ROLLBACK;")
+                raise
+
+    def update_session_resolved_model(self, session_id: str, resolved_model: str) -> None:
+        now = _utc_now()
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE;")
+            try:
+                conn.execute(
+                    "UPDATE sessions SET resolved_model = ?, updated_at = ? WHERE id = ?;",
+                    (resolved_model, now, session_id),
                 )
                 conn.execute("COMMIT;")
             except Exception:
@@ -386,12 +441,15 @@ class SQLiteSessionStore:
 
     @staticmethod
     def _row_to_session(row: sqlite3.Row) -> SessionRecord:
+        keys = row.keys()
         return SessionRecord(
             id=str(row["id"]),
             title=str(row["title"]),
             cwd=str(row["cwd"]),
+            profile_name=str(row["profile_name"]) if "profile_name" in keys else "",
             provider=str(row["provider"]),
             model=str(row["model"]),
+            resolved_model=str(row["resolved_model"]) if "resolved_model" in keys else "",
             created_at=str(row["created_at"]),
             updated_at=str(row["updated_at"]),
             message_count=int(row["message_count"]),

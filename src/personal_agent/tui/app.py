@@ -349,6 +349,15 @@ class PersonalAgentApp(App[None]):
         self._run_prompt(text)
 
     async def _dispatch_slash(self, raw: str) -> None:
+        parts = raw.strip()[1:].split(maxsplit=1)
+        cmd_token = parts[0].lower() if parts else ""
+        resolved_cmd = self.commands.resolve(cmd_token)
+        canonical = resolved_cmd.name if resolved_cmd is not None else cmd_token
+        busy_allowed = {"help", "session", "tools", "system", "quit"}
+        if self._busy and canonical not in busy_allowed:
+            self._append_system("当前正在生成中，请稍候或按 Esc 中断后再执行该命令。", classes="msg-error")
+            return
+
         res = await self.commands.execute(self.runtime, raw)
         if res.action == "quit":
             self.exit()
@@ -477,7 +486,8 @@ class PersonalAgentApp(App[None]):
 
     async def action_clear_chat(self) -> None:
         if self._busy:
-            self.runtime.abort()
+            self._append_system("当前正在生成中，请稍候或按 Esc 中断后再清空会话。", classes="msg-error")
+            return
         record = await self.runtime.new_session()
         await self._transcript().remove_children()
         self._refresh_chrome("ready")

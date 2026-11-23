@@ -66,3 +66,12 @@ async def test_tui_mounts_runs_tool_persists_and_opens_modals(tmp_path: Path) ->
         assert isinstance(app.screen, ResumeSessionModal)
         await pilot.press("escape")
         await pilot.pause(0.1)
+
+        # When _busy is True, state-mutating slash commands (/new, /model, /resume) must be blocked
+        sid_before_busy = runtime.session.id
+        app._busy = True
+        composer.value = "/new 忙时切会话"
+        await pilot.press("enter")
+        await pilot.pause(0.1)
+        assert runtime.session.id == sid_before_busy
+        app._busy = False

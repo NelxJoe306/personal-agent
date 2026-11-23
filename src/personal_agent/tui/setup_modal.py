@@ -248,6 +248,11 @@ class SetupModal(ModalScreen[tuple[str, ModelProfile] | None]):
         thinking: ThinkingLevel = (
             thinking_val if isinstance(thinking_val, str) and thinking_val in THINKING_LEVELS else "off"  # type: ignore[assignment]
         )
+        same_endpoint = (
+            provider_val == self._current.provider
+            and model == self._current.model
+            and base_url == self._current.base_url.strip()
+        )
         profile = ModelProfile(
             provider=provider_val,  # type: ignore[arg-type]
             model=model,
@@ -256,5 +261,6 @@ class SetupModal(ModalScreen[tuple[str, ModelProfile] | None]):
             thinking_level=thinking,
             context_window=self._current.context_window,
             max_tokens=self._current.max_tokens,
+            resolved_model=self._current.resolved_model if same_endpoint else "",
         )
         self.dismiss((name or provider_val, profile))
