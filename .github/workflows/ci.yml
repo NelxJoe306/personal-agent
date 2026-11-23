@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    env:
+      UV_PYTHON: "3.12"
+    steps:
+      # pi-python-core stays a local path dependency (../pi-agent-core-python).
+      # actions/checkout rejects paths outside GITHUB_WORKSPACE, so both
+      # repositories are checked out as siblings inside the workspace.
+      - name: Checkout personal-agent
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: personal-agent
+
+      - name: Checkout pi-agent-core-python
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: NelxJoe306/pi-agent-core-python
+          ref: aecdb326662b52b0ddc11416d4ff91e47c76eb63
+          path: pi-agent-core-python
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          activate-environment: false
+          python-version: "3.12"
+          working-directory: personal-agent
+
+      - name: Install dependencies
+        working-directory: personal-agent
+        run: uv sync --group dev
+
+      - name: Run tests
+        working-directory: personal-agent
+        run: uv run pytest -q
