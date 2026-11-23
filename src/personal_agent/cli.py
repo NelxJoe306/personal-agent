@@ -18,8 +18,8 @@ app = typer.Typer(
 )
 
 
-async def _run_print(prompt_text: str, cwd: Path) -> int:
-    runtime = AgentRuntime(cwd=cwd, paths=AgentPaths())
+async def _run_print(prompt_text: str, cwd: Path, session_id: str | None) -> int:
+    runtime = AgentRuntime(cwd=cwd, paths=AgentPaths(), session_id=session_id)
     try:
         result = await runtime.prompt(prompt_text)
         for msg in reversed(result.messages):
@@ -46,12 +46,16 @@ def main(
         Path | None,
         typer.Option("--cwd", help="Workspace root directory (defaults to current directory)."),
     ] = None,
+    resume: Annotated[
+        str | None,
+        typer.Option("--resume", "-r", help="Resume a persisted SQLite session by ID."),
+    ] = None,
 ) -> None:
     workspace = (cwd or Path.cwd()).resolve()
     if prompt is not None:
-        code = asyncio.run(_run_print(prompt, workspace))
+        code = asyncio.run(_run_print(prompt, workspace, resume))
         raise typer.Exit(code=code)
-    runtime = AgentRuntime(cwd=workspace, paths=AgentPaths())
+    runtime = AgentRuntime(cwd=workspace, paths=AgentPaths(), session_id=resume)
     PersonalAgentApp(runtime).run()
 
 

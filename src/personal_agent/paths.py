@@ -24,5 +24,21 @@ class AgentPaths:
         return self.home / "config.json"
 
     @property
+    def database_path(self) -> Path:
+        return self.home / "personal_agent.db"
+
+    @property
+    def blobs_dir(self) -> Path:
+        return self.home / "blobs"
+
+    @property
+    def skills_dir(self) -> Path:
+        return self.home / "skills"
+
+    @property
+    def prompts_dir(self) -> Path:
+        return self.home / "prompts"
+
+    @property
     def sessions_dir(self) -> Path:
         return self.home / "sessions"

@@ -3,24 +3,19 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from pi_python import AssistantMessage, Event, TextContent
+from pi_python import AssistantMessage, Event, Message, TextContent, ToolResultMessage, UserMessage
 from rich.text import Text
-from textual import work
+from textual import events, work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.widgets import Input, Markdown, Static
 
-from ..config import ModelProfile
+from ..commands import CommandRegistry, create_default_command_registry
+from ..config import ModelProfile, ThinkingLevel
 from ..runtime import AgentRuntime
+from .pickers import ModelPickerModal, ResumeSessionModal
 from .setup_modal import SetupModal
-
-HELP_TEXT = """[bold #a7f3f0]可用命令[/]
-  [#a7f3f0]/setup[/]  [#667085](F2)[/]      配置 Provider、Base URL、模型名与 API Key
-  [#a7f3f0]/status[/]           查看当前模型、工作目录与独立配置路径
-  [#a7f3f0]/clear[/]  [#667085](Ctrl+L)[/]  重置当前会话上下文并清屏
-  [#a7f3f0]/help[/]             显示此帮助
-  [#a7f3f0]/quit[/]   [#667085](Ctrl+C)[/]  退出程序（生成中按 Esc 中断）"""
 
 
 class PersonalAgentApp(App[None]):
@@ -132,6 +127,21 @@ class PersonalAgentApp(App[None]):
         padding: 0 2 0 2;
     }
 
+    #slash-suggestions {
+        display: none;
+        height: auto;
+        max-height: 9;
+        padding: 0 2;
+        margin-bottom: 0;
+        background: #0b0f14;
+        border-top: solid #141922;
+        border-left: thick #2d3748;
+        color: #aab4c2;
+    }
+    #slash-suggestions.visible {
+        display: block;
+    }
+
     #composer {
         background: #101419;
         color: #e5e7eb;
@@ -159,9 +169,15 @@ class PersonalAgentApp(App[None]):
     }
     """
 
-    def __init__(self, runtime: AgentRuntime) -> None:
+    def __init__(
+        self,
+        runtime: AgentRuntime,
+        *,
+        commands: CommandRegistry | None = None,
+    ) -> None:
         super().__init__()
         self.runtime = runtime
+        self.commands = commands or create_default_command_registry()
         self._busy = False
         self._stream_buffer = ""
         self._active_md: Markdown | None = None
@@ -173,20 +189,26 @@ class PersonalAgentApp(App[None]):
             yield Static("", id="top-model")
         yield VerticalScroll(id="transcript")
         with Vertical(id="composer-wrap"):
-            yield Input(placeholder="› 输入消息，或输入 /setup（F2）配置模型...", id="composer")
+            yield Static("", id="slash-suggestions")
+            yield Input(placeholder="› 输入消息，或输入 / 查看全部命令（F2 配置模型）...", id="composer")
             with Horizontal(id="status-bar"):
                 yield Static("", id="status-left")
-                yield Static("F2 setup · Ctrl+L clear · Esc stop · Ctrl+C quit", id="status-right")
+                yield Static("F2 setup · /model · /resume · Esc stop", id="status-right")
 
     async def on_mount(self) -> None:
         self._refresh_chrome("ready")
         banner = (
-            f"[bold #a7f3f0]personal-agent[/]  [#667085]pi-python-core[/]\n"
-            f"[#667085]cwd[/]    [#d8dee9]{self.runtime.cwd}[/]\n"
-            f"[#667085]home[/]   [#d8dee9]{self.runtime.paths.home}[/]  [#526070](isolated from tau & octo)[/]\n"
-            f"[#667085]model[/]  [#9cffb1]{self.runtime.active_label}[/]"
+            f"[bold #a7f3f0]personal-agent[/]  [#667085]pi-python-core · SQLite WAL[/]\n"
+            f"[#667085]session[/] [#d8dee9]{self.runtime.session.id}[/]  [#526070]({self.runtime.session.title or 'new'})[/]\n"
+            f"[#667085]cwd[/]     [#d8dee9]{self.runtime.cwd}[/]\n"
+            f"[#667085]home[/]    [#d8dee9]{self.runtime.paths.home}[/]  [#526070](isolated)[/]\n"
+            f"[#667085]model[/]   [#9cffb1]{self.runtime.active_label}[/]"
         )
         self._transcript().mount(Static(banner, id="welcome-card"))
+        # If started with --resume, render existing history
+        restored = self.runtime.store.load_messages(self.runtime.session.id)
+        if restored:
+            self._render_messages(restored)
         self.query_one("#composer", Input).focus()
 
     async def on_unmount(self) -> None:
@@ -196,8 +218,14 @@ class PersonalAgentApp(App[None]):
         top_model = self.query_one("#top-model", Static)
         status_left = self.query_one("#status-left", Static)
         dot_color = "#a7f3f0" if state != "ready" else "#9cffb1"
-        top_model.update(f"[#667085]{self.runtime.cwd.name}[/]  ·  [#a7f3f0]{self.runtime.active_label}[/]")
-        status_left.update(f"[{dot_color}]●[/] [#aab4c2]{state}[/]  [#526070]|[/]  [#667085]{self.runtime.cwd}[/]")
+        title_part = f" · {self.runtime.session.title}" if self.runtime.session.title else ""
+        top_model.update(
+            f"[#667085]{self.runtime.cwd.name}{title_part}[/]  ·  [#a7f3f0]{self.runtime.active_label}[/]"
+        )
+        status_left.update(
+            f"[{dot_color}]●[/] [#aab4c2]{state}[/]  [#526070]|[/]  "
+            f"[#667085]{self.runtime.session.id}[/]  [#526070]|[/]  [#667085]{self.runtime.cwd}[/]"
+        )
 
     def _transcript(self) -> VerticalScroll:
         return self.query_one("#transcript", VerticalScroll)
@@ -218,6 +246,53 @@ class PersonalAgentApp(App[None]):
             self._active_md = Markdown("", classes="msg-assistant")
             self._transcript().mount(self._active_md)
         return self._active_md
+
+    def _render_messages(self, messages: list[Message]) -> None:
+        for msg in messages:
+            if isinstance(msg, UserMessage):
+                text = _message_text(msg)
+                if text:
+                    self._append_user(text)
+            elif isinstance(msg, AssistantMessage):
+                text = _message_text(msg)
+                if text:
+                    self._transcript().mount(Markdown(text, classes="msg-assistant"))
+            elif isinstance(msg, ToolResultMessage):
+                preview = _message_text(msg)
+                if len(preview) > 140:
+                    preview = preview[:140] + "…"
+                self._append_system(f"[#9cffb1]✔[/] [#667085]{msg.tool_name}[/]  {preview or '(empty)'}", classes="msg-tool")
+        self._scroll_bottom()
+
+    def on_input_changed(self, event: Input.Changed) -> None:
+        if event.input.id != "composer":
+            return
+        box = self.query_one("#slash-suggestions", Static)
+        val = event.value
+        if not val.startswith("/"):
+            box.remove_class("visible")
+            box.update("")
+            return
+        matches = self.commands.suggest(val, limit=6)
+        if not matches:
+            box.remove_class("visible")
+            box.update("")
+            return
+        lines = [f"[#a7f3f0]{c.usage:<22}[/] [#667085]{c.description}[/]" for c in matches]
+        box.update("\n".join(lines))
+        box.add_class("visible")
+
+    def on_key(self, event: events.Key) -> None:
+        if event.key != "tab":
+            return
+        composer = self.query_one("#composer", Input)
+        if not composer.has_focus or not composer.value.startswith("/"):
+            return
+        matches = self.commands.suggest(composer.value, limit=1)
+        if matches:
+            composer.value = f"/{matches[0].name} "
+            composer.cursor_position = len(composer.value)
+            event.prevent_default()
 
     def _on_agent_event(self, event: Event) -> None:
         if event.type == "message_update":
@@ -257,10 +332,11 @@ class PersonalAgentApp(App[None]):
     async def on_input_submitted(self, event: Input.Submitted) -> None:
         text = event.value.strip()
         event.input.value = ""
+        self.query_one("#slash-suggestions", Static).remove_class("visible")
         if not text:
             return
         if text.startswith("/"):
-            await self._handle_slash_command(text)
+            await self._dispatch_slash(text)
             return
         if self._busy:
             self._append_system("当前正在生成中，请稍候或按 Esc 中断。", classes="msg-error")
@@ -272,24 +348,29 @@ class PersonalAgentApp(App[None]):
         self._append_user(text)
         self._run_prompt(text)
 
-    async def _handle_slash_command(self, raw: str) -> None:
-        cmd = raw.split()[0].lower()
-        if cmd in ("/setup", "/model", "/config"):
-            self.action_open_setup()
-        elif cmd == "/help":
-            self._append_system(HELP_TEXT)
-        elif cmd == "/status":
-            self._append_system(
-                f"[#667085]model[/]   [#a7f3f0]{self.runtime.active_label}[/]\n"
-                f"[#667085]cwd[/]     {self.runtime.cwd}\n"
-                f"[#667085]config[/]  {self.runtime.paths.config_path}"
-            )
-        elif cmd == "/clear":
-            await self.action_clear_chat()
-        elif cmd in ("/quit", "/exit"):
+    async def _dispatch_slash(self, raw: str) -> None:
+        res = await self.commands.execute(self.runtime, raw)
+        if res.action == "quit":
             self.exit()
-        else:
-            self._append_system(f"未知命令：{cmd}（输入 /help 查看可用命令）", classes="msg-error")
+            return
+        if res.action == "open_setup":
+            self.action_open_setup()
+            return
+        if res.action == "open_model_picker":
+            self._open_model_picker()
+            return
+        if res.action == "open_resume_picker":
+            self._open_resume_picker()
+            return
+        if res.action == "clear_transcript":
+            await self._transcript().remove_children()
+        elif res.action == "reload_transcript":
+            await self._transcript().remove_children()
+            if isinstance(res.payload, list):
+                self._render_messages(res.payload)
+        if res.output:
+            self._append_system(res.output, classes="msg-error" if res.is_error else "msg-system")
+        self._refresh_chrome("ready")
 
     @work(exclusive=True)
     async def _run_prompt(self, text: str) -> None:
@@ -319,31 +400,88 @@ class PersonalAgentApp(App[None]):
         if self._busy:
             self._append_system("请等待当前生成结束或按 Esc 中断后再修改配置。", classes="msg-error")
             return
-        self.push_screen(SetupModal(self.runtime.config.active), self._on_setup_dismissed)
+        self.push_screen(
+            SetupModal(self.runtime.config.active, profile_name=self.runtime.config.active_profile),
+            self._on_setup_dismissed,
+        )
 
-    def _on_setup_dismissed(self, profile: ModelProfile | None) -> None:
-        if profile is None:
+    def _on_setup_dismissed(self, result: tuple[str, ModelProfile] | None) -> None:
+        if result is None:
             return
-        self._apply_profile_worker(profile)
+        name, profile = result
+        self._apply_profile_worker(name, profile)
 
     @work(exclusive=True)
-    async def _apply_profile_worker(self, profile: ModelProfile) -> None:
+    async def _apply_profile_worker(self, name: str, profile: ModelProfile) -> None:
         try:
-            await self.runtime.apply_profile(profile)
+            saved_name = await self.runtime.apply_profile(profile, name=name)
             self._refresh_chrome("ready")
             self._append_system(
-                f"[#9cffb1]✔[/] 已保存并切换至 [#a7f3f0]{self.runtime.active_label}[/]\n"
+                f"[#9cffb1]✔[/] 已保存 Profile [{saved_name}] 并切换至 [#a7f3f0]{self.runtime.active_label}[/]\n"
                 f"[#667085]{self.runtime.paths.config_path}[/]"
             )
         except Exception as exc:
             self._append_system(f"保存配置失败：{exc}", classes="msg-error")
 
+    def _open_model_picker(self) -> None:
+        if self._busy:
+            self._append_system("请等待当前生成结束后再切换模型。", classes="msg-error")
+            return
+        self.push_screen(ModelPickerModal(self.runtime.config), self._on_model_picked)
+
+    def _on_model_picked(self, result: tuple[str, ThinkingLevel] | str | None) -> None:
+        if result is None:
+            return
+        if result == "__new__":
+            self.action_open_setup()
+            return
+        name, thinking = result
+        self._select_profile_worker(name, thinking)
+
+    @work(exclusive=True)
+    async def _select_profile_worker(self, name: str, thinking: ThinkingLevel) -> None:
+        try:
+            await self.runtime.select_profile(name, thinking_level=thinking)
+            self._refresh_chrome("ready")
+            self._append_system(f"[#9cffb1]✔[/] 已切换模型至 [#a7f3f0]{self.runtime.active_label}[/]")
+        except Exception as exc:
+            self._append_system(f"切换模型失败：{exc}", classes="msg-error")
+
+    def _open_resume_picker(self) -> None:
+        if self._busy:
+            self._append_system("请等待当前生成结束后再切换会话。", classes="msg-error")
+            return
+        sessions = self.runtime.list_sessions(limit=30)
+        self.push_screen(
+            ResumeSessionModal(sessions, current_id=self.runtime.session.id),
+            self._on_resume_picked,
+        )
+
+    def _on_resume_picked(self, session_id: str | None) -> None:
+        if not session_id:
+            return
+        self._resume_worker(session_id)
+
+    @work(exclusive=True)
+    async def _resume_worker(self, session_id: str) -> None:
+        try:
+            record, messages = await self.runtime.resume_session(session_id)
+            await self._transcript().remove_children()
+            self._render_messages(messages)
+            self._refresh_chrome("ready")
+            self._append_system(
+                f"[#9cffb1]✔[/] 已恢复会话 [#a7f3f0]{record.id}[/]（{record.title or '未命名'}，共 {len(messages)} 条消息）"
+            )
+        except Exception as exc:
+            self._append_system(f"恢复会话失败：{exc}", classes="msg-error")
+
     async def action_clear_chat(self) -> None:
         if self._busy:
             self.runtime.abort()
-        await self.runtime.reset_session()
+        record = await self.runtime.new_session()
         await self._transcript().remove_children()
-        self._append_system("会话上下文已清空。")
+        self._refresh_chrome("ready")
+        self._append_system(f"上下文已清空，切换到新会话 [#a7f3f0]{record.id}[/]。")
 
     def action_abort_run(self) -> None:
         if self._busy:
@@ -357,11 +495,19 @@ class PersonalAgentApp(App[None]):
             self.exit()
 
 
+def _message_text(msg: Any) -> str:
+    content = getattr(msg, "content", None)
+    if isinstance(content, str):
+        return content.strip()
+    if isinstance(content, list):
+        parts = [b.text for b in content if isinstance(b, TextContent) and b.text]
+        return "".join(parts).strip()
+    return ""
+
+
 def _extract_final_text(result: Any) -> str:
     messages = getattr(result, "messages", None) or []
     for msg in reversed(messages):
         if isinstance(msg, AssistantMessage):
-            return "".join(
-                block.text for block in msg.content if isinstance(block, TextContent)
-            ).strip()
+            return _message_text(msg)
     return ""

@@ -5,17 +5,27 @@ from textual.containers import Horizontal, Vertical
 from textual.screen import ModalScreen
 from textual.widgets import Button, Input, Label, Select, Static
 
-from ..config import PROVIDER_DEFAULTS, ModelProfile, ProviderKind
+from ..config import (
+    PROVIDER_DEFAULTS,
+    THINKING_LEVELS,
+    ModelProfile,
+    ProviderKind,
+    ThinkingLevel,
+    detect_magpie_base_url,
+)
 
 PROVIDER_OPTIONS: list[tuple[str, ProviderKind]] = [
-    ("OpenAI Compatible (中转站 / Ollama / vLLM / DeepSeek)", "openai-compatible"),
+    ("Magpie 统一网关 (默认 127.0.0.1:3425/v1)", "magpie"),
+    ("OpenAI Compatible (中转站 / Ollama / vLLM)", "openai-compatible"),
     ("DeepSeek (官方)", "deepseek"),
     ("OpenAI (官方)", "openai"),
     ("Anthropic Claude (官方)", "anthropic"),
 ]
 
+THINKING_OPTIONS: list[tuple[str, ThinkingLevel]] = [(lvl, lvl) for lvl in THINKING_LEVELS]
 
-class SetupModal(ModalScreen[ModelProfile | None]):
+
+class SetupModal(ModalScreen[tuple[str, ModelProfile] | None]):
     BINDINGS = [("escape", "cancel", "取消")]
 
     DEFAULT_CSS = """
@@ -24,7 +34,7 @@ class SetupModal(ModalScreen[ModelProfile | None]):
         background: rgba(0, 0, 0, 0.78);
     }
     #setup-dialog {
-        width: 74;
+        width: 76;
         max-width: 92%;
         height: auto;
         padding: 1 2;
@@ -35,7 +45,6 @@ class SetupModal(ModalScreen[ModelProfile | None]):
     #setup-title {
         color: #a7f3f0;
         text-style: bold;
-        margin-bottom: 0;
     }
     #setup-subtitle {
         color: #667085;
@@ -91,22 +100,36 @@ class SetupModal(ModalScreen[ModelProfile | None]):
     }
     """
 
-    def __init__(self, current: ModelProfile | None = None) -> None:
+    def __init__(
+        self,
+        current: ModelProfile | None = None,
+        *,
+        profile_name: str | None = None,
+    ) -> None:
         super().__init__()
-        self._current = current or ModelProfile()
+        self._current = current or ModelProfile(
+            provider="magpie",
+            model="deepseek/deepseek-chat",
+            base_url=detect_magpie_base_url(),
+        )
+        self._profile_name = profile_name or self._current.provider
 
     def compose(self) -> ComposeResult:
         with Vertical(id="setup-dialog"):
             yield Static("Model & Provider Setup", id="setup-title")
-            yield Static("保存至独立配置 ~/.personal-agent/config.json（不影响 tau / octo）", id="setup-subtitle")
-            yield Label("Provider", classes="field-label")
+            yield Static("保存至 ~/.personal-agent/config.json（支持多 Profile，与 tau / octo 隔离）", id="setup-subtitle")
+            yield Label("Profile 名称（用于 /model 快速切换）", classes="field-label")
+            yield Input(value=self._profile_name, placeholder="例如 magpie / deepseek / claude", id="name-input")
+            yield Label("Provider 类型", classes="field-label")
             yield Select(PROVIDER_OPTIONS, value=self._current.provider, id="provider-select", allow_blank=False)
-            yield Label("Model ID", classes="field-label")
-            yield Input(value=self._current.model, placeholder="deepseek-chat / gpt-4o / claude-sonnet-4-5", id="model-input")
-            yield Label("Base URL（留空使用官方默认地址）", classes="field-label")
-            yield Input(value=self._current.base_url, placeholder="https://api.deepseek.com/v1", id="baseurl-input")
-            yield Label("API Key（留空自动读取环境变量）", classes="field-label")
-            yield Input(value=self._current.api_key, placeholder="sk-...", password=True, id="apikey-input")
+            yield Label("Model ID（Magpie 填 provider/model 或 group/<id>）", classes="field-label")
+            yield Input(value=self._current.model, placeholder="deepseek/deepseek-chat", id="model-input")
+            yield Label("Base URL（留空使用默认或自动探测 Magpie 网关）", classes="field-label")
+            yield Input(value=self._current.base_url, placeholder="http://127.0.0.1:3425/v1", id="baseurl-input")
+            yield Label("API Key（Magpie 默认可留空；其他 Provider 留空读环境变量）", classes="field-label")
+            yield Input(value=self._current.api_key, placeholder="magpie 或 sk-...", password=True, id="apikey-input")
+            yield Label("推理强度（Thinking Level）", classes="field-label")
+            yield Select(THINKING_OPTIONS, value=self._current.thinking_level, id="thinking-select", allow_blank=False)
             yield Static("", id="setup-error")
             with Horizontal(id="setup-actions"):
                 yield Button("取消", id="cancel-btn")
@@ -119,12 +142,20 @@ class SetupModal(ModalScreen[ModelProfile | None]):
         if kind not in PROVIDER_DEFAULTS:
             return
         defaults = PROVIDER_DEFAULTS[kind]  # type: ignore[index]
+        name_input = self.query_one("#name-input", Input)
         base_input = self.query_one("#baseurl-input", Input)
         model_input = self.query_one("#model-input", Input)
-        known_urls = {d["base_url"] for d in PROVIDER_DEFAULTS.values()} | {"https://api.deepseek.com/v1", ""}
-        known_models = {d["model"] for d in PROVIDER_DEFAULTS.values()} | {""}
+        known_names = set(PROVIDER_DEFAULTS.keys()) | {"default", ""}
+        known_urls = {str(d["base_url"]) for d in PROVIDER_DEFAULTS.values()} | {
+            detect_magpie_base_url(),
+            "https://api.deepseek.com/v1",
+            "",
+        }
+        known_models = {str(d["model"]) for d in PROVIDER_DEFAULTS.values()} | {""}
+        if name_input.value.strip() in known_names:
+            name_input.value = kind
         if base_input.value.strip() in known_urls:
-            base_input.value = str(defaults["base_url"])
+            base_input.value = detect_magpie_base_url() if kind == "magpie" else str(defaults["base_url"])
         if model_input.value.strip() in known_models:
             model_input.value = str(defaults["model"])
 
@@ -142,10 +173,12 @@ class SetupModal(ModalScreen[ModelProfile | None]):
         self.dismiss(None)
 
     def _submit(self) -> None:
+        name = self.query_one("#name-input", Input).value.strip()
         provider_val = self.query_one("#provider-select", Select).value
         model = self.query_one("#model-input", Input).value.strip()
         base_url = self.query_one("#baseurl-input", Input).value.strip()
         api_key = self.query_one("#apikey-input", Input).value.strip()
+        thinking_val = self.query_one("#thinking-select", Select).value
         error_box = self.query_one("#setup-error", Static)
 
         if not isinstance(provider_val, str) or provider_val not in PROVIDER_DEFAULTS:
@@ -154,13 +187,16 @@ class SetupModal(ModalScreen[ModelProfile | None]):
         if not model:
             error_box.update("模型名称不能为空。")
             return
-
+        thinking: ThinkingLevel = (
+            thinking_val if isinstance(thinking_val, str) and thinking_val in THINKING_LEVELS else "off"  # type: ignore[assignment]
+        )
         profile = ModelProfile(
             provider=provider_val,  # type: ignore[arg-type]
             model=model,
             base_url=base_url,
             api_key=api_key,
+            thinking_level=thinking,
             context_window=self._current.context_window,
             max_tokens=self._current.max_tokens,
         )
-        self.dismiss(profile)
+        self.dismiss((name or provider_val, profile))

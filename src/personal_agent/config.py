@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import os
 import tempfile
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
@@ -16,9 +16,18 @@ from pi_python.providers import (
 
 from .paths import AgentPaths
 
-ProviderKind = Literal["openai-compatible", "deepseek", "openai", "anthropic"]
+ProviderKind = Literal["magpie", "openai-compatible", "deepseek", "openai", "anthropic"]
+ThinkingLevel = Literal["off", "minimal", "low", "medium", "high"]
+
+THINKING_LEVELS: tuple[ThinkingLevel, ...] = ("off", "minimal", "low", "medium", "high")
+CONFIG_SCHEMA_VERSION = 2
 
 PROVIDER_DEFAULTS: dict[ProviderKind, dict[str, Any]] = {
+    "magpie": {
+        "base_url": "http://127.0.0.1:3425/v1",
+        "model": "deepseek/deepseek-chat",
+        "env_var": "MAGPIE_GATEWAY_KEY",
+    },
     "openai-compatible": {
         "base_url": "https://api.openai.com/v1",
         "model": "gpt-4o-mini",
@@ -42,12 +51,31 @@ PROVIDER_DEFAULTS: dict[ProviderKind, dict[str, Any]] = {
 }
 
 
+def detect_magpie_base_url() -> str:
+    env_addr = os.environ.get("MAGPIE_ADDR", "").strip()
+    if env_addr:
+        url = env_addr if env_addr.startswith(("http://", "https://")) else f"http://{env_addr}"
+        return url.rstrip("/") + "/v1" if not url.rstrip("/").endswith("/v1") else url.rstrip("/")
+    gateway_file = Path.home() / ".config" / "magpie" / "gateway.json"
+    if gateway_file.is_file():
+        try:
+            data = json.loads(gateway_file.read_text(encoding="utf-8"))
+            addr = str(data.get("addr") or data.get("listen") or "").strip()
+            if addr:
+                url = addr if addr.startswith(("http://", "https://")) else f"http://{addr}"
+                return url.rstrip("/") + "/v1" if not url.rstrip("/").endswith("/v1") else url.rstrip("/")
+        except Exception:
+            pass
+    return str(PROVIDER_DEFAULTS["magpie"]["base_url"])
+
+
 @dataclass(slots=True)
 class ModelProfile:
-    provider: ProviderKind = "openai-compatible"
-    model: str = "deepseek-chat"
-    base_url: str = "https://api.deepseek.com/v1"
+    provider: ProviderKind = "magpie"
+    model: str = "deepseek/deepseek-chat"
+    base_url: str = "http://127.0.0.1:3425/v1"
     api_key: str = ""
+    thinking_level: ThinkingLevel = "off"
     context_window: int = 128_000
     max_tokens: int = 8_192
 
@@ -55,13 +83,77 @@ class ModelProfile:
         if self.api_key.strip():
             return self.api_key.strip()
         env_var = PROVIDER_DEFAULTS[self.provider]["env_var"]
-        return os.environ.get(env_var, "").strip()
+        env_val = os.environ.get(env_var, "").strip()
+        if env_val:
+            return env_val
+        if self.provider == "magpie":
+            return "magpie"
+        return ""
 
 
 @dataclass(slots=True)
 class AppConfig:
-    active: ModelProfile | None = None
-    schema_version: int = 1
+    active_profile: str | None = None
+    profiles: dict[str, ModelProfile] = field(default_factory=dict)
+    schema_version: int = CONFIG_SCHEMA_VERSION
+
+    @property
+    def active(self) -> ModelProfile | None:
+        if self.active_profile and self.active_profile in self.profiles:
+            return self.profiles[self.active_profile]
+        return None
+
+    @active.setter
+    def active(self, profile: ModelProfile | None) -> None:
+        if profile is None:
+            self.active_profile = None
+            return
+        name = self.active_profile or "default"
+        self.profiles[name] = profile
+        self.active_profile = name
+
+    def upsert_profile(self, name: str, profile: ModelProfile, *, activate: bool = True) -> str:
+        clean = name.strip() or "default"
+        self.profiles[clean] = profile
+        if activate:
+            self.active_profile = clean
+        return clean
+
+    def select_profile(self, name: str) -> ModelProfile:
+        clean = name.strip()
+        if clean not in self.profiles:
+            raise KeyError(f"Profile not found: {clean}")
+        self.active_profile = clean
+        return self.profiles[clean]
+
+    def delete_profile(self, name: str) -> None:
+        clean = name.strip()
+        if clean not in self.profiles:
+            raise KeyError(f"Profile not found: {clean}")
+        del self.profiles[clean]
+        if self.active_profile == clean:
+            self.active_profile = next(iter(self.profiles), None)
+
+    def list_profile_names(self) -> list[str]:
+        return list(self.profiles.keys())
+
+
+def _parse_profile(raw: dict[str, Any]) -> ModelProfile:
+    provider = raw.get("provider", "openai-compatible")
+    if provider not in PROVIDER_DEFAULTS:
+        provider = "openai-compatible"
+    thinking = raw.get("thinking_level", "off")
+    if thinking not in THINKING_LEVELS:
+        thinking = "off"
+    return ModelProfile(
+        provider=provider,  # type: ignore[arg-type]
+        model=str(raw.get("model", "")).strip(),
+        base_url=str(raw.get("base_url", "")).strip(),
+        api_key=str(raw.get("api_key", "")),
+        thinking_level=thinking,  # type: ignore[arg-type]
+        context_window=int(raw.get("context_window", 128_000)),
+        max_tokens=int(raw.get("max_tokens", 8_192)),
+    )
 
 
 def load_config(paths: AgentPaths | None = None) -> AppConfig:
@@ -69,29 +161,44 @@ def load_config(paths: AgentPaths | None = None) -> AppConfig:
     if not resolved.config_path.exists():
         return AppConfig()
     raw = json.loads(resolved.config_path.read_text(encoding="utf-8"))
+    version = int(raw.get("schema_version", 1))
+
+    # v2 multi-profile schema
+    profiles_raw = raw.get("profiles")
+    if isinstance(profiles_raw, dict):
+        profiles: dict[str, ModelProfile] = {}
+        for name, item in profiles_raw.items():
+            if isinstance(name, str) and isinstance(item, dict):
+                profiles[name] = _parse_profile(item)
+        active_name = raw.get("active_profile")
+        if not isinstance(active_name, str) or active_name not in profiles:
+            active_name = next(iter(profiles), None)
+        return AppConfig(
+            active_profile=active_name,
+            profiles=profiles,
+            schema_version=max(version, CONFIG_SCHEMA_VERSION),
+        )
+
+    # Smooth migration from v1 single-profile schema
     active_raw = raw.get("active")
-    if not isinstance(active_raw, dict):
-        return AppConfig(schema_version=int(raw.get("schema_version", 1)))
-    provider = active_raw.get("provider", "openai-compatible")
-    if provider not in PROVIDER_DEFAULTS:
-        provider = "openai-compatible"
-    profile = ModelProfile(
-        provider=provider,
-        model=str(active_raw.get("model", "")).strip(),
-        base_url=str(active_raw.get("base_url", "")).strip(),
-        api_key=str(active_raw.get("api_key", "")),
-        context_window=int(active_raw.get("context_window", 128_000)),
-        max_tokens=int(active_raw.get("max_tokens", 8_192)),
-    )
-    return AppConfig(active=profile, schema_version=int(raw.get("schema_version", 1)))
+    if isinstance(active_raw, dict):
+        profile = _parse_profile(active_raw)
+        return AppConfig(
+            active_profile="default",
+            profiles={"default": profile},
+            schema_version=CONFIG_SCHEMA_VERSION,
+        )
+
+    return AppConfig(schema_version=CONFIG_SCHEMA_VERSION)
 
 
 def save_config(config: AppConfig, paths: AgentPaths | None = None) -> Path:
     resolved = paths or AgentPaths()
     resolved.home.mkdir(parents=True, exist_ok=True)
     payload = {
-        "schema_version": config.schema_version,
-        "active": asdict(config.active) if config.active is not None else None,
+        "schema_version": CONFIG_SCHEMA_VERSION,
+        "active_profile": config.active_profile,
+        "profiles": {name: asdict(prof) for name, prof in config.profiles.items()},
     }
     fd, tmp_name = tempfile.mkstemp(prefix=".config-", dir=resolved.home)
     try:
@@ -113,12 +220,16 @@ def build_provider_and_model(profile: ModelProfile) -> tuple[Any, Any]:
     if not model_id:
         raise ValueError("Model name cannot be empty")
 
-    if profile.provider == "openai-compatible":
+    if profile.provider in ("openai-compatible", "magpie"):
         if not base_url:
-            base_url = PROVIDER_DEFAULTS["openai-compatible"]["base_url"]
+            base_url = (
+                detect_magpie_base_url()
+                if profile.provider == "magpie"
+                else str(PROVIDER_DEFAULTS["openai-compatible"]["base_url"])
+            )
         provider = OpenAICompletionsProvider(
             base_url=base_url,
-            name="openai-compatible",
+            name=profile.provider,
             api_key=api_key or None,
         )
         model = provider.model(
