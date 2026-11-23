@@ -172,35 +172,33 @@ Akashic 的后台学习分为两条独立链路，分别产出长期知识与可
 
 ---
 
-## 2. 运行形态、存储边界与多端接口约束
+## 2. 运行形态、存储边界与接口预留
 
-为避免后期重构，Runtime 与存储层在设计阶段必须遵守以下三项硬约束：
+**当前阶段范围收敛**：本期专注 **本地 TUI / CLI** 与本地核心能力实现；**Web 端（Next.js / Electron）与云端部署（阿里云 ECS / Cloudflare）均先搁置**，仅在代码架构层面保留清晰的接口边界与跨平台卫生，避免后期推倒重来。
 
-### 2.1 无头核心 + 统一 Web 接口（兼容 TUI / Next.js / Electron）
-- **核心与前端彻底解耦**：`AgentRuntime`、`ContextHarness`、记忆与任务调度必须完全不依赖 Textual / TTY，作为无头（Headless）Python 引擎运行。
-- **统一服务协议**：预留标准 **HTTP + SSE**（按需扩展 WebSocket）服务层（`server/`），对外暴露：
-  - 会话生命周期（新建、列表、恢复、重命名、消息历史分页）；
-  - 对话流式输出与实时中断（SSE 事件流 + `abort` 接口）；
-  - 上下文与文件管理（文件上传绑定、版本查询、主动撤销、记忆/事实查询）；
-  - 后台任务状态与验收回执推送。
-- **多端平等接入**：Textual TUI、Next.js Web 前端、Electron 桌面壳全部作为薄客户端消费同一套协议与事件格式，业务逻辑只写一份在 Python 后端。
+### 2.1 无头核心 + Web 接口契约预留（当前专注 TUI / CLI）
+- **核心与前端彻底解耦**：`AgentRuntime`、`ContextHarness`、记忆与任务调度完全不依赖 Textual / TTY，作为无头（Headless）Python 引擎运行；当前由 Textual TUI 与 CLI 作为唯一实现客户端。
+- **未来 Web / Electron 接口预留**：后端 Service 层方法按以下能力域保持纯 Python / JSON 可序列化签名，未来挂 FastAPI / Starlette（HTTP + SSE）即可直接向 Next.js / Electron 暴露，**本期暂不实现前端与 HTTP 服务**：
+  - **会话历史**：新建、列表、分页读取历史消息、恢复、重命名、清空；
+  - **模型选择**：列出已配置 Profile / Magpie 模型与路由组、切换当前模型与 `thinking_level`；
+  - **工作区设置**：查看/切换当前 `cwd`、绑定/查看/主动撤销临时文件上下文；
+  - **MCP 与 Skills**：查看已连接 MCP Server 与工具清单、启停/重载本地 Skills 与 Prompt 模板；
+  - **对话流与任务**：发送消息、流式事件订阅、中断生成（`abort`）、查询后台任务与验收状态。
 
 ### 2.2 统一 SQLite 持久化接口（对话与记忆权威底座）
-- 在核心层抽象独立的 **SQLite Storage 接口**（WAL 模式 + 外键约束 + schema 版本迁移机制），作为所有持久化状态的唯一权威，统一承载：
+- 在核心层抽象独立的 **SQLite Storage 接口**（WAL 模式 + 外键约束 + schema 版本迁移机制），作为所有本地持久化状态的唯一权威，统一承载：
   - 原始会话日志（Ledger）与不可变消息 ID；
   - 会话压缩摘要与跨会话任务检查点；
   - 长期记忆（偏好、语义事实、提炼任务、学习游标、收据）；
   - 附件/工具产物元数据与文件绑定/撤销状态；
   - 后续 Multi-Agent 的 `task / run` 租约状态机。
-- 上层业务只依赖存储接口（Repository / Store 契约），不直接散落裸 SQL；路径统一通过 `AgentPaths` 解析，确保测试可用临时库、单机/服务器均可通过 `PERSONAL_AGENT_HOME` 自由指定挂载卷。
+- 上层业务只依赖存储接口（Repository / Store 契约），不直接散落裸 SQL；路径统一通过 `AgentPaths` 解析，确保测试可用临时库、本地可通过 `PERSONAL_AGENT_HOME` 自由指定目录。
 
-### 2.3 云服务器与公网部署兼容（阿里云 ECS / Cloudflare）
-- **无头服务器模式**：提供独立服务端启动入口（如 `personal-agent serve`），不加载 TUI 依赖即可在 Linux 服务器或 Docker 容器中 7×24 常驻运行。
-- **跨平台与无硬编码**：所有路径操作使用 `pathlib.Path`，严禁依赖 Windows 盘符、本机绝对路径或交互式浏览器弹窗；模型凭据、监听地址、存储路径与服务密钥全部支持环境变量配置。
-- **反代与安全预留（适配阿里云 ECS + Cloudflare）**：
-  - 支持监听自定义 `host:port`（默认 `127.0.0.1`，云端可配 `0.0.0.0`），并预留 Bearer Token 鉴权中间件与 CORS 白名单；
-  - SSE 流式接口显式设置防代理缓冲响应头（如 `Cache-Control: no-cache`、`X-Accel-Buffering: no`），避免经 Nginx / 阿里云 SLB / Cloudflare 转发时流式输出被攒包；
-  - 推荐部署分工：Python 有状态后端（SQLite WAL + 本地工作区/Worktree）部署在阿里云 ECS / 容器持久化卷，Next.js 前端与公网接入层可托管或经 Cloudflare（Tunnel / Proxy / Access）暴露，外部回调预留签名校验与持久去重接口。
+### 2.3 云端部署预留（当前搁置，仅保持代码卫生）
+- 阿里云 ECS / Cloudflare 公网部署、容器化、公网鉴权与远程对象存储接入**均暂不实施**。
+- 开发本地功能时仅遵守两条低成本卫生规范，为未来上云留好退路：
+  1. 路径统一使用 `pathlib.Path` + `AgentPaths`，不硬编码本机盘符或绝对路径；
+  2. 存储与对象层通过 `Store` / `BlobStore` 抽象接口访问，未来迁 Postgres / OSS / R2 时无需改上层业务逻辑。
 
 ---
 
@@ -331,13 +329,15 @@ Akashic 的后台学习分为两条独立链路，分别产出长期知识与可
 
 ## 7. 分阶段交付路线图（Milestones）
 
-严格遵循「单切片闭环 + 离线可验证」原则推进，每个阶段均以离线测试与真实场景验收作为完成判据：
+严格遵循「专注本地 TUI / CLI、单切片闭环、离线可验证」原则推进，每个阶段均以离线测试与真实场景验收作为完成判据：
 
-| 阶段 | 核心交付 | 验收标准 |
+| 阶段 | 核心交付（全本地） | 验收标准 |
 | :--- | :--- | :--- |
-| **M0（已完成）** | 独立仓库骨架、隔离状态目录、`read/write/edit/bash` 沙箱、轻量暗色 Textual TUI 与 `/setup` | `uv run pytest -v` 全绿，TUI 可独立配模型并跑通工具调用 |
-| **M1** | 命令注册表、`magpie` 与多 Profile `/model`（含 `thinking_level`）、SQLite WAL 会话持久化（`/new` `/resume` `/name`）与 Skills/Prompts 接入 | 断电重启恢复会话无损，可直连本地 `magpie` 网关 |
-| **M2** | 第 1 章上下文 Harness：Ledger 全文索引、四层记忆、双路语义召回、去重预算门控与文件绑定/主动撤销 | 通过 1.5 节跨会话接续与 `deploy.md` 撤销端到端验收 |
-| **M3** | 第 2 章无头 HTTP + SSE 服务（`personal-agent serve`）与 MCP / 浏览器扩展层 | 支持 Linux 容器无头运行、鉴权与 Next.js / Electron 接入 |
-| **M4** | 第 5 章 Multi-Agent 编排器：`task / run / event` 状态机、租约心跳、Worktree 子进程隔离、有限返工与三重校验 | 单机单 worker 跑通崩溃恢复、2 次返工转 `needs_human` 与独立 `sha256`/单测验收 |
-| **M5** | 第 4 章小号 Gmail 独立邮箱（三层存储 + 审批闸门）与签名 Webhook 发布通知 | 通过幂等去重、线程回复头、Prompt Injection 清洗与 L1 审批闸门测试 |
+| **M0（已完成）** | 独立仓库骨架、隔离状态目录、`read/write/edit/bash` 沙箱、暗色 Textual TUI 与 `/setup` | `uv run pytest -v` 全绿，TUI 可独立配模型并跑通工具调用 |
+| **M1** | 命令注册表与 `/` 补全、`magpie` 与多 Profile `/model`（含 `thinking_level`）、SQLite WAL 会话持久化（`/new` `/resume` `/name`）与 `/session` `/tools` `/system` | 重启恢复会话无损，可直连本地 `magpie` 网关，日常可在终端稳定使用 |
+| **M2-A** | 第 1 章确定性 Harness：预算门控与压缩记录、`MEMORY.md` 常驻偏好、跨会话任务检查点、SQLite `FTS5` 全文检索、`BlobStore` 附件身份与**主动撤销** | 通过 1.5 节跨会话接续、全文命中与 `deploy.md` 撤销端到端验收 |
+| **M2-B** | 第 1 章概率与后台层：向量直查（`dense`）+ 联想补全图（`completion`）三路汇合去重，后台异步提炼 `topics/` 语义事实（带收据原子提交） | 三路召回各自有效且按消息 ID 严格去重，重启可续跑提炼任务 |
+| **M3** | 本地扩展生态：复用 `pi_python.plugins` 接入 `/skills` `/prompts` `/reload`，启用 `pi_python.mcp` 挂载本地 MCP（如 `magpie mcp image` / Playwright MCP） | TUI 内可查看并调用 Skills 与 MCP 工具，按需加载不撑爆上下文 |
+| **M4** | 第 5 章本地 Multi-Agent 编排器：`task / run / event` 状态机、租约心跳、`git worktree` 子进程执行、有限返工与三重硬校验 | 单机单 worker 跑通崩溃恢复、2 次返工转 `needs_human` 与独立 `sha256`/单测验收 |
+| **M5** | 第 4 章小号 Gmail 独立邮箱：本地三层存储（`BlobStore` + SQLite WAL + FTS5）、只读检索、摘要简报与 L1 审批发信闸门 | 通过幂等去重、线程回复头、Prompt Injection 清洗与审批闸门测试 |
+| **远期预留（暂搁置）** | HTTP + SSE 服务端（暴露会话历史 / 模型选择 / 工作区 / MCP / Skills 接口）、Next.js / Electron 客户端、签名 Webhook 与阿里云 ECS / Cloudflare 云端部署 | 待本地 M1–M5 核心闭环跑稳后再独立立项推进 |
