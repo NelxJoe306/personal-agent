@@ -1,0 +1,28 @@
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+
+
+def resolve_home() -> Path:
+    raw = os.environ.get("PERSONAL_AGENT_HOME", "").strip()
+    if not raw:
+        return Path.home() / ".personal-agent"
+    path = Path(raw).expanduser()
+    if not path.is_absolute():
+        raise ValueError("PERSONAL_AGENT_HOME must be an absolute path")
+    return path
+
+
+@dataclass(frozen=True, slots=True)
+class AgentPaths:
+    home: Path = field(default_factory=resolve_home)
+
+    @property
+    def config_path(self) -> Path:
+        return self.home / "config.json"
+
+    @property
+    def sessions_dir(self) -> Path:
+        return self.home / "sessions"

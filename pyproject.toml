@@ -1,0 +1,37 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "personal-agent"
+version = "0.1.0"
+description = "Standalone Personal Agent Harness with a lightweight Textual TUI built on pi-python-core."
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "pi-python-core",
+    "rich>=13.0",
+    "textual>=1.0",
+    "typer>=0.12",
+]
+
+[project.scripts]
+personal-agent = "personal_agent.cli:app"
+pa = "personal_agent.cli:app"
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+    "pytest-asyncio>=0.24",
+]
+
+[tool.uv.sources]
+pi-python-core = { path = "../pi-agent-core-python", editable = true }
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/personal_agent"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
