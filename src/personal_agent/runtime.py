@@ -6,7 +6,16 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from pi_python import Agent, AssistantMessage, Event, Message, RunLimits, SystemMessage, TextContent
+from pi_python import (
+    Agent,
+    AssistantMessage,
+    Event,
+    Hooks,
+    Message,
+    RunLimits,
+    SystemMessage,
+    TextContent,
+)
 
 from .config import (
     AppConfig,
@@ -214,6 +223,19 @@ class AgentRuntime:
             return [m for m in self._agent.state.messages if not isinstance(m, SystemMessage)]
         return self.store.load_messages(self.session.id)
 
+    def _transform_context(self, messages: list[Message], *_args: Any) -> list[Message]:
+        updated: list[Message] = []
+        replaced_system = False
+        for msg in messages:
+            if isinstance(msg, SystemMessage) and not replaced_system:
+                updated.append(SystemMessage(self.effective_system_prompt()))
+                replaced_system = True
+            else:
+                updated.append(msg)
+        if not replaced_system:
+            updated.insert(0, SystemMessage(self.effective_system_prompt()))
+        return updated
+
     def _build_agent(
         self,
         provider: Any,
@@ -230,6 +252,7 @@ class AgentRuntime:
             thinking_level=None if thinking_level == "off" else thinking_level,
             tools=self._tools,
             messages=list(messages) if messages else None,
+            hooks=Hooks(transform_context=self._transform_context),
             limits=RunLimits(max_model_requests=25, max_tool_calls=50),
         )
         for listener in self._listeners:
