@@ -202,20 +202,46 @@ Akashic 的后台学习分为两条独立链路，分别产出长期知识与可
 
 ---
 
-## 3. 模型网关与额度治理（接入 Magpie）
+## 3. 模块化架构与高韧性 Runtime（含 Magpie 网关）
 
-本机与云端部署均支持接入本地/自托管的 **[Magpie](https://usemagpie.ai)** 统一网关（默认监听 `http://127.0.0.1:3425`），将多模型路由、订阅账号复用、额度负载均衡与出站隐私脱敏下沉到网关层，保持 `personal-agent` 核心轻量。
+为保证系统从个人自用演进为可复用底座，Runtime 层围绕**可组合扩展、有界与超时控制、双层模型负载均衡、锁定依赖与损坏恢复**四项工程机制构建。
 
-### 3.1 接入方式
-1. **标准 OpenAI / Anthropic 协议直连（立即可用）**：
-   - OpenAI 兼容入口：`base_url = "http://127.0.0.1:3425/v1"`，Anthropic 入口：`base_url = "http://127.0.0.1:3425"`；
-   - `api_key` 使用 `magpie`（本机默认）或通过 `magpie gateway-key add personal-agent` 签发的专属受限密钥（可独立限制可用模型、账号组、并发数与日/月 Token 或费用上限）；
-   - `model` 支持直接填 `provider/model`（如 `deepseek/deepseek-chat`）或路由组 `group/<id>`（自动在多账号/多服务商间切换，额度用尽或 429 时无感故障转移）。
-2. **配置预设与服务发现（待实现）**：
-   - 在 `config.py` 新增 `magpie` Provider 预设：优先读取 `MAGPIE_ADDR` / `MAGPIE_GATEWAY_KEY`，本机未显式配置时可探测 `~/.config/magpie/gateway.json` 监听地址；
-   - 云端部署（阿里云 ECS）时，同机运行 `magpie serve` 与 `personal-agent serve`，通过环回地址通信，凭据不出本机/内网。
-3. **能力扩展复用**：
-   - 后续接入 `pi_python.mcp` 时，可直接通过 stdio 挂载 `magpie mcp image` 与搜索工具，复用于多模态生图/识图与联网检索，避免在 `personal-agent` 内重复维护各家检索/生图 SDK。
+### 3.1 五维可组合扩展层与持久化协同
+- 在 `src/personal_agent/runtime_ext.py` 定义统一的扩展装配契约（`setup(ctx)` / `health_check()` / `aclose()`），将 Runtime 能力显式拆分为五个可组合扩展点，禁止将业务逻辑写死在单一大类内：
+  1. **会话（`session`）**：Ledger 持久化、会话切换与重启恢复；
+  2. **任务（`tasks`）**：后台任务入队、租约认领与完成事件回流；
+  3. **工具（`tools`）**：工作区沙箱工具、MCP 工具与按角色过滤；
+  4. **记忆（`memory`）**：`transform_context` 按需注入、预算门控与后台提炼；
+  5. **交付（`delivery`）**：PR / patch、审批发信与真实外部回执记录。
+- **持久化驱动后台协同**：前后台与各子模块之间不依赖进程内内存状态传信，统一通过 SQLite WAL 持久表（`ledger_messages`、`event`、`memory_jobs`、`task`）协作，进程崩溃或重启后可断点续跑。
+
+### 3.2 有界队列与分阶段超时
+- **有界队列（Bounded Queues）**：
+  - 前台流式渲染使用 `pi_python.EventQueue(maxsize=128, drop_text_updates=True)`，背压满时仅丢弃可重绘的 `text_delta` 并显式计数 `dropped_updates`，绝不丢弃工具结果与终结事件；
+  - 后台 `event`、`memory_jobs`、`task` 队列均设显式未完成上限（默认 `max_pending = 100`）与单批上限（默认 `batch_size = 32`），满载时返回明确背压信号，防止突发流量撑爆内存或数据库。
+- **分阶段超时（`RuntimeTimeouts`）**：拆分为四段独立可配超时，避免单一全局超时掩盖故障点：
+  1. `model_request_timeout`（单次模型 HTTP/SSE 请求，默认 `60s`）；
+  2. `tool_execution_timeout`（单次工具或 Shell 子进程执行，默认 `60s`）；
+  3. `run_timeout`（整轮 Agent Run 上限，默认 `300s`，透传给 `pi_python.RunLimits`）；
+  4. `shutdown_grace_timeout`（优雅退出时等待在途落盘与后台尾部提交的宽限期，默认 `3s`，超时即释放租约安全退出）。
+
+### 3.3 模型额度负载均衡（Magpie 网关 + FailoverProvider 双层机制）
+1. **网关层（主力：接入 [Magpie](https://usemagpie.ai)）**：
+   - 默认直连本机/自托管网关 `http://127.0.0.1:3425/v1`（自动探测 `MAGPIE_ADDR` 或 `~/.config/magpie/gateway.json`），支持使用 `magpie gateway-key add personal-agent` 签发受限密钥；
+   - `model` 支持 `provider/model` 或路由组 `group/<id>`，将多订阅账号轮换、429 无感切流、配额追踪与出站敏感信息脱敏下沉到网关层；
+   - 后续接入 `pi_python.mcp` 时可直接挂载 `magpie mcp image` 与搜索工具，复用多模态与联网检索能力。
+2. **应用层兜底（`FailoverProvider`）**：
+   - 支持为任意 Profile 配置 `fallback_profiles: list[str]` 与冷却窗口（`cooldown_seconds = 60`）；
+   - 当脱离 Magpie 直连多家 API Key 遇到 `429 / 5xx / 额度耗尽` 时，自动标记当前 Profile 进入冷却期并无缝切流到下一个健康 Profile，离线可通过 `ScriptedProvider` 完整测试。
+
+### 3.4 锁定依赖、扩展哈希校验与自动恢复机制
+- **锁定依赖**：核心与开发依赖全部通过 `uv.lock` 锁定精确版本；对外发布或迁移部署时将 `pi-python-core` 锁定为精确 Git commit hash 或 PyPI 版本，杜绝隐式漂移。
+- **本地扩展哈希锁（`extensions/lockfile.py`）**：
+  - 在 `~/.personal-agent/extensions/lock.json` 记录每个本地扩展/Skill 包的路径、版本与整包文件树的 **SHA-256 校验和**；
+  - 启动加载扩展前强制校验哈希，发现文件被意外篡改或损坏时拒绝加载并输出诊断，不静默执行脏代码。
+- **原子替换与损坏自愈**：
+  - 本地扩展安装/更新遵循 `临时 staging 目录 → 校验哈希与启动自检 → 原子替换`；
+  - 写入 `config.json` 与扩展清单前自动保留 `last_known_good` 快照（`.bak`）；若新配置解析失败或新扩展自检报错，自动回滚到上一个已知可用快照并记录恢复诊断，保障主程序始终可启动。
 
 ---
 
@@ -334,7 +360,8 @@ Akashic 的后台学习分为两条独立链路，分别产出长期知识与可
 | 阶段 | 核心交付（全本地） | 验收标准 |
 | :--- | :--- | :--- |
 | **M0（已完成）** | 独立仓库骨架、隔离状态目录、`read/write/edit/bash` 沙箱、暗色 Textual TUI 与 `/setup` | `uv run pytest -v` 全绿，TUI 可独立配模型并跑通工具调用 |
-| **M1** | 命令注册表与 `/` 补全、`magpie` 与多 Profile `/model`（含 `thinking_level`）、SQLite WAL 会话持久化（`/new` `/resume` `/name`）与 `/session` `/tools` `/system` | 重启恢复会话无损，可直连本地 `magpie` 网关，日常可在终端稳定使用 |
+| **M1（已完成）** | 命令注册表与 `/` 补全、`magpie` 与多 Profile `/model`（含 `thinking_level`）、SQLite WAL 会话持久化（`/new` `/resume` `/name`）与 `/session` `/tools` `/system` | 重启恢复会话无损，可直连本地 `magpie` 网关，日常可在终端稳定使用 |
+| **M1.5** | 第 3 章高韧性 Runtime：五维可组合扩展契约、有界队列与四段超时（`RuntimeTimeouts`）、`FailoverProvider` 冷却切流、本地扩展 SHA-256 哈希锁与 `last_known_good` 自动恢复 | 离线单测覆盖 429 冷却切换、超时释放、哈希篡改拦截与坏配置自动回滚 |
 | **M2-A** | 第 1 章确定性 Harness：预算门控与压缩记录、`MEMORY.md` 常驻偏好、跨会话任务检查点、SQLite `FTS5` 全文检索、`BlobStore` 附件身份与**主动撤销** | 通过 1.5 节跨会话接续、全文命中与 `deploy.md` 撤销端到端验收 |
 | **M2-B** | 第 1 章概率与后台层：向量直查（`dense`）+ 联想补全图（`completion`）三路汇合去重，后台异步提炼 `topics/` 语义事实（带收据原子提交） | 三路召回各自有效且按消息 ID 严格去重，重启可续跑提炼任务 |
 | **M3** | 本地扩展生态：复用 `pi_python.plugins` 接入 `/skills` `/prompts` `/reload`，启用 `pi_python.mcp` 挂载本地 MCP（如 `magpie mcp image` / Playwright MCP） | TUI 内可查看并调用 Skills 与 MCP 工具，按需加载不撑爆上下文 |
