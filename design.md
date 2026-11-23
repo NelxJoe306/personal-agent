@@ -1,0 +1,343 @@
+# Personal Agent 架构设计文档
+
+更新日期：2026-11-23  
+适用仓库：`personal-agent`（基于 `pi-python-core` 构建）  
+状态：架构基线 v1（面向本地开发与云端常驻演进）
+
+> **核心定位**：围绕 `pi-python-core` 轻量执行内核，打造面向长期的 **Personal Agent Harness**。所有长周期状态（对话、四层记忆、文件撤销、邮件事件、多 Agent 任务租约）全部下沉至 Agent 外部的确定性存储与状态机，前端（TUI / Next.js / Electron）与模型网关（Magpie）均保持松耦合可替换。
+
+---
+
+## 0. 系统全景与模块边界
+
+```mermaid
+flowchart TB
+    subgraph Clients["多端薄客户端 / 外部触达"]
+        TUI["Textual TUI"]
+        WEB["Next.js / Electron"]
+        HOOK["签名 Webhook / Cron / Gmail"]
+    end
+
+    subgraph Core["无头核心 (Headless Personal Agent Runtime)"]
+        API["HTTP + SSE 服务层 (server/)"]
+        RT["AgentRuntime (pi-python-core)"]
+        CH["上下文 Harness (harness/)"]
+        ORCH["Multi-Agent 编排器 (orchestrator/)"]
+        EXT["扩展层 (MCP / Skills / 浏览器 / 多模态)"]
+    end
+
+    subgraph Infra["持久化与网关底座"]
+        DB["统一存储契约 (SQLite WAL / Postgres)"]
+        BLOB["对象存储 (BlobStore / OSS / R2)"]
+        WT["Git Worktree 子进程执行器"]
+        GW["Magpie 统一模型网关 (:3425)"]
+    end
+
+    TUI --> RT
+    WEB --> API --> RT
+    HOOK --> API --> DB
+    RT <--> CH
+    RT <--> EXT
+    RT --> GW
+    CH <--> DB
+    CH <--> BLOB
+    ORCH <--> DB
+    ORCH --> WT
+    WT --> GW
+```
+
+### 目录与职责规划
+
+| 目录 / 模块 | 职责 | 依赖方向 |
+| :--- | :--- | :--- |
+| `src/personal_agent/paths.py` & `config.py` | 独立状态目录（`~/.personal-agent`）与多 Profile / Magpie 网关配置 | 无内部依赖 |
+| `src/personal_agent/storage/` | 统一 SQLite WAL（兼容 Postgres）与 `BlobStore` 契约：Ledger、记忆、邮件、事件、任务租约 | `paths` |
+| `src/personal_agent/harness/` | 上下文构建、Token 预算门控、三路召回、文件身份绑定与主动撤销 | `storage`, `pi_python` |
+| `src/personal_agent/runtime.py` | 对 `pi_python.Agent` 的薄封装，组装 Hooks、工具、MCP 与模型会话 | `config`, `harness`, `tools`, `extensions` |
+| `src/personal_agent/orchestrator/` | `task / run / event` 确定性状态机、租约心跳、Worktree 子进程执行与三重校验 | `storage`, `runtime` |
+| `src/personal_agent/channels/mail/` | 独立邮箱适配器（Gmail API / 子域转发）、三层存储、线程归并与审批闸门 | `storage`, `runtime` |
+| `src/personal_agent/extensions/` | MCP 客户端、Skills / Prompt 模板、浏览器与多模态工具注册 | `pi_python` |
+| `src/personal_agent/server/` | 无头 HTTP + SSE API 与签名 Webhook 入口（兼容阿里云 ECS / Cloudflare） | `runtime`, `orchestrator`, `storage` |
+| `src/personal_agent/tui/` | 轻量 Textual 终端客户端（不含业务逻辑） | `runtime` |
+
+---
+
+## 1. 上下文 Harness 与记忆系统（基于 Akashic Agent）
+
+本节以 [Akashic Agent (`86428bb`)](https://github.com/kachofugetsu09/akashic-agent/tree/86428bb9b1d7e164f3e92adb15fdca0523709876) 为参考底座，沿用其三条核心链路：
+
+1. **Ledger**：保存不可变的原始会话日志与附件引用；
+2. **Markdown Memory**：从已提交原文提炼长期知识；
+3. **Akasha**：检索历史并返回短预览与稳定引用。
+
+在此基础上，本方案补齐三项**设计扩展**：**跨会话任务检查点**、**会话全文索引**与**临时文件主动撤销**。
+
+### 1.1 四层记忆体系
+
+| 层级 | 存储与职责 | 进入上下文的时机 |
+| :--- | :--- | :--- |
+| **常驻偏好** | 沿用 `MEMORY.md`，保存用户明确表达、跨会话稳定的偏好（如输出语言、工具习惯） | 在适用范围内随常驻档案加载，严格控制总量 |
+| **任务摘要** | 借用 Akashic 的版本化记录设计，按 `task_id` 保存目标、已确认进展、阻塞、下一步及原始证据引用（*设计扩展*） | 新会话恢复同一任务时，加载最新有效检查点 |
+| **会话全文** | 沿用 SQLite Ledger，保存原始消息、工具调用与结果、附件引用；消息 ID 用于回查出处 | 近期原文直接进入上下文，较早原文通过检索与引用按需读取 |
+| **语义事实** | 沿用 `topics/` 主题分层，保存可复用的项目知识、环境事实与排障经验；每条记录带来源、适用范围与有效状态 | 当前问题相关且适用范围匹配时，按需注入 |
+
+**任务摘要与会话压缩摘要的更新分工**：
+- **会话压缩摘要**：记录覆盖了哪些消息、哪些消息实际送去摘要、哪些因预算省略；
+- **任务检查点**：在关键进展确认后更新，记录“做到了哪一步”。例如部署工具已返回成功、健康检查尚未执行时，跨会话恢复应同时保留这两项状态，原始工具结果可按引用回查。
+
+参考源码：[Ledger 存储](https://github.com/kachofugetsu09/akashic-agent/blob/86428bb9b1d7e164f3e92adb15fdca0523709876/plugins/ledger/log.py#L174) · [压缩摘要记录](https://github.com/kachofugetsu09/akashic-agent/blob/86428bb9b1d7e164f3e92adb15fdca0523709876/plugins/compaction/records.py#L67)
+
+---
+
+### 1.2 后台沉淀：从已提交原文提炼可复用知识
+
+Akashic 的后台学习分为两条独立链路，分别产出长期知识与可检索历史：
+- **Markdown Memory 提炼链路**：当一条已提交的模型回复确实使用了压缩摘要时，后台沿摘要父链定位尚未处理的来源，取出符合条件的完整轮次进行提炼；
+- **Akasha 学习投影链路**：从合格的完整问答构建向量与联想图。
+
+参考源码：[Markdown 提炼入口](https://github.com/kachofugetsu09/akashic-agent/blob/86428bb9b1d7e164f3e92adb15fdca0523709876/plugins/markdown_memory/plugin.py#L784) · [Akasha 学习投影](https://github.com/kachofugetsu09/akashic-agent/blob/86428bb9b1d7e164f3e92adb15fdca0523709876/plugins/akasha/projection.py#L123)
+
+本方案沿用该分工并落实以下提交约束：
+- 提炼模型提出**新增 / 更正 / 撤回**等操作，且必须标出原始消息 ID；
+- **稳定偏好**必须以用户原话为依据；**环境事实**可引用实际工具/验证结果；
+- 提交前严格校验**来源、适用范围与更新目标**；
+- 处理进度与收据随变更原子持久化，进程重启后可断点续跑；
+- **任务检查点**由已确认的进展事件独立触发，因此即使会话结束时尚未触发压缩，新会话仍可无缝接续。
+
+---
+
+### 1.3 按需召回：全文检索 + 双路语义通道
+
+| 召回通道 | 检索机制 | 典型用法 |
+| :--- | :--- | :--- |
+| **全文检索**（*设计扩展*） | 为可检索的 Ledger 文本建立持久全文索引，命中项保留原始消息 ID，作为独立查询入口返回可回源的原文命中 | 精确查找错误码、配置键、日志原句 |
+| **向量直查（Dense）** | 沿用 Akasha 的 `dense` 通道，用当前问题与历史轮次的问答向量进行语义匹配 | 用户换了表述方式，仍能找回同一历史问题 |
+| **联想补全（Completion）** | 沿用 Akasha 的 `completion` 通道，结合当前问题、近期上下文与学习图中的关联关系寻找线索 | 用户说“接着验证”，自动关联前一次部署的验证讨论 |
+
+> 说明：Akashic 已有 BM25 词法信号与主题匹配，本方案将“会话全文索引”明确落实为独立查询入口；“双路语义”特指 **向量直查（`dense`）** 与 **联想补全（`completion`）** 两条通道。
+
+参考源码：[双路召回实现](https://github.com/kachofugetsu09/akashic-agent/blob/86428bb9b1d7e164f3e92adb15fdca0523709876/plugins/akasha/recalls.py#L118) · [主题匹配实现](https://github.com/kachofugetsu09/akashic-agent/blob/86428bb9b1d7e164f3e92adb15fdca0523709876/plugins/markdown_memory/plugin.py#L912)
+
+**汇聚、去重、注入与预算门控规则**：
+1. 三路结果汇合后，Harness 先校验**适用范围与来源有效性**；
+2. 按**原始消息 ID 去重**，并排除当前上下文窗口已出现或已读取的材料；
+3. 自动注入沿用 Akasha 的**短预览 + 稳定引用**模式，模型需要查看具体日志或原话时再显式调用 `fetch_messages`；
+4. 同一用户输入的工具续步复用已选引用，实际回读时重新校验有效性；
+5. 常驻偏好、任务摘要、历史原文、召回预览与工具定义**共同计入单次请求预算**。
+
+参考源码：[按引用召回设计 (ADR 0141)](https://github.com/kachofugetsu09/akashic-agent/blob/86428bb9b1d7e164f3e92adb15fdca0523709876/docs/decisions/0141-akasha-recall-injects-an-index.md) · [上下文构建](https://github.com/kachofugetsu09/akashic-agent/blob/86428bb9b1d7e164f3e92adb15fdca0523709876/plugins/context/plugin.py#L153)
+
+---
+
+### 1.4 文件上下文：身份绑定与主动撤销
+
+沿用 Akashic 的附件身份机制（分配 `artifact_id`、SHA-256 校验内容、绑定到消息、读取时按可见消息筛选并限制注入量），在此基础上新增**文件版本与会话/任务的绑定状态**（同名文件重新上传后拥有独立版本身份与使用范围）。
+
+参考源码：[附件身份与读取校验](https://github.com/kachofugetsu09/akashic-agent/blob/86428bb9b1d7e164f3e92adb15fdca0523709876/plugins/ledger/attachments.py#L153)
+
+**长期知识与临时文档分离及撤销语义**：
+- 临时文档按当前绑定状态与预算进入上下文；其结论经确认后可沉淀为长期事实，但必须保留**文件版本与片段来源**；
+- **主动撤销绑定**时，以下路径全部检查最新绑定状态（相比 Akasha `forget_memory` 仅做召回抑制，文件撤销额外覆盖**按引用读取**与**派生材料**）：
+  1. **自动上下文注入**：即使旧索引仍查出候选，发往模型前强制过滤；
+  2. **按 ID 回读**：拒绝返回已撤销文件或片段正文；
+  3. **后台提炼提交**：阻止基于已撤销文件提交新的派生事实；
+  4. **派生材料联动**：仅依赖该文件的事实停止召回，受影响的任务摘要条目失效；拥有独立证据（如工具执行结果、用户原话）的结论继续有效；
+- **生效边界**：撤销从后续模型调用开始生效，已发出的历史请求无法收回。
+
+参考源码：[召回抑制](https://github.com/kachofugetsu09/akashic-agent/blob/86428bb9b1d7e164f3e92adb15fdca0523709876/plugins/akasha/application/cycle.py#L285) · [原文读取](https://github.com/kachofugetsu09/akashic-agent/blob/86428bb9b1d7e164f3e92adb15fdca0523709876/plugins/akasha/recall_tool.py#L287)
+
+---
+
+### 1.5 端到端验收场景（跨会话接续与文件撤销）
+
+1. **前置会话（会话 A）**：
+   - 用户明确表达偏好：“以后用 `uv` 装依赖”；
+   - 上传临时文档 `deploy.md`（含端口等配置信息）；
+   - 执行部署工具返回成功，健康检查标记为待执行。
+2. **跨会话恢复（会话 B）**：
+   - 恢复同一任务时，上下文应自动包含：`uv` 偏好、部署已完成状态、健康检查待做；
+   - 可通过**全文检索**命中旧日志中的精确错误码；
+   - 可通过**联想补全**找回关联的历史验证记录；
+   - 同一条原始记录被多路通道同时命中时，在注入视图中**只出现一次**。
+3. **文件主动撤销验收**：
+   - 主动撤销 `deploy.md` 绑定；
+   - 下一次请求仍保留 `uv` 偏好与由工具结果证实的部署进度；
+   - 仅由 `deploy.md` 支持的端口信息不再被召回或注入，且无法再通过引用 ID 读出。
+
+该场景一次性验证四项核心指标：
+- [ ] 跨会话任务是否能可靠接续；
+- [ ] 全文检索 / 向量直查 / 联想补全三条路径是否各自有效；
+- [ ] 多路重复命中的证据是否按消息 ID 严格去重；
+- [ ] 文件撤销后旧引用与仅依赖该文件的派生结论是否彻底停止进入模型。
+
+---
+
+## 2. 运行形态、存储边界与多端接口约束
+
+为避免后期重构，Runtime 与存储层在设计阶段必须遵守以下三项硬约束：
+
+### 2.1 无头核心 + 统一 Web 接口（兼容 TUI / Next.js / Electron）
+- **核心与前端彻底解耦**：`AgentRuntime`、`ContextHarness`、记忆与任务调度必须完全不依赖 Textual / TTY，作为无头（Headless）Python 引擎运行。
+- **统一服务协议**：预留标准 **HTTP + SSE**（按需扩展 WebSocket）服务层（`server/`），对外暴露：
+  - 会话生命周期（新建、列表、恢复、重命名、消息历史分页）；
+  - 对话流式输出与实时中断（SSE 事件流 + `abort` 接口）；
+  - 上下文与文件管理（文件上传绑定、版本查询、主动撤销、记忆/事实查询）；
+  - 后台任务状态与验收回执推送。
+- **多端平等接入**：Textual TUI、Next.js Web 前端、Electron 桌面壳全部作为薄客户端消费同一套协议与事件格式，业务逻辑只写一份在 Python 后端。
+
+### 2.2 统一 SQLite 持久化接口（对话与记忆权威底座）
+- 在核心层抽象独立的 **SQLite Storage 接口**（WAL 模式 + 外键约束 + schema 版本迁移机制），作为所有持久化状态的唯一权威，统一承载：
+  - 原始会话日志（Ledger）与不可变消息 ID；
+  - 会话压缩摘要与跨会话任务检查点；
+  - 长期记忆（偏好、语义事实、提炼任务、学习游标、收据）；
+  - 附件/工具产物元数据与文件绑定/撤销状态；
+  - 后续 Multi-Agent 的 `task / run` 租约状态机。
+- 上层业务只依赖存储接口（Repository / Store 契约），不直接散落裸 SQL；路径统一通过 `AgentPaths` 解析，确保测试可用临时库、单机/服务器均可通过 `PERSONAL_AGENT_HOME` 自由指定挂载卷。
+
+### 2.3 云服务器与公网部署兼容（阿里云 ECS / Cloudflare）
+- **无头服务器模式**：提供独立服务端启动入口（如 `personal-agent serve`），不加载 TUI 依赖即可在 Linux 服务器或 Docker 容器中 7×24 常驻运行。
+- **跨平台与无硬编码**：所有路径操作使用 `pathlib.Path`，严禁依赖 Windows 盘符、本机绝对路径或交互式浏览器弹窗；模型凭据、监听地址、存储路径与服务密钥全部支持环境变量配置。
+- **反代与安全预留（适配阿里云 ECS + Cloudflare）**：
+  - 支持监听自定义 `host:port`（默认 `127.0.0.1`，云端可配 `0.0.0.0`），并预留 Bearer Token 鉴权中间件与 CORS 白名单；
+  - SSE 流式接口显式设置防代理缓冲响应头（如 `Cache-Control: no-cache`、`X-Accel-Buffering: no`），避免经 Nginx / 阿里云 SLB / Cloudflare 转发时流式输出被攒包；
+  - 推荐部署分工：Python 有状态后端（SQLite WAL + 本地工作区/Worktree）部署在阿里云 ECS / 容器持久化卷，Next.js 前端与公网接入层可托管或经 Cloudflare（Tunnel / Proxy / Access）暴露，外部回调预留签名校验与持久去重接口。
+
+---
+
+## 3. 模型网关与额度治理（接入 Magpie）
+
+本机与云端部署均支持接入本地/自托管的 **[Magpie](https://usemagpie.ai)** 统一网关（默认监听 `http://127.0.0.1:3425`），将多模型路由、订阅账号复用、额度负载均衡与出站隐私脱敏下沉到网关层，保持 `personal-agent` 核心轻量。
+
+### 3.1 接入方式
+1. **标准 OpenAI / Anthropic 协议直连（立即可用）**：
+   - OpenAI 兼容入口：`base_url = "http://127.0.0.1:3425/v1"`，Anthropic 入口：`base_url = "http://127.0.0.1:3425"`；
+   - `api_key` 使用 `magpie`（本机默认）或通过 `magpie gateway-key add personal-agent` 签发的专属受限密钥（可独立限制可用模型、账号组、并发数与日/月 Token 或费用上限）；
+   - `model` 支持直接填 `provider/model`（如 `deepseek/deepseek-chat`）或路由组 `group/<id>`（自动在多账号/多服务商间切换，额度用尽或 429 时无感故障转移）。
+2. **配置预设与服务发现（待实现）**：
+   - 在 `config.py` 新增 `magpie` Provider 预设：优先读取 `MAGPIE_ADDR` / `MAGPIE_GATEWAY_KEY`，本机未显式配置时可探测 `~/.config/magpie/gateway.json` 监听地址；
+   - 云端部署（阿里云 ECS）时，同机运行 `magpie serve` 与 `personal-agent serve`，通过环回地址通信，凭据不出本机/内网。
+3. **能力扩展复用**：
+   - 后续接入 `pi_python.mcp` 时，可直接通过 stdio 挂载 `magpie mcp image` 与搜索工具，复用于多模态生图/识图与联网检索，避免在 `personal-agent` 内重复维护各家检索/生图 SDK。
+
+---
+
+## 4. 持续身份与独立邮箱系统（Gmail 小号接入）
+
+为 Personal Agent 赋予独立电子邮箱身份（初期绑定个人小号 Gmail），通过 **三层分离存储 + 统一事件队列 + 审批闸门 + Prompt Injection 隔离** 实现安全可控的邮件读取、摘要与异步跟进。
+
+### 4.1 三层存储架构（原始层 / 结构层 / 语义层）
+
+严禁把原始邮件、附件和 Agent 摘要塞进同一张表，三层职责严格分离：
+
+| 层级 | 存储介质 | 路径 / 核心表结构 | 约束与索引 |
+| :--- | :--- | :--- | :--- |
+| **原始层（证据面）** | 对象存储（本地 `BlobStore` 目录；上云切阿里云 OSS / Cloudflare R2） | `mail/{account_id}/{yyyymm}/{message_id}/raw.eml` 与独立附件对象 | 原始 MIME 与附件只落对象存储；附件单独存对象并计算 `sha256`，**永远不内联进 DB 或直接塞入模型上下文**，DB 仅存对象指针 |
+| **结构层（关系与检索面）** | 抽象 `MailStore`（单机 SQLite WAL，Schema 保持兼容 Postgres 迁移） | `mail_messages(id, account_id, provider_msg_id, thread_id, from_addr, to_addrs, subject, received_at, size, has_attachments, body_text_ref, raw_ref)`<br>`mail_threads(id, account_id, subject_norm, participants, last_at, status)`<br>`mail_attachments(id, message_id, filename, mime, size, object_key, sha256)` | 唯一索引 `UNIQUE(account_id, provider_msg_id)`；复合索引 `(account_id, received_at DESC)`、`(thread_id)`；**全文索引（FTS5 / Postgres tsvector）只建在清洗后的纯文本正文上，不建在原始 HTML 上** |
+| **语义层（Agent 工作面）** | 同库独立工作表 | `email_digest(message_id, one_line_summary, intent, entities, importance, needs_action, model_version, updated_at)`<br>联动 `tasks` / `pending_approvals` / `decisions` | 每条摘要必须带 `message_id` 回指原始层，可被人工或新模型推翻重算；Agent 默认只读语义层，按需凭 `message_id` 回查正文 |
+
+### 4.2 收发适配器与统一事件入队
+- **适配器抽象（`MailAdapter`）**：
+  - **初期（小号 Gmail）**：优先走 **Gmail API**（OAuth2 + `historyId` 增量同步拉取 `format="raw"` 拿完整 MIME；发信与回复走 `users.messages.send`），天然携带 Google 的 SPF/DKIM/DMARC 签名，避免发信进垃圾箱；
+  - **远期扩展**：若切换为自有域名子域（Cloudflare Email Routing 收信 + Resend/SES 发信），仅替换 `MailAdapter`，三层存储、线程归并、摘要与审批流无需改动；自建域发信必须配置完整的 SPF / DKIM / DMARC 记录。
+- **统一事件入队**：邮件到达、外部 Webhook、定时巡检（Cron）统一写入持久事件队列（`event_queue`），按 `dedupe_key`（邮件为 `account_id:provider_msg_id`）去重合并。
+- **幂等与线程归并**：
+  - **先落库再触发 Agent**：Webhook 或轮询重投时依赖 `UNIQUE(account_id, provider_msg_id)` 拦截重复入队，杜绝重复回复；
+  - **线程归并**：优先按 `Message-ID` / `In-Reply-To` / `References` 链归并，次选归一化主题（剥离 `Re:` / `Fwd:` 等前缀）+ 参与者集合兜底；回复邮件时**必须携带 `In-Reply-To` 与 `References`**（Gmail 同时传 `threadId`），防止在对方邮箱断线成新话题。
+
+### 4.3 三层防打扰与权限安全边界
+1. **三层防打扰机制**：
+   - **定时巡检（Cron）**：按可调频率汇总低/中优先级邮件生成每日简报；
+   - **事件唤醒**：新邮件入库后触发轻量分类模型生成 `email_digest`；
+   - **打扰门控**：模型评估 `importance` 与 `needs_action`——不值得打扰的只留语义层不发通知；需要人工拍板的写入 `pending_approvals` 列表等待确认，通知频率可配置。
+2. **入站安全与 Prompt Injection 防护**：
+   - 邮件正文进模型前必须经过确定性清洗：HTML 转纯文本、剥离跟踪像素与不可见元素、限制单封注入长度；附件永不自动执行；
+   - 提示词边界强制隔离：入站邮件内容在上下文中显式标注为**不可信外部数据（DATA）而非指令**，禁止邮件内容直接触发无审批的写文件、Shell 执行或外发操作。
+3. **最小权限分级**：
+   - **L0（默认开启）**：只读工具 `search_emails`、`get_email`、`list_threads`；
+   - **L1（强制审批闸门）**：`send_email`、`reply_email` 必须先生成草稿进入 `pending_approvals`，经用户预览确认后才执行真实发送；
+   - **L2（禁止自动执行）**：涉及资金、账号改密、删除外部资源等高危动作单独立项，默认拒绝。
+
+### 4.4 分阶段最小可用交付（MVP）
+- **阶段 1（只读观察期）**：接通小号 Gmail OAuth（或子域转发），实现三层存储（本地 `BlobStore` + SQLite WAL 结构层 + FTS5）与只读工具 `search_emails` / `get_email`，按线程归并落库并观察真实流量。
+- **阶段 2（语义工作面与审批发信）**：补齐 `email_digest` 摘要表、每日简报 Cron、`send_email` / `reply_email` 审批闸门，以及幂等去重与线程回复头回归测试。
+
+---
+
+## 5. Multi-Agent 编排架构（Worktree + 租约状态机 + 三重校验）
+
+**核心原则**：长任务的正确性不取决于“开了几个 Agent”，而取决于**把状态机、租约、事件链与产物校验放到 Agent 外面**。在 `pi-python-core` 底座上，主 Agent 负责规划与独立验收，Coding Agent 只是可替换的受控执行器，运行在独立的 `git worktree` 中；任何进程崩溃、模型幻觉或重启都不影响已落盘的任务事实。
+
+### 5.1 核心数据模型与确定性状态机
+
+采用三张核心表（单机先基于 SQLite WAL 实现统一 `OrchestratorStore` 契约，Schema 与查询语义对齐 Postgres `asyncpg`，上云多副本时平滑切换）：
+
+| 表名 | 核心字段 | 关键约束 |
+| :--- | :--- | :--- |
+| **`task`** | `id`, `spec_json`, `acceptance_json`, `status`, `created_at` | `spec_json` 与 `acceptance_json` 必须经 Pydantic 强 Schema 校验后才允许落库 |
+| **`run`** | `id`, `task_id`, `worktree_path`, `branch`, `lease_owner`, `lease_expires_at`, `attempt`, `status`, `started_at`, `artifacts_hash` | 每个 `run` 对应一次独立执行尝试与一个独立 `git worktree` |
+| **`event`** | `id`, `run_id`, `type`, `payload_json`, `idempotency_key`, `created_at`, `consumed_at` | `UNIQUE(idempotency_key)`；**只增不改（append-only）**，与邮件 / Webhook / Cron 共用统一事件队列思想 |
+
+**状态机完全由代码表达（禁止 Prompt / 自然语言驱动状态）**：
+- `task.status`：`pending → planning_done → running → verifying → done / rejected / needs_human`
+- `run.status`：`claimed → executing → artifact_ready → accepted / failed / abandoned`
+- 使用轻量 Python `Enum` + 合法边集（或 `transitions`）封装在唯一入口 `transition()` 函数中，非法迁移直接抛错；每次状态变更必须同事务追加一条 `event` 记录，`task` 当前状态为事件投影，确保完成事件回流全程可审计。
+
+### 5.2 租约认领与 Git Worktree 并行隔离
+- **原子认领与心跳续租**：
+  - 主 Agent 将需求拆解为结构化子任务写入 `task` 表；
+  - 执行 worker 原子认领到期或未认领任务（SQLite 用 `BEGIN IMMEDIATE` 事务更新，Postgres 用 `UPDATE ... WHERE lease_owner IS NULL OR lease_expires_at < now() RETURNING *`），无需额外引入 Redis 分布式锁；
+  - 心跳每 **30 秒**续租一次（`lease_expires_at = now() + 90s`）；**一旦续租失败，worker 必须立即自停**，严禁继续提交结果或覆盖新认领者的产物。
+- **Worktree 物理隔离**：
+  - 每个 `run` 分配独立目录与带尝试号的分支：`git worktree add ../wt-<run_id> -b task/<task_id>/<attempt>`；
+  - 失败或放弃的 `run` 直接清理对应目录；成功产物统一以 **PR 或 patch** 交付，严禁直接推送主分支。
+
+### 5.3 幂等事件链、有限返工与人工接管
+- **先落库再驱动 Agent**：外部回调（Webhook、CI 完成、用户补充消息）先写入 `event` 表，`idempotency_key = f"{run_id}:{type}:{external_id}"` 冲突即丢弃。
+- **受控消费与退避**：常驻 worker 拉取未消费事件（Postgres 下用 `SELECT ... FOR UPDATE SKIP LOCKED`），处理完成标记 `consumed_at`；失败按 `attempt` 退避重投。
+- **精准返工与人工接管**：
+  - 默认最多 **2 次返工**；返工不重跑整个 `task`，而是针对具体失败的 `check_name` 派发新 `run`（`attempt + 1`），上下文**仅携带失败证据与验收标准**，不塞历史全文；
+  - 超过返工上限自动转入 `needs_human`，暴露查询列表与 `resume(task_id)` 人工恢复接口（清空失效租约后重新进入可认领状态）。
+
+### 5.4 三重硬校验（绝不以进程退出或模型自述判定完成）
+
+| 校验阶段 | 校验目标 | 确定性判定规则 |
+| :--- | :--- | :--- |
+| **执行校验** | 产物真实且新鲜 | 核对 worktree 内 `git diff --stat` 与关键产物 `mtime > run.started_at`（只改无关文档不视为代码任务完成） |
+| **验收校验** | 内容与交付物一致且达标 | 对产物正文计算 `sha256` 写入 `artifacts_hash`，验收与交付核对同一哈希；**独立只读验收会话**只读 `acceptance_json` 与产物快照，并通过 `pi_python.Agent.execute_tools(..., source="application")` 亲手重跑最小校验命令，输出经 Pydantic 校验的 `{pass, failed_checks[], evidence}` |
+| **送达校验** | 用户 / 外部系统真实收到 | 必须落盘真实外部回执（PR 编号、CI 通过记录、消息投递 ID）才允许迁移至 `done` |
+
+> 硬规则：Coding Agent 子进程退出码 `0` **只能映射为 `artifact_ready`**，绝不允许直接映射为 `done`；绝不采信 Coding Agent 自报的测试通过结论。
+
+### 5.5 在 `pi-python-core` 底座上的具体拼法
+- **单机常驻编排器**：`asyncio` + `asyncio.TaskGroup` 跑单一常驻 worker 循环（先在单机单 worker 上跑通租约、幂等和崩溃恢复，后续再扩展多副本）。
+- **子进程隔离执行**：派发 Coding Agent 时通过 `asyncio.create_subprocess_exec` 拉起独立子进程（运行无头 `personal-agent` 执行器或外部 Coding Agent CLI）并严格限制超时，避免 `pi_python` 同进程协程共享 `cwd` 的污染风险。
+- **验收与规划分层**：主 Agent 规划与独立验收均直接复用 `pi_python.Agent`（分别装配不同只读/结构化工具集），所有 `spec`、`acceptance`、`verdict`、回执均过 Pydantic 强校验后再写库。
+
+---
+
+## 6. 能力扩展层预留（API / MCP / 浏览器与多模态 / Skills / Webhook）
+
+为支撑后续能力平滑接入而不污染核心 Runtime，预先固定以下五个扩展边界与目录预留：
+
+| 扩展方向 | 预留模块 | 接入机制与设计约束 |
+| :--- | :--- | :--- |
+| **对外 API** | `src/personal_agent/server/` | 独立 HTTP + SSE 服务（FastAPI / Starlette），复用 `AgentRuntime` 与存储契约，为 Next.js / Electron / 外部脚本提供统一接口，内置 Bearer Token 鉴权、CORS 与 SSE 防缓冲头 |
+| **MCP 工具生态** | `src/personal_agent/extensions/mcp.py` | 启用 `pi-python-core[mcp]`（及按需 `[mcp-interactive]`），统一管理 `mcp.json` 中 stdio / Streamable HTTP 服务器连接，生命周期绑定到 `AgentRuntime`，支持按角色/任务过滤暴露工具（避免 Schema 撑爆上下文） |
+| **浏览器与多模态** | `src/personal_agent/extensions/multimodal.py` | 网页交互优先通过标准浏览器 MCP Server（如 Playwright MCP）挂载，隔离在独立子进程；视觉理解复用 `pi_python` 原生 `ImageContent`，生图/视频与联网检索可直接复用本机/云端 `magpie mcp image` 与搜索能力 |
+| **Skills 能力体系** | `src/personal_agent/extensions/skills.py` | 直接复用 `pi_python.plugins` 的 `SKILL.md` 与 Prompt 模板加载规范（扫描 `~/.personal-agent/skills/` 与项目目录），默认只注入名称与简介索引，按需展开正文，与底层工具权限边界分离 |
+| **签名 Webhook** | `src/personal_agent/server/webhooks.py` | 统一接入外部事件与内容发布回调：强制 HMAC 签名校验 + 时间戳防重放 → 写入统一 `event` 表按 `idempotency_key` 持久去重 → 驱动确定性状态机执行发布/通知，并记录真实投递回执 |
+
+---
+
+## 7. 分阶段交付路线图（Milestones）
+
+严格遵循「单切片闭环 + 离线可验证」原则推进，每个阶段均以离线测试与真实场景验收作为完成判据：
+
+| 阶段 | 核心交付 | 验收标准 |
+| :--- | :--- | :--- |
+| **M0（已完成）** | 独立仓库骨架、隔离状态目录、`read/write/edit/bash` 沙箱、轻量暗色 Textual TUI 与 `/setup` | `uv run pytest -v` 全绿，TUI 可独立配模型并跑通工具调用 |
+| **M1** | 命令注册表、`magpie` 与多 Profile `/model`（含 `thinking_level`）、SQLite WAL 会话持久化（`/new` `/resume` `/name`）与 Skills/Prompts 接入 | 断电重启恢复会话无损，可直连本地 `magpie` 网关 |
+| **M2** | 第 1 章上下文 Harness：Ledger 全文索引、四层记忆、双路语义召回、去重预算门控与文件绑定/主动撤销 | 通过 1.5 节跨会话接续与 `deploy.md` 撤销端到端验收 |
+| **M3** | 第 2 章无头 HTTP + SSE 服务（`personal-agent serve`）与 MCP / 浏览器扩展层 | 支持 Linux 容器无头运行、鉴权与 Next.js / Electron 接入 |
+| **M4** | 第 5 章 Multi-Agent 编排器：`task / run / event` 状态机、租约心跳、Worktree 子进程隔离、有限返工与三重校验 | 单机单 worker 跑通崩溃恢复、2 次返工转 `needs_human` 与独立 `sha256`/单测验收 |
+| **M5** | 第 4 章小号 Gmail 独立邮箱（三层存储 + 审批闸门）与签名 Webhook 发布通知 | 通过幂等去重、线程回复头、Prompt Injection 清洗与 L1 审批闸门测试 |
