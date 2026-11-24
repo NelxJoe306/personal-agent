@@ -24,12 +24,24 @@ class AgentPaths:
         return self.home / "config.json"
 
     @property
+    def config_backup_path(self) -> Path:
+        return self.home / "config.json.bak"
+
+    @property
     def credentials_path(self) -> Path:
         return self.home / "credentials.json"
 
     @property
     def database_path(self) -> Path:
         return self.home / "personal_agent.db"
+
+    @property
+    def extensions_dir(self) -> Path:
+        return self.home / "extensions"
+
+    @property
+    def extensions_lock_path(self) -> Path:
+        return self.extensions_dir / "lock.json"
 
     @property
     def blobs_dir(self) -> Path:

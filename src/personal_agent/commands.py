@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any, Literal
@@ -187,6 +188,40 @@ def create_default_command_registry() -> CommandRegistry:
             output=f"[bold #a7f3f0]当前 System Prompt（只读）[/]\n{runtime.effective_system_prompt()}"
         )
 
+    async def _health(runtime: AgentRuntime, _args: str) -> CommandResult:
+        diag = await asyncio.to_thread(runtime.runtime_diagnostics)
+        t = diag["timeouts"]
+        q = diag["queue"]
+        lines = [
+            "[bold #a7f3f0]Runtime 韧性与健康诊断[/]",
+            f"  [#667085]timeouts[/]    model={t.model_request_timeout}s · tool={t.tool_execution_timeout}s · run={t.run_timeout}s · shutdown={t.shutdown_grace_timeout}s",
+            f"  [#667085]queue[/]       pending={q['pending']}/{q['max_pending']} · batch={q['batch_size']} · rejected={q['rejected']} · processed={q['processed']}",
+        ]
+        if diag["recovery_notice"]:
+            lines.append(f"  [#ff4f4f]recovery[/]    {diag['recovery_notice']}")
+        if diag["provider_health"]:
+            for th in diag["provider_health"]:
+                state = f"cooldown {th.cooldown_remaining_s}s" if th.in_cooldown else "healthy"
+                lines.append(f"  [#667085]provider[/]    {th.name} ({th.model}) -> {state}, failures={th.failure_count}")
+        if diag["skipped_fallbacks"]:
+            for fb_name, reason in diag["skipped_fallbacks"]:
+                lines.append(f"  [#ff4f4f]fallback[/]    {fb_name} skipped: {reason}")
+        if diag["extension_lock_recovery"]:
+            lines.append(f"  [#ff4f4f]ext-lock[/]    {diag['extension_lock_recovery']}")
+        if diag["extension_lock_error"]:
+            lines.append(f"  [#ff4f4f]ext-locks[/]   error: {diag['extension_lock_error']}")
+        else:
+            lock_checks = diag["extension_lock_checks"]
+            if lock_checks:
+                ok_count = sum(1 for c in lock_checks if c.ok)
+                lines.append(f"  [#667085]ext-locks[/]   {ok_count}/{len(lock_checks)} verified")
+                for c in lock_checks:
+                    if not c.ok:
+                        lines.append(f"    [#ff4f4f]✖[/] {c.name}: {c.detail}")
+            else:
+                lines.append("  [#667085]ext-locks[/]   0 local extensions locked")
+        return CommandResult(output="\n".join(lines))
+
     async def _clear(runtime: AgentRuntime, _args: str) -> CommandResult:
         record = await runtime.new_session()
         return CommandResult(
@@ -213,6 +248,7 @@ def create_default_command_registry() -> CommandRegistry:
     registry.register(SlashCommand("session", "/session", "查看当前会话统计、Token 估算与存储路径", _session, aliases=("status",)))
     registry.register(SlashCommand("tools", "/tools", "列出当前会话可用工具", _tools))
     registry.register(SlashCommand("system", "/system", "只读查看当前 System Prompt", _system))
+    registry.register(SlashCommand("health", "/health", "查看 Runtime 超时、有界队列、故障转移与扩展哈希状态", _health))
     registry.register(SlashCommand("clear", "/clear", "清空当前对话并开启新会话", _clear))
     registry.register(SlashCommand("help", "/help", "显示命令列表与快捷键", _help, aliases=("hotkeys",)))
     registry.register(SlashCommand("quit", "/quit", "退出程序", _quit, aliases=("exit",)))

@@ -353,7 +353,7 @@ class PersonalAgentApp(App[None]):
         cmd_token = parts[0].lower() if parts else ""
         resolved_cmd = self.commands.resolve(cmd_token)
         canonical = resolved_cmd.name if resolved_cmd is not None else cmd_token
-        busy_allowed = {"help", "session", "tools", "system", "quit"}
+        busy_allowed = {"help", "session", "tools", "system", "health", "quit"}
         if self._busy and canonical not in busy_allowed:
             self._append_system("当前正在生成中，请稍候或按 Esc 中断后再执行该命令。", classes="msg-error")
             return
