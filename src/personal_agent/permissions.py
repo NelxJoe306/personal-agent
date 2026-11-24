@@ -247,8 +247,20 @@ def _command_name(token: str) -> str:
     return token.replace("\\", "/").rsplit("/", 1)[-1].lower().removesuffix(".exe")
 
 
+_POSIX_SHELLS = frozenset({"bash", "sh", "dash", "zsh", "ksh", "fish"})
+
+
+def _is_shell_content_flag(cmd_name: str, arg: str) -> bool:
+    lower = arg.lower()
+    if lower in _SHELL_CONTENT_FLAGS.get(cmd_name, ()):
+        return True
+    if cmd_name in _POSIX_SHELLS and lower.startswith("-") and not lower.startswith("--") and "c" in lower[1:]:
+        return True
+    return False
+
+
 def _shell_commands(command: str, depth: int = 0) -> Iterator[list[str]]:
-    """Recognize direct commands and literal command arguments of common shell wrappers."""
+    """Recognize direct commands and literal command arguments of common shell wrappers (fail-closed on bad quotes)."""
     lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|\n")
     lexer.whitespace = " \t\r"
     lexer.whitespace_split = True
@@ -257,6 +269,11 @@ def _shell_commands(command: str, depth: int = 0) -> Iterator[list[str]]:
     try:
         tokens = list(lexer)
     except ValueError:
+        # Fail-closed: unbalanced quotes must NEVER bypass hard-deny checks (e.g. Windows cmd treats ' literally)
+        for raw_seg in _COMPOUND_SPLIT_RE.split(command):
+            fallback = [t.strip("\"'") for t in raw_seg.strip().split() if t.strip("\"'")]
+            if fallback:
+                yield fallback
         return
     group: list[str] = []
     for token in [*tokens, ";"]:
@@ -264,11 +281,24 @@ def _shell_commands(command: str, depth: int = 0) -> Iterator[list[str]]:
             if group:
                 yield group
                 if depth < 6:
-                    flags = _SHELL_CONTENT_FLAGS.get(_command_name(group[0]), ())
-                    for index, arg in enumerate(group[1:-1], start=1):
-                        if arg.lower() in flags:
-                            yield from _shell_commands(" ".join(group[index + 1:]), depth + 1)
+                    cmd_name = _command_name(group[0])
+                    if cmd_name == "env":
+                        idx = 1
+                        while idx < len(group):
+                            a = group[idx]
+                            if a in {"-u", "--unset"}:
+                                idx += 2
+                                continue
+                            if a.startswith("-") or ("=" in a and not a.startswith("=")):
+                                idx += 1
+                                continue
+                            yield from _shell_commands(" ".join(group[idx:]), depth + 1)
                             break
+                    else:
+                        for index, arg in enumerate(group[1:-1], start=1):
+                            if _is_shell_content_flag(cmd_name, arg):
+                                yield from _shell_commands(" ".join(group[index + 1:]), depth + 1)
+                                break
                 group = []
         else:
             group.append(token)
@@ -295,7 +325,7 @@ def _has_sensitive_shell_path(token: str) -> bool:
 
 def _requires_git_content_approval(command: str) -> bool:
     return not _is_safe_readonly_shell(command) and any(
-        args and args[0].lower() in {"show", "diff", "log"}
+        args and args[0].lower() in {"show", "diff", "log", "cat-file", "grep"}
         for args in map(_git_arguments, _shell_commands(command))
     )
 
@@ -315,7 +345,15 @@ def _is_hard_denied_shell(command: str) -> str | None:
             return "hard-denied sensitive credential or agent state path"
         args = _git_arguments(tokens)
         if args and args[0].lower() == "push":
-            if any(arg.startswith("+") for arg in args[1:]) or _HARD_DENY_GIT_FORCE_PUSH_RE.search("git " + " ".join(args)):
+            has_short_force = any(
+                a.startswith("-") and not a.startswith("--") and "f" in a[1:]
+                for a in args[1:]
+            )
+            if (
+                has_short_force
+                or any(arg.startswith("+") for arg in args[1:])
+                or _HARD_DENY_GIT_FORCE_PUSH_RE.search("git " + " ".join(args))
+            ):
                 return "force push denied"
     for seg in _split_shell_segments(command):
         for pat in _HARD_DENY_SEGMENT_PATTERNS:

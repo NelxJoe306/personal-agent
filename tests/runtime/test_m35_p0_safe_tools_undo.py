@@ -79,6 +79,28 @@ def test_l3_hard_deny_shell_privilege_force_push_and_sensitive_dirs() -> None:
         assert dec == "deny", f"Expected hard deny for: {cmd}"
 
 
+def test_unbalanced_quotes_and_wrapper_variants_do_not_bypass_hard_deny() -> None:
+    gate = PermissionGate(
+        mode="default",
+        rules=PermissionRules(allow=("bash",)),
+        headless_allow_shell=True,
+    )
+    must_deny = [
+        "sudo whoami '",
+        "cat ~/.ssh/id_rsa '",
+        "git push -fu origin main",
+        "bash -lc 'sudo whoami'",
+        "env FOO=1 sudo whoami",
+    ]
+    for cmd in must_deny:
+        dec, _reason = gate.evaluate("bash", "shell-exec", {"command": cmd})
+        assert dec == "deny", f"Expected hard deny for: {cmd}"
+
+    # git cat-file and git grep must require approval even with a broad allow rule
+    assert gate.evaluate("bash", "shell-exec", {"command": "git cat-file -p HEAD:README.md"})[0] == "ask"
+    assert gate.evaluate("bash", "shell-exec", {"command": "git grep secret"})[0] == "ask"
+
+
 def test_glob_and_grep_skip_ignored_dirs_binaries_and_secrets(tmp_path: Path) -> None:
     rt = _make_runtime(tmp_path)
     (rt.cwd / "src").mkdir()
