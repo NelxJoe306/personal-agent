@@ -363,7 +363,7 @@ Akashic 的后台学习分为两条独立链路，分别产出长期知识与可
 | **M1（已完成）** | 命令注册表与 `/` 补全、`magpie` 与多 Profile `/model`（含 `thinking_level`）、SQLite WAL 会话持久化（`/new` `/resume` `/name`）与 `/session` `/tools` `/system` | 重启恢复会话无损，可直连本地 `magpie` 网关，日常可在终端稳定使用 |
 | **M1.5（底座原语已落地，待 M2/M4 生产者接入）** | 第 3 章高韧性 Runtime：五维可组合扩展契约、有界队列与四段超时（`RuntimeTimeouts`）、`FailoverProvider` 冷却切流、本地扩展 SHA-256 哈希锁与 `last_known_good` 自动恢复 | 离线单测覆盖 429 冷却切换、流中途超时、慢消费者隔离、哈希碰撞防护、坏配置留存回滚 |
 | **M2-A（已完成）** | 第 1 章确定性 Harness：预算门控与压缩记录、`MEMORY.md` 常驻偏好、跨会话任务检查点、SQLite `FTS5` 全文检索、`BlobStore` 附件身份与**主动撤销** | 通过 1.5 节跨会话接续、全文命中与 `deploy.md` 撤销端到端验收 |
-| **M2-B** | 第 1 章概率与后台层：向量直查（`dense`）+ 联想补全图（`completion`）三路汇合去重，后台异步提炼 `topics/` 语义事实（带收据原子提交） | 三路召回各自有效且按消息 ID 严格去重，重启可续跑提炼任务 |
+| **M2-B（已完成）** | 第 1 章概率与后台层：向量直查（`dense`）+ 联想补全图（`completion`）三路汇合去重，后台异步提炼 `topics/` 语义事实（带收据原子提交） | 三路召回各自有效且按消息 ID 严格去重，重启可续跑提炼任务 |
 | **M3** | 本地扩展生态：复用 `pi_python.plugins` 接入 `/skills` `/prompts` `/reload`，启用 `pi_python.mcp` 挂载本地 MCP（如 `magpie mcp image` / Playwright MCP） | TUI 内可查看并调用 Skills 与 MCP 工具，按需加载不撑爆上下文 |
 | **M4** | 第 5 章本地 Multi-Agent 编排器：`task / run / event` 状态机、租约心跳、`git worktree` 子进程执行、有限返工与三重硬校验 | 单机单 worker 跑通崩溃恢复、2 次返工转 `needs_human` 与独立 `sha256`/单测验收 |
 | **M5** | 第 4 章小号 Gmail 独立邮箱：本地三层存储（`BlobStore` + SQLite WAL + FTS5）、只读检索、摘要简报与 L1 审批发信闸门 | 通过幂等去重、线程回复头、Prompt Injection 清洗与审批闸门测试 |

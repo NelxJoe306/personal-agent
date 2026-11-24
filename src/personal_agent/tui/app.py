@@ -311,10 +311,11 @@ class PersonalAgentApp(App[None]):
         self._refresh_chrome("ready")
         banner = (
             f"[bold #a7f3f0]personal-agent[/]  [#667085]pi-python-core · SQLite WAL[/]\n"
-            f"[#667085]session[/] [#d8dee9]{self.runtime.session.id}[/]  [#526070]({self.runtime.session.title or 'new'})[/]\n"
-            f"[#667085]cwd[/]     [#d8dee9]{self.runtime.cwd}[/]\n"
-            f"[#667085]home[/]    [#d8dee9]{self.runtime.paths.home}[/]  [#526070](isolated)[/]\n"
-            f"[#667085]model[/]   [#9cffb1]{self.runtime.active_label}[/]"
+            f"[#667085]session[/] [#d8dee9]{escape_markup(self.runtime.session.id)}[/]  "
+            f"[#526070]({escape_markup(self.runtime.session.title or 'new')})[/]\n"
+            f"[#667085]cwd[/]     [#d8dee9]{escape_markup(str(self.runtime.cwd))}[/]\n"
+            f"[#667085]home[/]    [#d8dee9]{escape_markup(str(self.runtime.paths.home))}[/]  [#526070](isolated)[/]\n"
+            f"[#667085]model[/]   [#9cffb1]{escape_markup(self.runtime.active_label)}[/]"
         )
         self._transcript().mount(Static(banner, id="welcome-card"))
         # If started with --resume, render existing history
@@ -332,14 +333,15 @@ class PersonalAgentApp(App[None]):
         dot_color = "#a7f3f0" if state != "ready" else "#9cffb1"
         raw_title = (self.runtime.session.title or "").strip()
         short_title = (raw_title[:18] + "…") if len(raw_title) > 18 else raw_title
-        title_part = f" · {short_title}" if short_title else ""
+        title_part = f" · {escape_markup(short_title)}" if short_title else ""
+        safe_label = escape_markup(self.runtime.active_label)
         top_model.update(
-            f"[#a7f3f0]{self.runtime.active_label}[/]  [#526070]|[/]  [#667085]{self.runtime.cwd.name}{title_part}[/]"
+            f"[#a7f3f0]{safe_label}[/]  [#526070]|[/]  [#667085]{escape_markup(self.runtime.cwd.name)}{title_part}[/]"
         )
         status_left.update(
-            f"[{dot_color}]●[/] [#aab4c2]{state}[/]  [#526070]|[/]  "
-            f"[#9cffb1]{self.runtime.active_label}[/]  [#526070]|[/]  "
-            f"[#667085]mode:{self.runtime.permissions.mode} · {self.runtime.session.id}[/]"
+            f"[{dot_color}]●[/] [#aab4c2]{escape_markup(state)}[/]  [#526070]|[/]  "
+            f"[#9cffb1]{safe_label}[/]  [#526070]|[/]  "
+            f"[#667085]mode:{escape_markup(self.runtime.permissions.mode)} · {escape_markup(self.runtime.session.id)}[/]"
         )
 
     def _transcript(self) -> VerticalScroll:
@@ -542,8 +544,11 @@ class PersonalAgentApp(App[None]):
                 preview = _message_text(msg)
                 if len(preview) > 140:
                     preview = preview[:140] + "…"
-                tool_label = getattr(msg, "name", None) or getattr(msg, "tool_name", "tool")
-                self._append_system(f"[#9cffb1]✔[/] [#667085]{tool_label}[/]  {preview or '(empty)'}", classes="msg-tool")
+                tool_label = escape_markup(str(getattr(msg, "name", None) or getattr(msg, "tool_name", "tool")))
+                self._append_system(
+                    f"[#9cffb1]✔[/] [#667085]{tool_label}[/]  {escape_markup(preview or '(empty)')}",
+                    classes="msg-tool",
+                )
         self._scroll_bottom()
 
     def on_input_changed(self, event: Input.Changed) -> None:
@@ -655,7 +660,10 @@ class PersonalAgentApp(App[None]):
                 prev_text = str(body.render())
                 body.update(Text(f"{prev_text}\n\noutput:\n{out_display or '(empty)'}"))
             else:
-                self._append_system(f"{icon} [#667085]{call_id}[/]  {compact_out or '(empty)'}", classes="msg-tool")
+                self._append_system(
+                    f"{icon} [#667085]{escape_markup(call_id)}[/]  {escape_markup(compact_out or '(empty)')}",
+                    classes="msg-tool",
+                )
             self._activity_phase = "Thinking"
             self._refresh_chrome("streaming...")
 
@@ -689,7 +697,7 @@ class PersonalAgentApp(App[None]):
         canonical = resolved_cmd.name if resolved_cmd is not None else cmd_token
         busy_allowed = {"help", "session", "tools", "system", "health", "files", "search", "audit", "quit"}
         is_readonly_busy = canonical in busy_allowed or (
-            canonical in {"memory", "checkpoint", "mode"} and not cmd_args
+            canonical in {"memory", "checkpoint", "mode", "topics"} and not cmd_args
         )
         if self._busy and not is_readonly_busy:
             self._append_system("当前正在生成中，请稍候或按 Esc 中断后再执行该命令。", classes="msg-error")

@@ -5,9 +5,13 @@ from .sqlite import (
     FileBindingRecord,
     FtsHit,
     LedgerMessageRecord,
+    MemoryJobRecord,
+    MemoryReceiptRecord,
     SQLiteSessionStore,
+    SemanticFactRecord,
     SessionRecord,
     TaskCheckpointRecord,
+    ToolAuditRecord,
 )
 
 __all__ = [
@@ -17,8 +21,12 @@ __all__ = [
     "FtsHit",
     "LedgerMessageRecord",
     "LocalBlobStore",
+    "MemoryJobRecord",
+    "MemoryReceiptRecord",
     "SQLiteSessionStore",
+    "SemanticFactRecord",
     "SessionRecord",
     "StoredBlob",
     "TaskCheckpointRecord",
+    "ToolAuditRecord",
 ]
