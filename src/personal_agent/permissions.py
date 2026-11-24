@@ -268,10 +268,15 @@ class PermissionGate:
 
         # decision == "ask"
         if self.approval_handler is None:
-            if tier == "shell-exec" and self.headless_allow_shell:
+            # --allow-shell only bypasses the default shell prompt, NEVER explicit ask rules!
+            if (
+                tier == "shell-exec"
+                and self.headless_allow_shell
+                and not reason.startswith("ask rule:")
+            ):
                 await self._audit(tool_name, subject, "allow (--allow-shell headless)")
                 return
-            await self._audit(tool_name, subject, "deny (no interactive approval handler)")
+            await self._audit(tool_name, subject, f"deny (no interactive approval handler; {reason})")
             raise PermissionError(
                 f"Approval required for {tool_name} ({subject[:80]}), but no interactive approver is attached."
             )
@@ -302,7 +307,7 @@ class PermissionGate:
                     self.audit_callback,
                     tool_name,
                     redact_audit_text(subject),
-                    decision,
+                    redact_audit_text(decision),
                     self.mode,
                 )
             except Exception:

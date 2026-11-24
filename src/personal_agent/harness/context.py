@@ -493,7 +493,10 @@ class ContextHarness:
             facts=candidate_facts,
         )
         if receipt.facts_committed > 0:
-            self.sync_all_topics()
+            try:
+                self.sync_all_topics()
+            except Exception as exc:
+                logger.warning("Topics markdown sync failed after receipt %s: %s", receipt.job_id, exc)
         return receipt
 
     def drain_pending_memory_jobs(self, *, limit: int = 32, max_attempts: int = 3) -> list[MemoryReceiptRecord]:

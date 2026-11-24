@@ -526,8 +526,9 @@ class AgentRuntime:
         runtime = self
 
         @tool
-        def update_plan(items: list[dict[str, Any]]) -> str:
+        async def update_plan(items: list[dict[str, Any]]) -> str:
             """Update the lightweight task checklist shown in the UI (up to 12 items with title and status: pending|in_progress|done|blocked)."""
+            await runtime.permissions.authorize("update_plan", "session-state", {"items": items})
             parsed: list[PlanItem] = []
             for raw in items[:12]:
                 if not isinstance(raw, dict):
@@ -693,6 +694,7 @@ class AgentRuntime:
         self._model_calls = 0
         self._total_duration_ms = 0
         self._window_message_ids = []
+        self.permissions.session_allows.clear()
         self.set_active_task("")
         self._clear_plan()
         self.harness.active_session_id = self.session.id
@@ -719,7 +721,9 @@ class AgentRuntime:
         self._window_message_ids = [
             r.id for r in self.store.list_ledger_records(record.id, limit=100_000)
         ]
+        self.permissions.session_allows.clear()
         self.set_active_task("")
+        self._clear_plan()
         self.harness.active_session_id = record.id
         has_restorable_model = bool(
             record.model
@@ -834,9 +838,14 @@ class AgentRuntime:
 
     async def _run_background_distill(self) -> None:
         try:
-            while self.background_queue.pending_count > 0 or self.store.list_pending_memory_jobs(limit=1):
+            while True:
+                pending_jobs = self.store.list_pending_memory_jobs(limit=1)
+                if self.background_queue.pending_count == 0 and not pending_jobs:
+                    break
                 receipts = await asyncio.to_thread(self.distill_pending_memory)
-                if not receipts and self.background_queue.pending_count == 0:
+                next_pending = self.store.list_pending_memory_jobs(limit=1)
+                has_unattempted = bool(next_pending and next_pending[0].attempts == 0)
+                if not receipts and self.background_queue.pending_count == 0 and not has_unattempted:
                     break
         except asyncio.CancelledError:
             raise
@@ -891,17 +900,20 @@ class AgentRuntime:
                 target_session_id, new_messages, source_binding_ids=self.harness.source_binding_ids
             )
             if persisted:
-                job = self.store.enqueue_memory_job(
-                    target_session_id, [r.id for r in persisted]
-                )
                 try:
-                    self.background_queue.enqueue(
-                        {"kind": "memory_distill", "job_id": job.id, "session_id": target_session_id}
+                    job = self.store.enqueue_memory_job(
+                        target_session_id, [r.id for r in persisted]
                     )
-                except QueueFullError:
-                    # Durable memory_jobs row remains pending in SQLite for later drain/resume
-                    logger.debug("Background queue full; memory job %s remains durable in SQLite", job.id)
-                self._schedule_background_distill()
+                    try:
+                        self.background_queue.enqueue(
+                            {"kind": "memory_distill", "job_id": job.id, "session_id": target_session_id}
+                        )
+                    except QueueFullError:
+                        # Durable memory_jobs row remains pending in SQLite for later drain/resume
+                        logger.debug("Background queue full; memory job %s remains durable in SQLite", job.id)
+                    self._schedule_background_distill()
+                except Exception as exc:
+                    logger.warning("Failed to enqueue background memory distillation job: %s", exc)
             if self.session.id == target_session_id:
                 self._window_message_ids.extend(r.id for r in persisted)
                 refreshed = self.store.get_session(target_session_id)
@@ -1064,7 +1076,13 @@ class AgentRuntime:
         self._resolved_model = clean
         if self.config.active is not None:
             self.config.active.resolved_model = clean
-            save_config(self.config, self.paths)
+            active_name = self.config.active_profile
+            if active_name:
+                # Reload latest on-disk config so an older process never clobbers profiles saved by another process
+                fresh = load_config(self.paths)
+                if active_name in fresh.profiles:
+                    fresh.profiles[active_name].resolved_model = clean
+                    save_config(fresh, self.paths)
         sid = target_session_id or (self.session.id if self._session_persisted else "")
         if sid:
             self.store.update_session_resolved_model(sid, clean)

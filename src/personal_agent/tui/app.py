@@ -288,6 +288,7 @@ class PersonalAgentApp(App[None]):
         self._activity_started_at: float | None = None
         self._spinner_index = 0
         self._spinner_timer: Timer | None = None
+        self._approval_lock: asyncio.Lock | None = None
         self.runtime.subscribe(self._on_agent_event)
         self.runtime.subscribe_plan(self._on_plan_updated)
         self.runtime.set_approval_handler(self._request_approval)
@@ -489,36 +490,39 @@ class PersonalAgentApp(App[None]):
         plan_bar.add_class("visible")
 
     async def _request_approval(self, req: ApprovalRequest) -> ApprovalOutcome:
-        loop = asyncio.get_running_loop()
-        fut: asyncio.Future[ApprovalOutcome] = loop.create_future()
-        self._pending_approval = fut
-        self._pending_approval_session_key = req.session_key
-        composer = self.query_one("#composer", Input)
-        composer.disabled = True
-        bar = self.query_one("#approval-bar", Static)
-        safe_tool = escape_markup(req.tool_name)
-        safe_summary = escape_markup(req.summary)
-        session_opt = (
-            f"   [#a7f3f0][A] 本会话允许 ({escape_markup(req.session_key)})[/]"
-            if req.session_key
-            else ""
-        )
-        bar.update(
-            f"[bold #f59e0b]⚠ 权限确认[/]  [#e5e7eb]{safe_tool}[/]: [#fde68a]{safe_summary}[/]\n"
-            f"  [#9cffb1][Y] 允许一次[/]{session_opt}   [#ff4f4f][N / Esc] 拒绝[/]"
-        )
-        bar.add_class("visible")
-        self._refresh_chrome(f"approve {req.tool_name}?")
-        try:
-            return await fut
-        finally:
-            self._pending_approval = None
-            self._pending_approval_session_key = ""
-            bar.remove_class("visible")
-            bar.update("")
-            composer.disabled = False
-            composer.focus()
-            self._refresh_chrome("working...")
+        if self._approval_lock is None:
+            self._approval_lock = asyncio.Lock()
+        async with self._approval_lock:
+            loop = asyncio.get_running_loop()
+            fut: asyncio.Future[ApprovalOutcome] = loop.create_future()
+            self._pending_approval = fut
+            self._pending_approval_session_key = req.session_key
+            composer = self.query_one("#composer", Input)
+            composer.disabled = True
+            bar = self.query_one("#approval-bar", Static)
+            safe_tool = escape_markup(req.tool_name)
+            safe_summary = escape_markup(req.summary)
+            session_opt = (
+                f"   [#a7f3f0][A] 本会话允许 ({escape_markup(req.session_key)})[/]"
+                if req.session_key
+                else ""
+            )
+            bar.update(
+                f"[bold #f59e0b]⚠ 权限确认[/]  [#e5e7eb]{safe_tool}[/]: [#fde68a]{safe_summary}[/]\n"
+                f"  [#9cffb1][Y] 允许一次[/]{session_opt}   [#ff4f4f][N / Esc] 拒绝[/]"
+            )
+            bar.add_class("visible")
+            self._refresh_chrome(f"approve {req.tool_name}?")
+            try:
+                return await fut
+            finally:
+                self._pending_approval = None
+                self._pending_approval_session_key = ""
+                bar.remove_class("visible")
+                bar.update("")
+                composer.disabled = False
+                composer.focus()
+                self._refresh_chrome("working...")
 
     def _render_messages(self, messages: list[Message]) -> None:
         for msg in messages:
@@ -551,6 +555,44 @@ class PersonalAgentApp(App[None]):
                 )
         self._scroll_bottom()
 
+    def _suggest_slash_items(self, raw: str, *, limit: int = 8) -> list[tuple[str, str, str]]:
+        """Return (insert_prefix, usage_label, description) combining built-in commands, /skill:<name>, and prompts."""
+        text = raw.strip()
+        if not text.startswith("/"):
+            return []
+        token = text[1:].split(maxsplit=1)[0].lower() if len(text) > 1 else ""
+        items: list[tuple[str, str, str]] = []
+        seen: set[str] = set()
+
+        for cmd in self.commands.suggest(text, limit=limit):
+            key = f"/{cmd.name}"
+            if key not in seen:
+                seen.add(key)
+                items.append((f"/{cmd.name} ", cmd.usage, cmd.description))
+
+        # Include loaded /skill:<name> entries when user types /skill:... or matches a skill name
+        if token.startswith("skill:") or token.startswith("sk") or token == "":
+            skill_query = token[len("skill:") :] if token.startswith("skill:") else ""
+            for s in self.runtime.skills_ext.skills:
+                if skill_query and skill_query not in s.name.lower():
+                    continue
+                key = f"/skill:{s.name}"
+                if key not in seen:
+                    seen.add(key)
+                    items.append((f"{key} ", key, f"[skill] {s.description}"))
+
+        # Include loaded prompt templates /<name>
+        for p in self.runtime.skills_ext.prompts:
+            if token and token not in p.name.lower():
+                continue
+            key = f"/{p.name}"
+            if key not in seen:
+                seen.add(key)
+                hint = f" {p.argument_hint}" if p.argument_hint else ""
+                items.append((f"{key} ", f"{key}{hint}", f"[prompt] {p.description}"))
+
+        return items[:limit]
+
     def on_input_changed(self, event: Input.Changed) -> None:
         if event.input.id != "composer":
             return
@@ -560,12 +602,15 @@ class PersonalAgentApp(App[None]):
             box.remove_class("visible")
             box.update("")
             return
-        matches = self.commands.suggest(val, limit=6)
+        matches = self._suggest_slash_items(val, limit=8)
         if not matches:
             box.remove_class("visible")
             box.update("")
             return
-        lines = [f"[#a7f3f0]{c.usage:<22}[/] [#667085]{c.description}[/]" for c in matches]
+        lines = [
+            f"[#a7f3f0]{escape_markup(usage):<24}[/] [#667085]{escape_markup(desc[:72])}[/]"
+            for _insert, usage, desc in matches
+        ]
         box.update("\n".join(lines))
         box.add_class("visible")
 
@@ -592,9 +637,9 @@ class PersonalAgentApp(App[None]):
         composer = self.query_one("#composer", Input)
         if not composer.has_focus or not composer.value.startswith("/") or " " in composer.value:
             return
-        matches = self.commands.suggest(composer.value, limit=1)
+        matches = self._suggest_slash_items(composer.value, limit=1)
         if matches:
-            composer.value = f"/{matches[0].name} "
+            composer.value = matches[0][0]
             composer.cursor_position = len(composer.value)
             event.prevent_default()
 
@@ -621,7 +666,7 @@ class PersonalAgentApp(App[None]):
             self._finalize_stream_markdown()
             name = str(event.data.get("tool_name") or event.data.get("name") or "tool")
             call_id = str(getattr(event, "call_id", "") or event.data.get("call_id") or f"{name}-{time.monotonic_ns()}")
-            args = event.data.get("args")
+            args = event.data.get("arguments") if "arguments" in event.data else event.data.get("args")
             short_arg = _format_tool_short_arg(args)
             args_full = json.dumps(args, ensure_ascii=False, indent=2) if args is not None else "{}"
             body = Static(Text(f"args:\n{args_full}"), classes="tool-card-body")
@@ -856,7 +901,8 @@ class PersonalAgentApp(App[None]):
     def _on_resume_picked(self, session_id: str | None) -> None:
         if not session_id:
             return
-        self._resume_worker(session_id)
+        # Defer DOM swap until after MouseDown/Modal dismiss finishes to prevent Textual SelectStart crash
+        self.call_after_refresh(self._resume_worker, session_id)
 
     @work(exclusive=True)
     async def _resume_worker(self, session_id: str) -> None:
@@ -866,10 +912,11 @@ class PersonalAgentApp(App[None]):
             self._render_messages(messages)
             self._refresh_chrome("ready")
             self._append_system(
-                f"[#9cffb1]✔[/] 已恢复会话 [#a7f3f0]{record.id}[/]（{record.title or '未命名'}，共 {len(messages)} 条消息）"
+                f"[#9cffb1]✔[/] 已恢复会话 [#a7f3f0]{escape_markup(record.id)}[/]"
+                f"（{escape_markup(record.title or '未命名')}，共 {len(messages)} 条消息）"
             )
         except Exception as exc:
-            self._append_system(f"恢复会话失败：{exc}", classes="msg-error")
+            self._append_system(f"恢复会话失败：{escape_markup(str(exc))}", classes="msg-error")
 
     async def action_clear_chat(self) -> None:
         if self._busy:
