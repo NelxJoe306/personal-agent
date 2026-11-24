@@ -677,8 +677,16 @@ class PersonalAgentApp(App[None]):
         if not text:
             return
         if text.startswith("/"):
-            await self._dispatch_slash(text)
-            return
+            cmd_token = text[1:].split(maxsplit=1)[0].lower() if len(text) > 1 else ""
+            is_skill_cmd = text.startswith("/skill:")
+            is_prompt_tpl = (
+                bool(cmd_token)
+                and self.commands.resolve(cmd_token) is None
+                and self.runtime.skills_ext.get_prompt(cmd_token) is not None
+            )
+            if not is_skill_cmd and not is_prompt_tpl:
+                await self._dispatch_slash(text)
+                return
         if self._busy:
             self._append_system("当前正在生成中，请稍候或按 Esc 中断。", classes="msg-error")
             return
@@ -695,9 +703,9 @@ class PersonalAgentApp(App[None]):
         cmd_args = parts[1].strip() if len(parts) > 1 else ""
         resolved_cmd = self.commands.resolve(cmd_token)
         canonical = resolved_cmd.name if resolved_cmd is not None else cmd_token
-        busy_allowed = {"help", "session", "tools", "system", "health", "files", "search", "audit", "quit"}
+        busy_allowed = {"help", "session", "tools", "prompts", "mcp", "system", "health", "files", "search", "audit", "quit"}
         is_readonly_busy = canonical in busy_allowed or (
-            canonical in {"memory", "checkpoint", "mode", "topics"} and not cmd_args
+            canonical in {"memory", "checkpoint", "mode", "topics", "skills"} and not cmd_args
         )
         if self._busy and not is_readonly_busy:
             self._append_system("当前正在生成中，请稍候或按 Esc 中断后再执行该命令。", classes="msg-error")

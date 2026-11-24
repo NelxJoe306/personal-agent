@@ -68,5 +68,13 @@ class AgentPaths:
         return self.home / "prompts"
 
     @property
+    def mcp_config_path(self) -> Path:
+        return self.home / "mcp.json"
+
+    @property
+    def trusted_workspaces_path(self) -> Path:
+        return self.home / "trusted_workspaces.json"
+
+    @property
     def sessions_dir(self) -> Path:
         return self.home / "sessions"
