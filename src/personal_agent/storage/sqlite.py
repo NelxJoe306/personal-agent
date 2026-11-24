@@ -1301,16 +1301,19 @@ class SQLiteSessionStore:
             sess_ph = ",".join("?" for _ in sess_list)
 
             # Match provenance-tracked messages, direct binding_id/artifact_id hits in scope,
-            # and legacy post-read assistant/tool_result messages in sessions that read this binding.
+            # and legacy same-turn assistant/tool_result messages (bounded by next user turn so unrelated later turns stay intact).
             rows = conn.execute(
                 f"""
                 WITH legacy_reads AS (
-                    SELECT session_id, MIN(seq) AS first_seq
-                    FROM ledger_messages
-                    WHERE session_id IN ({sess_ph})
-                      AND role = 'tool_result'
-                      AND (instr(payload_json, ?) > 0 OR instr(payload_json, ?) > 0)
-                    GROUP BY session_id
+                    SELECT result.session_id, result.seq,
+                           (SELECT MIN(next_msg.seq) FROM ledger_messages next_msg
+                            WHERE next_msg.session_id = result.session_id
+                              AND next_msg.seq > result.seq
+                              AND next_msg.role = 'user') AS next_turn
+                    FROM ledger_messages result
+                    WHERE result.session_id IN ({sess_ph})
+                      AND result.role = 'tool_result'
+                      AND (instr(result.payload_json, ?) > 0 OR instr(result.payload_json, ?) > 0)
                 )
                 SELECT message.id, message.payload_json
                 FROM ledger_messages message
@@ -1323,7 +1326,8 @@ class SQLiteSessionStore:
                       OR EXISTS (
                           SELECT 1 FROM legacy_reads
                           WHERE legacy_reads.session_id = message.session_id
-                            AND message.seq >= legacy_reads.first_seq
+                            AND message.seq >= legacy_reads.seq
+                            AND (legacy_reads.next_turn IS NULL OR message.seq < legacy_reads.next_turn)
                       )
                   );
                 """,

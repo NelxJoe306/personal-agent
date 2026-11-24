@@ -311,8 +311,9 @@ def test_polish_status_code_regex_memory_lines_assistant_budget_artifact_redact_
     from personal_agent.storage import LocalBlobStore, SQLiteSessionStore
     from personal_agent.tools import _guard_shell_command
 
-    # 1. status_code=429 recognized; bare 500 tokens rejected
+    # 1. status_code=429 and Request failed: 500 recognized; bare 500 tokens rejected
     assert is_failover_error_text("Request failed with status_code=429") is True
+    assert is_failover_error_text("Request failed: 500") is True
     assert is_failover_error_text("status_code: 503") is True
     assert is_failover_error_text("Prompt exceeds 500 tokens") is False
 
@@ -355,11 +356,14 @@ def test_polish_status_code_regex_memory_lines_assistant_budget_artifact_redact_
     assert harness.last_budget_decision.estimated_tokens <= harness.last_budget_decision.hard_limit
     assert any(isinstance(b, ToolCall) for b in assembled[2].content)  # type: ignore[union-attr]
 
-    # 4. Revocation recognizes artifact_id AND redacts legacy next-turn paraphrases in scope
+    # 4. Revocation recognizes artifact_id AND keeps later unrelated turns / other attachments intact
     doc = tmp_path / "legacy.md"
     doc.write_text("LEGACY_TOKEN_8833\n", encoding="utf-8")
     binding = harness.attach_file(doc, session_id=sess.id)
-    # Simulate legacy ledger rows (no ledger_file_sources rows; tool_result mentions artifact_id only; next turn paraphrases)
+    other_doc = tmp_path / "weather.md"
+    other_doc.write_text("WEATHER_REPORT_SUNNY_77\n", encoding="utf-8")
+    other_binding = harness.attach_file(other_doc, session_id=sess.id)
+    # Turn 1 reads legacy.md (legacy row without ledger_file_sources); Turn 2 is completely unrelated + reads weather.md
     store.append_messages(
         sess.id,
         [
@@ -371,13 +375,23 @@ def test_polish_status_code_regex_memory_lines_assistant_budget_artifact_redact_
                 content=[TextContent(text=f"artifact={binding.artifact_id}\nLEGACY_TOKEN_8833")],
             ),
             AssistantMessage.text("First turn saw LEGACY_TOKEN_8833"),
-            UserMessage("repeat it"),
-            AssistantMessage.text("Next turn paraphrase: LEGACY_TOKEN_8833"),
+            UserMessage("what is the weather tomorrow?"),
+            AssistantMessage(content=[ToolCall(id="c_w", name="read_attached_file", arguments={"ref": other_binding.id})]),
+            ToolResultMessage(
+                call_id="c_w",
+                name="read_attached_file",
+                content=[TextContent(text=f"binding={other_binding.id}\nWEATHER_REPORT_SUNNY_77")],
+            ),
+            AssistantMessage.text("Still sunny tomorrow, no secrets here"),
         ],
     )
     assert len(store.search_ledger_fts("LEGACY_TOKEN_8833")) >= 2
     store.revoke_files(binding.artifact_id, session_id=sess.id)
     assert store.search_ledger_fts("LEGACY_TOKEN_8833") == []
+    # Unrelated later reply and other attachment MUST remain intact and searchable!
+    sunny_hits = store.search_ledger_fts("Still sunny tomorrow")
+    assert any("Still sunny tomorrow, no secrets here" in h.preview for h in sunny_hits)
+    assert len(store.search_ledger_fts("WEATHER_REPORT_SUNNY_77")) == 1
 
     # 5. Strengthened best-effort shell guard catches bypasses without false positives
     _guard_shell_command("grep reboot notes.txt")
