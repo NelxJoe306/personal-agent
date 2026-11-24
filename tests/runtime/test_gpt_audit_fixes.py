@@ -310,3 +310,46 @@ def test_reload_first_runs_setup_and_drains_pending_jobs_and_skill_body_not_dist
     assert rt._extensions_ready is True
     assert rt.harness.workspace_topics_dir.is_dir()
     assert rt.store.get_memory_job(job.id).status == "done"  # type: ignore[union-attr]
+
+
+def test_expanded_skill_body_not_persisted_to_ledger_fts_or_recall(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    skill_dir = ws / "skills" / "demo-guide"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text(
+        "---\nname: demo-guide\ndescription: Demo guide skill\n---\n\nExample config: staging gateway runs on port 19991.\n",
+        encoding="utf-8",
+    )
+
+    seen_prompts: list[str] = []
+
+    class _RecordingProvider:
+        async def stream(self, request: ModelRequest, cancel: CancelToken) -> AsyncIterator[ModelEvent]:
+            seen_prompts.append(str(request.messages[-1].content))
+            inner = ScriptedProvider([AssistantMessage.text("Understood.")])
+            async for ev in inner.stream(request, cancel):
+                yield ev
+
+    rt = AgentRuntime(
+        cwd=ws,
+        paths=AgentPaths(home=tmp_path / "home"),
+        provider=_RecordingProvider(),
+        model="mock",
+        trust_workspace_skills=True,
+    )
+
+    async def _run() -> None:
+        await rt.prompt("/skill:demo-guide check it")
+        await rt.wait_background_distill(timeout=5.0)
+        await rt.aclose()
+
+    asyncio.run(_run())
+    # Model saw the expanded SKILL.md body during the turn
+    assert any("19991" in p for p in seen_prompts)
+    # Ledger, FTS5, 3-way recall, and semantic facts only stored the raw `/skill:demo-guide check it`
+    loaded = rt.store.load_messages(rt.session.id)
+    assert loaded[0].content == "/skill:demo-guide check it"
+    assert rt.store.search_ledger_fts("19991") == []
+    assert rt.harness.recall_three_way("port 19991") == []
+    assert not any("19991" in f.fact_text for f in rt.list_semantic_facts())

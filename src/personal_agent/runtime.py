@@ -19,6 +19,7 @@ from pi_python import (
     RunLimits,
     SystemMessage,
     TextContent,
+    UserMessage,
     tool,
 )
 
@@ -877,15 +878,15 @@ class AgentRuntime:
         if task is not None and not task.done():
             await asyncio.wait_for(asyncio.shield(task), timeout=timeout)
 
-    async def _prepare_prompt(self, text: str) -> str:
+    async def _prepare_prompt(self, text: str) -> tuple[str, str | None]:
         await self.ensure_extensions_setup()
-        expanded_text, _ = self.skills_ext.expand_user_input(text)
+        expanded_text, expanded_kind = self.skills_ext.expand_user_input(text)
         revision = self.store.revocation_revision()
         if revision != self._revocation_revision:
             self._revocation_revision = revision
             self._reload_history()
         await self._try_resolve_model_from_catalog()
-        return expanded_text
+        return expanded_text, expanded_kind
 
     async def _prompt(self, text: str) -> Any:
         target_session_id = self.session.id
@@ -893,7 +894,7 @@ class AgentRuntime:
         self._preflight_aborted = False
         self._preflight_task = asyncio.create_task(self._prepare_prompt(text))
         try:
-            expanded_text = await self._preflight_task
+            expanded_text, expanded_kind = await self._preflight_task
         except asyncio.CancelledError:
             if self._preflight_aborted:
                 raise RuntimeError("当前请求已中止。") from None
@@ -922,6 +923,12 @@ class AgentRuntime:
             self._total_duration_ms += elapsed_ms
 
         new_messages = list(getattr(result, "messages", None) or [])
+        if expanded_kind is not None and expanded_kind.startswith("skill:") and expanded_text != text:
+            # Persist only the raw `/skill:...` invocation in the ledger & indexes, not the expanded SKILL.md body
+            for idx, msg in enumerate(new_messages):
+                if isinstance(msg, UserMessage) and msg.content == expanded_text:
+                    new_messages[idx] = replace(msg, content=text)
+                    break
         if new_messages:
             persisted = self.store.append_messages(
                 target_session_id, new_messages,
