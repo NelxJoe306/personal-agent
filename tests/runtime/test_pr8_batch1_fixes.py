@@ -321,8 +321,11 @@ async def test_reasoning_enabled_bash_guard_cancel_and_memory_tools(tmp_path: Pa
     assert mdl_on.reasoning is True
     assert mdl_off.reasoning is False
 
-    # 2. Bash dangerous command guard & permission tiers
-    tools_list = create_coding_tools(tmp_path)
+    # 2. Bash permission tiers & deny rules via PermissionGate
+    from personal_agent.permissions import PermissionGate
+
+    gate = PermissionGate(headless_allow_shell=True)
+    tools_list = create_coding_tools(tmp_path, permission_gate=gate)
     tools = {t.name: t for t in tools_list}
     assert getattr(tools["read"], "permission_tier") == "read-only"
     assert getattr(tools["write"], "permission_tier") == "workspace-write"
@@ -334,7 +337,7 @@ async def test_reasoning_enabled_bash_guard_cancel_and_memory_tools(tmp_path: Pa
             source="test",
         )
         assert res_block.tool_outcomes[0].execution_status == "failed"
-        assert "Blocked high-risk" in str(res_block.tool_outcomes[0].result.content[0].text)
+        assert "Permission denied" in str(res_block.tool_outcomes[0].result.content[0].text)
 
     # 3. Shell and permanent preferences require a user action.
     paths = AgentPaths(home=tmp_path / "pa-home")
@@ -392,13 +395,13 @@ async def test_pr8_review_fixes_process_tree_guard_assistant_redact_regex_and_ba
     tmp_path: Path,
 ) -> None:
     """Verify GrokBot PR #8 review items: bash guard/tree-kill, assistant text redaction, 500 regex, base_url key clear."""
+    from personal_agent.permissions import PermissionGate
     from personal_agent.provider_router import is_failover_error_text
-    from personal_agent.tools import _guard_shell_command
 
-    # 1. Bash guard: allow normal 'grep reboot notes.txt', block 'rm -fr /'
-    _guard_shell_command("grep reboot notes.txt")
-    with pytest.raises(PermissionError):
-        _guard_shell_command("rm -fr /")
+    # 1. PermissionGate default deny rules allow normal 'grep reboot notes.txt' and deny 'rm -fr /'
+    gate = PermissionGate()
+    assert gate.evaluate("bash", "shell-exec", {"command": "grep reboot notes.txt"})[0] == "ask"
+    assert gate.evaluate("bash", "shell-exec", {"command": "rm -fr /"})[0] == "deny"
 
     # 2. Failover error text regex must NOT match 'exceeds 500 tokens', MUST match 'Error: 500'
     assert is_failover_error_text("Prompt exceeds 500 tokens limit") is False

@@ -5,38 +5,28 @@ import os
 import re
 import signal
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
 from pi_python import tool
 
+from .permissions import PermissionGate
+
 MAX_READ_CHARS = 32_000
 MAX_BASH_CHARS = 24_000
 
-_CMD_START = r"(?:^|[;&|\n]\s*)(?:sudo\s+)?"
-_DANGEROUS_SHELL_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(
-        _CMD_START
-        + r"rm\s+(?:-[a-z]*(?:r[a-z]*f|f[a-z]*r)[a-z]*|(?:-r\s+-f|-f\s+-r)|(?:--recursive\s+--force|--force\s+--recursive))\s+(?:/(?:\s|$|\*)|~(?:/|\s|$))",
-        re.IGNORECASE,
-    ),
-    re.compile(_CMD_START + r"find\s+/(?:\s|$)[^\n]*-delete\b", re.IGNORECASE),
-    re.compile(_CMD_START + r"(?:del|erase|rd|rmdir)\s+/[sqf\s]+(?:[a-z]:\\|/)", re.IGNORECASE),
-    re.compile(_CMD_START + r"remove-item\b[^\n]*-recurse[^\n]*-force[^\n]*(?:[a-z]:\\|/)", re.IGNORECASE),
-    re.compile(_CMD_START + r"(?:mkfs(?:\.[a-z0-9]+)?|format\s+[a-z]:|diskpart|shutdown\b|reboot\b)", re.IGNORECASE),
-    re.compile(_CMD_START + r"dd\b[^\n]*\bof=/dev/", re.IGNORECASE),
-    re.compile(r":\(\)\s*\{\s*:\|:\s*&\s*\}\s*;:"),
+_SENSITIVE_ENV_RE = re.compile(
+    r"(?:^|_)(?:API_KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|PRIVATE_KEY)(?:$)|"
+    r"^(?:AWS_|OPENAI_|ANTHROPIC_|DEEPSEEK_|GEMINI_|GOOGLE_API|GH_TOKEN|GITHUB_TOKEN|MAGPIE_GATEWAY_KEY)",
+    re.IGNORECASE,
 )
 
 
-def _guard_shell_command(command: str) -> None:
-    """Best-effort guardrail for obvious destructive commands (not a full OS sandbox)."""
-    for pattern in _DANGEROUS_SHELL_PATTERNS:
-        if pattern.search(command):
-            raise PermissionError(
-                f"Blocked high-risk destructive shell command: {command!r}"
-            )
+def scrub_subprocess_env(base_env: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Strip API keys, tokens, and secrets before passing environment variables to child shells."""
+    source = os.environ if base_env is None else base_env
+    return {k: v for k, v in source.items() if not _SENSITIVE_ENV_RE.search(k)}
 
 
 # The wrapper waits until the parent has assigned it to a job before launching the shell.
@@ -121,13 +111,20 @@ def _truncate(text: str, limit: int, *, tail: bool = False) -> str:
     return f"{text[:limit]}\n... [truncated {omitted} trailing chars] ..."
 
 
-def create_coding_tools(cwd: Path, *, private_dir: Path | None = None) -> list[Any]:
+def create_coding_tools(
+    cwd: Path,
+    *,
+    private_dir: Path | None = None,
+    permission_gate: PermissionGate | None = None,
+) -> list[Any]:
     workspace = cwd.resolve()
     private = private_dir.resolve() if private_dir is not None else None
 
     @tool
-    def read(path: str, offset: int = 1, limit: int = 400) -> str:
+    async def read(path: str, offset: int = 1, limit: int = 400) -> str:
         """Read a UTF-8 text file inside the current workspace with 1-based line offset and line limit."""
+        if permission_gate is not None:
+            await permission_gate.authorize("read", "read-only", {"path": path})
         target = _resolve_in_workspace(workspace, path, private)
         if not target.exists():
             raise FileNotFoundError(f"File not found: {path}")
@@ -142,16 +139,20 @@ def create_coding_tools(cwd: Path, *, private_dir: Path | None = None) -> list[A
         return _truncate(header + "\n".join(numbered), MAX_READ_CHARS)
 
     @tool
-    def write(path: str, content: str) -> str:
+    async def write(path: str, content: str) -> str:
         """Create or overwrite a UTF-8 text file inside the current workspace."""
+        if permission_gate is not None:
+            await permission_gate.authorize("write", "workspace-write", {"path": path})
         target = _resolve_in_workspace(workspace, path, private)
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(content, encoding="utf-8")
         return f"Wrote {len(content)} chars to {target.relative_to(workspace)}"
 
     @tool
-    def edit(path: str, old_text: str, new_text: str) -> str:
+    async def edit(path: str, old_text: str, new_text: str) -> str:
         """Replace a single unique occurrence of old_text with new_text in a workspace file."""
+        if permission_gate is not None:
+            await permission_gate.authorize("edit", "workspace-write", {"path": path})
         target = _resolve_in_workspace(workspace, path, private)
         if not target.is_file():
             raise FileNotFoundError(f"File not found: {path}")
@@ -167,10 +168,12 @@ def create_coding_tools(cwd: Path, *, private_dir: Path | None = None) -> list[A
 
     @tool
     async def bash(command: str, timeout_seconds: int = 60) -> str:
-        """Run a shell command in the workspace root (best-effort destructive guard only; confirm risky commands with user)."""
-        _guard_shell_command(command)
+        """Run a shell command in the workspace root (scrubbed env, Job Object/process-group cleanup, governed by PermissionGate)."""
+        if permission_gate is not None:
+            await permission_gate.authorize("bash", "shell-exec", {"command": command})
         options = {
             "cwd": str(workspace),
+            "env": scrub_subprocess_env(),
             "stdout": asyncio.subprocess.PIPE,
             "stderr": asyncio.subprocess.STDOUT,
         }

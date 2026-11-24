@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 from typing import Any
@@ -15,7 +16,8 @@ from textual.widgets import Collapsible, Input, Markdown, Static
 
 from ..commands import CommandRegistry, create_default_command_registry
 from ..config import ModelProfile, ThinkingLevel
-from ..runtime import AgentRuntime
+from ..permissions import ApprovalOutcome, ApprovalRequest
+from ..runtime import AgentRuntime, PlanItem
 from .pickers import ModelPickerModal, ResumeSessionModal
 from .setup_modal import SetupModal
 
@@ -28,6 +30,7 @@ class PersonalAgentApp(App[None]):
     BINDINGS = [
         Binding("f2", "open_setup", "Setup"),
         Binding("ctrl+t", "toggle_thinking", "Thinking"),
+        Binding("ctrl+o", "toggle_tool_card", "Tool"),
         Binding("ctrl+l", "clear_chat", "Clear"),
         Binding("escape", "abort_run", "Abort"),
         Binding("ctrl+c", "quit_or_abort", "Quit"),
@@ -124,6 +127,53 @@ class PersonalAgentApp(App[None]):
         padding: 0 2 1 2;
         color: #7b8698;
         text-style: italic;
+    }
+
+    .tool-card {
+        margin: 0 0 0 0;
+        padding: 0 1;
+        background: #07090d;
+        border-left: thick #8a7a52;
+        color: #cbd5e1;
+    }
+    .tool-card CollapsibleTitle {
+        color: #c7b88a;
+        padding: 0 1;
+    }
+    .tool-card-body {
+        padding: 0 2 1 2;
+        color: #9aa5b8;
+    }
+
+    #plan-bar {
+        display: none;
+        height: auto;
+        max-height: 8;
+        padding: 0 1;
+        background: #080c12;
+        border-top: solid #141922;
+        border-left: thick #6ea6a0;
+        color: #cbd5e1;
+    }
+    #plan-bar.visible {
+        display: block;
+    }
+    #plan-body {
+        padding: 0 2 0 2;
+        color: #cbd5e1;
+    }
+
+    #approval-bar {
+        display: none;
+        height: auto;
+        padding: 0 2;
+        background: #1b1307;
+        border-top: solid #8a7a52;
+        border-left: thick #f59e0b;
+        color: #fde68a;
+    }
+    #approval-bar.visible {
+        display: block;
     }
 
     #activity-bar {
@@ -229,11 +279,16 @@ class PersonalAgentApp(App[None]):
         self._active_thinking_box: Collapsible | None = None
         self._active_thinking_body: Static | None = None
         self._last_thinking_box: Collapsible | None = None
+        self._tool_cards: dict[str, tuple[Collapsible, Static, str, str, float]] = {}
+        self._last_tool_card: Collapsible | None = None
+        self._pending_approval: asyncio.Future[ApprovalOutcome] | None = None
         self._activity_phase = "Working"
         self._activity_started_at: float | None = None
         self._spinner_index = 0
         self._spinner_timer: Timer | None = None
         self.runtime.subscribe(self._on_agent_event)
+        self.runtime.subscribe_plan(self._on_plan_updated)
+        self.runtime.set_approval_handler(self._request_approval)
 
     def compose(self) -> ComposeResult:
         with Horizontal(id="top-bar"):
@@ -242,11 +297,13 @@ class PersonalAgentApp(App[None]):
         yield VerticalScroll(id="transcript")
         with Vertical(id="composer-wrap"):
             yield Static("", id="slash-suggestions")
+            yield Collapsible(Static("", id="plan-body"), title="Plan", collapsed=False, id="plan-bar")
+            yield Static("", id="approval-bar")
             yield Static("", id="activity-bar")
-            yield Input(placeholder="› 输入消息，或输入 / 查看全部命令（F2 配置 · Ctrl+T 折叠思考）...", id="composer")
+            yield Input(placeholder="› 输入消息，或输入 / 查看全部命令（F2 配置 · Ctrl+T 思考 · Ctrl+O 工具）...", id="composer")
             with Horizontal(id="status-bar"):
                 yield Static("", id="status-left")
-                yield Static("F2 setup · Ctrl+T thinking · /model · Esc stop", id="status-right")
+                yield Static("F2 setup · Ctrl+T think · Ctrl+O tool · Esc stop", id="status-right")
 
     async def on_mount(self) -> None:
         self._refresh_chrome("ready")
@@ -280,7 +337,7 @@ class PersonalAgentApp(App[None]):
         status_left.update(
             f"[{dot_color}]●[/] [#aab4c2]{state}[/]  [#526070]|[/]  "
             f"[#9cffb1]{self.runtime.active_label}[/]  [#526070]|[/]  "
-            f"[#667085]{self.runtime.session.id}[/]"
+            f"[#667085]mode:{self.runtime.permissions.mode} · {self.runtime.session.id}[/]"
         )
 
     def _transcript(self) -> VerticalScroll:
@@ -394,6 +451,61 @@ class PersonalAgentApp(App[None]):
         if isinstance(target, Collapsible):
             target.collapsed = not target.collapsed
 
+    def action_toggle_tool_card(self) -> None:
+        cards = list(self._transcript().query(".tool-card"))
+        target = self._last_tool_card or (cards[-1] if cards else None)
+        if isinstance(target, Collapsible):
+            target.collapsed = not target.collapsed
+
+    def _on_plan_updated(self, items: list[PlanItem]) -> None:
+        try:
+            plan_bar = self.query_one("#plan-bar", Collapsible)
+            plan_body = self.query_one("#plan-body", Static)
+        except Exception:
+            return
+        if not items:
+            plan_bar.remove_class("visible")
+            plan_body.update("")
+            return
+        done = sum(1 for i in items if i.status == "done")
+        plan_bar.title = f"Plan ({done}/{len(items)} done)"
+        lines: list[str] = []
+        for item in items:
+            if item.status == "done":
+                lines.append(f"  [#9cffb1]✔[/] [#667085]{item.title}[/]")
+            elif item.status == "in_progress":
+                lines.append(f"  [#a7f3f0]●[/] [bold #e5e7eb]{item.title}[/]")
+            elif item.status == "blocked":
+                lines.append(f"  [#ff4f4f]![/] [#ffb4b4]{item.title}[/]")
+            else:
+                lines.append(f"  [#667085]○[/] [#aab4c2]{item.title}[/]")
+        plan_body.update("\n".join(lines))
+        plan_bar.collapsed = done == len(items)
+        plan_bar.add_class("visible")
+
+    async def _request_approval(self, req: ApprovalRequest) -> ApprovalOutcome:
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[ApprovalOutcome] = loop.create_future()
+        self._pending_approval = fut
+        composer = self.query_one("#composer", Input)
+        composer.disabled = True
+        bar = self.query_one("#approval-bar", Static)
+        bar.update(
+            f"[bold #f59e0b]⚠ 权限确认[/]  [#e5e7eb]{req.tool_name}[/]: [#fde68a]{req.summary}[/]\n"
+            f"  [#9cffb1][Y] 允许一次[/]   [#a7f3f0][A] 本会话允许 ({req.session_key})[/]   [#ff4f4f][N / Esc] 拒绝[/]"
+        )
+        bar.add_class("visible")
+        self._refresh_chrome(f"approve {req.tool_name}?")
+        try:
+            return await fut
+        finally:
+            self._pending_approval = None
+            bar.remove_class("visible")
+            bar.update("")
+            composer.disabled = False
+            composer.focus()
+            self._refresh_chrome("working...")
+
     def _render_messages(self, messages: list[Message]) -> None:
         for msg in messages:
             if isinstance(msg, UserMessage):
@@ -441,6 +553,23 @@ class PersonalAgentApp(App[None]):
         box.add_class("visible")
 
     def on_key(self, event: events.Key) -> None:
+        if self._pending_approval is not None and not self._pending_approval.done():
+            key = event.key.lower()
+            if key == "y":
+                self._pending_approval.set_result("allow_once")
+                event.prevent_default()
+                event.stop()
+                return
+            if key == "a":
+                self._pending_approval.set_result("allow_session")
+                event.prevent_default()
+                event.stop()
+                return
+            if key in {"n", "escape"}:
+                self._pending_approval.set_result("deny")
+                event.prevent_default()
+                event.stop()
+                return
         if event.key != "tab":
             return
         composer = self.query_one("#composer", Input)
@@ -473,26 +602,43 @@ class PersonalAgentApp(App[None]):
         elif event.type == "tool_execution_start":
             self._finalize_thinking_box()
             self._finalize_stream_markdown()
-            name = event.data.get("tool_name") or event.data.get("name") or "tool"
+            name = str(event.data.get("tool_name") or event.data.get("name") or "tool")
+            call_id = str(getattr(event, "call_id", "") or event.data.get("call_id") or f"{name}-{time.monotonic_ns()}")
             args = event.data.get("args")
-            args_preview = ""
-            if args is not None:
-                raw = json.dumps(args, ensure_ascii=False)
-                args_preview = f"  [#667085]{raw[:100]}{'…' if len(raw) > 100 else ''}[/]"
-            self._append_system(f"[#a7f3f0]▶[/] [bold]{name}[/]{args_preview}", classes="msg-tool")
+            short_arg = _format_tool_short_arg(args)
+            args_full = json.dumps(args, ensure_ascii=False, indent=2) if args is not None else "{}"
+            body = Static(Text(f"args:\n{args_full}"), classes="tool-card-body")
+            title = f"▶ {name}({short_arg}) · running..." if short_arg else f"▶ {name} · running..."
+            card = Collapsible(body, title=title, collapsed=True, classes="tool-card")
+            self._transcript().mount(card)
+            self._tool_cards[call_id] = (card, body, name, short_arg, time.monotonic())
+            self._last_tool_card = card
+            self._scroll_bottom()
             self._activity_phase = f"Running {name}"
             self._refresh_chrome(f"tool: {name}")
         elif event.type == "tool_execution_end":
             result = event.data.get("result") or {}
             blocks = result.get("content") or []
-            preview = " ".join(
+            full_out = "\n".join(
                 str(b.get("text", "[image]")) for b in blocks if isinstance(b, dict)
             ).strip()
-            if len(preview) > 140:
-                preview = preview[:140] + "…"
+            compact_out = " ".join(full_out.split())
+            if len(compact_out) > 80:
+                compact_out = compact_out[:80] + "…"
             is_err = bool(event.data.get("is_error") or result.get("is_error"))
-            icon = "[#ff4f4f]✖[/]" if is_err else "[#9cffb1]✔[/]"
-            self._append_system(f"{icon} [#667085]{event.call_id}[/]  {preview or '(empty)'}", classes="msg-tool")
+            icon = "✖" if is_err else "✔"
+            call_id = str(getattr(event, "call_id", "") or event.data.get("call_id") or "")
+            entry = self._tool_cards.pop(call_id, None)
+            if entry is not None:
+                card, body, name, short_arg, started_at = entry
+                elapsed = max(0.0, time.monotonic() - started_at)
+                head = f"{icon} {name}({short_arg})" if short_arg else f"{icon} {name}"
+                card.title = f"{head} · {elapsed:.1f}s · {compact_out or '(empty)'}"
+                out_display = full_out if len(full_out) <= 4000 else full_out[:4000] + f"\n... [{len(full_out) - 4000} more chars]"
+                prev_text = str(body.render())
+                body.update(Text(f"{prev_text}\n\noutput:\n{out_display or '(empty)'}"))
+            else:
+                self._append_system(f"{icon} [#667085]{call_id}[/]  {compact_out or '(empty)'}", classes="msg-tool")
             self._activity_phase = "Thinking"
             self._refresh_chrome("streaming...")
 
@@ -524,9 +670,9 @@ class PersonalAgentApp(App[None]):
         cmd_args = parts[1].strip() if len(parts) > 1 else ""
         resolved_cmd = self.commands.resolve(cmd_token)
         canonical = resolved_cmd.name if resolved_cmd is not None else cmd_token
-        busy_allowed = {"help", "session", "tools", "system", "health", "files", "search", "quit"}
+        busy_allowed = {"help", "session", "tools", "system", "health", "files", "search", "audit", "quit"}
         is_readonly_busy = canonical in busy_allowed or (
-            canonical in {"memory", "checkpoint"} and not cmd_args
+            canonical in {"memory", "checkpoint", "mode"} and not cmd_args
         )
         if self._busy and not is_readonly_busy:
             self._append_system("当前正在生成中，请稍候或按 Esc 中断后再执行该命令。", classes="msg-error")
@@ -700,6 +846,18 @@ class PersonalAgentApp(App[None]):
             self.action_abort_run()
         else:
             self.exit()
+
+
+def _format_tool_short_arg(args: Any) -> str:
+    if not isinstance(args, dict) or not args:
+        return ""
+    for key in ("command", "path", "ref", "query", "task_id"):
+        val = args.get(key)
+        if isinstance(val, str) and val.strip():
+            clean = " ".join(val.split())
+            return clean[:48] + ("…" if len(clean) > 48 else "")
+    raw = json.dumps(args, ensure_ascii=False)
+    return raw[:48] + ("…" if len(raw) > 48 else "")
 
 
 def _thinking_text(msg: Any) -> str:

@@ -331,6 +331,33 @@ def create_default_command_registry() -> CommandRegistry:
             lines.append(f"  [#9cffb1]{h.message_id}[/]  [#667085]{h.session_id} #{h.seq} ({h.role})[/]  {h.preview}")
         return CommandResult(output="\n".join(lines))
 
+    async def _mode(runtime: AgentRuntime, args: str) -> CommandResult:
+        if not args:
+            return CommandResult(
+                output=f"当前权限模式：[#a7f3f0]{runtime.permissions.mode}[/]（可选：default / strict / plan）"
+            )
+        try:
+            new_mode = runtime.set_permission_mode(args)
+        except Exception as exc:
+            return CommandResult(output=str(exc), is_error=True)
+        return CommandResult(output=f"已切换权限模式至：[#9cffb1]{new_mode}[/]")
+
+    async def _audit(runtime: AgentRuntime, args: str) -> CommandResult:
+        limit = 20
+        if args.strip().isdigit():
+            limit = max(1, min(int(args.strip()), 100))
+        records = await asyncio.to_thread(runtime.store.list_tool_audit, limit=limit)
+        if not records:
+            return CommandResult(output="暂无工具权限审计记录。")
+        lines = [f"[bold #a7f3f0]最近工具权限审计（{len(records)} 条）[/]"]
+        for r in records:
+            color = "#ff4f4f" if r.decision.startswith("deny") else "#9cffb1"
+            lines.append(
+                f"  [#667085]{r.created_at}[/]  [{color}]{r.decision:<24}[/]  "
+                f"[#a7f3f0]{r.tool_name}[/]  [#aab4c2]{r.args_preview[:60]}[/]"
+            )
+        return CommandResult(output="\n".join(lines))
+
     async def _clear(runtime: AgentRuntime, _args: str) -> CommandResult:
         record = await runtime.new_session()
         return CommandResult(
@@ -363,6 +390,8 @@ def create_default_command_registry() -> CommandRegistry:
     registry.register(SlashCommand("memory", "/memory [add <text>]", "查看或追加 MEMORY.md 长期偏好", _memory))
     registry.register(SlashCommand("checkpoint", "/checkpoint [task_id]", "查看、切换或保存跨会话任务检查点", _checkpoint))
     registry.register(SlashCommand("search", "/search <query>", "通过 SQLite FTS5 全文检索历史账本", _search))
+    registry.register(SlashCommand("mode", "/mode [default|strict|plan]", "查看或切换工具权限模式", _mode))
+    registry.register(SlashCommand("audit", "/audit [limit]", "查看最近工具调用权限审计日志", _audit))
     registry.register(SlashCommand("health", "/health", "查看 Runtime 超时、有界队列、故障转移与扩展状态", _health))
     registry.register(SlashCommand("clear", "/clear", "清空当前对话并开启新会话", _clear))
     registry.register(SlashCommand("help", "/help", "显示命令列表与快捷键", _help, aliases=("hotkeys",)))

@@ -7,7 +7,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from uuid import uuid4
 
 from pi_python import (
@@ -19,6 +19,7 @@ from pi_python import (
     RunLimits,
     SystemMessage,
     TextContent,
+    tool,
 )
 
 from .config import (
@@ -37,6 +38,13 @@ from .config import (
 from .extensions import ExtensionLockStore
 from .harness import ContextHarness
 from .paths import AgentPaths
+from .permissions import (
+    ApprovalHandler,
+    PermissionGate,
+    PermissionMode,
+    load_permission_rules,
+    validate_permission_mode,
+)
 from .provider_router import FailoverProvider
 from .runtime_ext import BoundedWorkQueue, ExtensionRegistry, RuntimeTimeouts
 from .storage import (
@@ -61,6 +69,23 @@ DEFAULT_SYSTEM_PROMPT = (
 
 def _utc_now() -> str:
     return datetime.now(UTC).isoformat(timespec="seconds")
+
+
+@dataclass(frozen=True, slots=True)
+class PlanItem:
+    title: str
+    status: Literal["pending", "in_progress", "done", "blocked"] = "pending"
+
+
+def _normalize_plan_status(raw: str) -> Literal["pending", "in_progress", "done", "blocked"]:
+    val = raw.strip().lower().replace("-", "_").replace(" ", "_")
+    if val in {"done", "completed", "complete", "finished"}:
+        return "done"
+    if val in {"in_progress", "running", "active", "doing"}:
+        return "in_progress"
+    if val in {"blocked", "failed", "error"}:
+        return "blocked"
+    return "pending"
 
 
 @dataclass(frozen=True, slots=True)
@@ -113,6 +138,7 @@ class AgentRuntime:
         session_id: str | None = None,
         require_existing_session: bool = False,
         allow_shell: bool = False,
+        permission_mode: PermissionMode = "default",
     ) -> None:
         self.cwd = cwd.resolve()
         self.paths = paths or AgentPaths()
@@ -127,14 +153,30 @@ class AgentRuntime:
             blobs=self.blobs,
             memory_md_path=self.paths.memory_md_path,
         )
+        self.permissions = PermissionGate(
+            mode=validate_permission_mode(permission_mode),
+            rules=load_permission_rules(self.paths.permissions_path, workspace=self.cwd),
+            audit_callback=self._record_tool_audit,
+            headless_allow_shell=allow_shell,
+        )
+        self.current_plan: list[PlanItem] = []
+        self._plan_listeners: list[Callable[[list[PlanItem]], Any]] = []
         self.extensions = ExtensionRegistry()
         self.extensions.register(self.harness)
         self.extension_lock = ExtensionLockStore(self.paths.extensions_dir)
         self.background_queue: BoundedWorkQueue[dict[str, Any]] = BoundedWorkQueue()
         self._tools = [
-            *(tool for tool in create_coding_tools(self.cwd, private_dir=self.paths.home)
-              if allow_shell or tool.name != "bash"),
+            *(
+                t
+                for t in create_coding_tools(
+                    self.cwd,
+                    private_dir=self.paths.home,
+                    permission_gate=self.permissions,
+                )
+                if allow_shell or t.name != "bash"
+            ),
             *self.harness.create_harness_tools(),
+            self._create_plan_tool(),
         ]
 
         self._injected_provider: Any | None = provider
@@ -375,7 +417,8 @@ class AgentRuntime:
             f"- Provider: {provider}\n"
             f"- Configured Model: {configured}\n"
             f"- Active Model (API): {active_display}\n"
-            f"- Thinking Level: {self._thinking_level}\n\n"
+            f"- Thinking Level: {self._thinking_level}\n"
+            f"- Permission Mode: {self.permissions.mode}\n\n"
             f"Available Tools & Permission Tiers:\n"
             f"{tools_block}\n\n"
             f"Security & Memory Rules:\n"
@@ -407,6 +450,62 @@ class AgentRuntime:
 
     def list_tools(self) -> list[tuple[str, str]]:
         return [(name, desc) for name, _tier, desc in self.list_tools_with_tiers()]
+
+    def _record_tool_audit(self, tool_name: str, args_preview: str, decision: str, mode: str) -> None:
+        sid = getattr(self, "session", None).id if getattr(self, "session", None) is not None else ""
+        self.store.record_tool_audit(
+            session_id=sid,
+            tool_name=tool_name,
+            args_preview=args_preview,
+            decision=decision,
+            mode=mode,
+        )
+
+    def set_approval_handler(self, handler: ApprovalHandler | None) -> None:
+        self.permissions.approval_handler = handler
+
+    def set_permission_mode(self, mode: str) -> PermissionMode:
+        validated = validate_permission_mode(mode)
+        self.permissions.mode = validated
+        return validated
+
+    def subscribe_plan(self, listener: Callable[[list[PlanItem]], Any]) -> None:
+        self._plan_listeners.append(listener)
+
+    def _clear_plan(self) -> None:
+        self.current_plan = []
+        for listener in self._plan_listeners:
+            listener([])
+
+    def _create_plan_tool(self) -> Any:
+        runtime = self
+
+        @tool
+        def update_plan(items: list[dict[str, Any]]) -> str:
+            """Update the lightweight task checklist shown in the UI (up to 12 items with title and status: pending|in_progress|done|blocked)."""
+            parsed: list[PlanItem] = []
+            for raw in items[:12]:
+                if not isinstance(raw, dict):
+                    continue
+                title = str(
+                    raw.get("title")
+                    or raw.get("content")
+                    or raw.get("step")
+                    or raw.get("task")
+                    or ""
+                ).strip()
+                if not title:
+                    continue
+                status = _normalize_plan_status(str(raw.get("status", "pending")))
+                parsed.append(PlanItem(title=title[:120], status=status))
+            runtime.current_plan = parsed
+            for listener in runtime._plan_listeners:
+                listener(list(parsed))
+            done_cnt = sum(1 for i in parsed if i.status == "done")
+            return f"Updated plan ({done_cnt}/{len(parsed)} done)."
+
+        setattr(update_plan, "permission_tier", "session-state")
+        return update_plan
 
     def subscribe(self, listener: Callable[[Event], Any]) -> None:
         self._listeners.append(listener)
@@ -550,6 +649,7 @@ class AgentRuntime:
         self._total_duration_ms = 0
         self._window_message_ids = []
         self.set_active_task("")
+        self._clear_plan()
         self.harness.active_session_id = self.session.id
         if self._provider is not None:
             if self._agent is not None:
