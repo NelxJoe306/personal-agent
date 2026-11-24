@@ -52,6 +52,10 @@ class AgentPaths:
         return self.home / "MEMORY.md"
 
     @property
+    def permissions_path(self) -> Path:
+        return self.home / "permissions.json"
+
+    @property
     def skills_dir(self) -> Path:
         return self.home / "skills"
 

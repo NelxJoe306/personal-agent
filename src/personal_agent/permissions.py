@@ -1,0 +1,309 @@
+from __future__ import annotations
+
+import asyncio
+import fnmatch
+import json
+import re
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Literal
+
+PermissionMode = Literal["default", "strict", "plan"]
+PermissionDecision = Literal["allow", "ask", "deny"]
+ApprovalOutcome = Literal["allow_once", "allow_session", "deny"]
+
+PERMISSION_MODES: tuple[PermissionMode, ...] = ("default", "strict", "plan")
+
+# Configurable deny defaults (evaluated per sub-command segment for bash).
+DEFAULT_DENY_RULES: tuple[str, ...] = (
+    "Bash(rm -rf /:*)",
+    "Bash(rm -rf /)",
+    "Bash(rm -fr /:*)",
+    "Bash(rm -fr /)",
+    "Bash(rm -r -f /:*)",
+    "Bash(find / -delete*)",
+    "Bash(mkfs*)",
+    "Bash(diskpart*)",
+    "Bash(shutdown*)",
+    "Bash(reboot*)",
+)
+
+_COMPOUND_SPLIT_RE = re.compile(r"\s*(?:&&|\|\||[;|\n])\s*")
+_COMPOUND_OP_RE = re.compile(r"(?:&&|\|\||[;|\n`]|[$]\()")
+
+_HARD_DENY_SEGMENT_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"^rm\s+(?:-[a-z]*(?:r[a-z]*f|f[a-z]*r)[a-z]*|(?:-r\s+-f|-f\s+-r)|(?:--recursive\s+--force|--force\s+--recursive))"
+        r"(?:\s+--)?\s+(?:/(?:\*|\.|(?:\s|$))|~(?:/|\s|$))",
+        re.IGNORECASE,
+    ),
+    re.compile(r"^find\s+/(?:\s|$)[^\n]*-delete\b", re.IGNORECASE),
+    re.compile(r"^(?:del|erase|rd|rmdir)\s+/[sqf\s]+(?:[a-z]:\\|/)", re.IGNORECASE),
+    re.compile(r"^remove-item\b[^\n]*-recurse[^\n]*-force[^\n]*(?:[a-z]:\\|/)", re.IGNORECASE),
+    re.compile(r"^(?:mkfs(?:\.[a-z0-9]+)?|format\s+[a-z]:|diskpart|shutdown\b|reboot\b)", re.IGNORECASE),
+    re.compile(r"^dd\b[^\n]*\bof=/dev/", re.IGNORECASE),
+    re.compile(r":\(\)\s*\{\s*:\|:\s*&\s*\}\s*;:"),
+)
+
+_SECRET_REDACT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._\-~+/]+=*"), r"\1[REDACTED]"),
+    (re.compile(r"\b(?:sk|ghp|gho|ghu|ghs|ghr|AIza)[A-Za-z0-9_\-]{8,}\b"), "[REDACTED]"),
+    (re.compile(r"(?i)((?:api[_-]?key|token|secret|password|passwd|pat)\s*[=:]\s*)[^\s\"']+"), r"\1[REDACTED]"),
+    (re.compile(r"([a-zA-Z][a-zA-Z0-9+.\-]*://[^:/\s]+:)[^@\s]+(@)"), r"\1[REDACTED]\2"),
+)
+
+
+def redact_audit_text(text: str) -> str:
+    cleaned = text
+    for pattern, repl in _SECRET_REDACT_PATTERNS:
+        cleaned = pattern.sub(repl, cleaned)
+    return cleaned[:240]
+
+
+def _split_shell_segments(command: str) -> list[str]:
+    segments: list[str] = []
+    for raw in _COMPOUND_SPLIT_RE.split(command):
+        seg = raw.strip()
+        if not seg:
+            continue
+        while seg.lower().startswith("sudo "):
+            seg = seg[5:].strip()
+        if seg:
+            segments.append(seg)
+    return segments
+
+
+def _is_hard_denied_shell(command: str) -> str | None:
+    if _HARD_DENY_SEGMENT_PATTERNS[-1].search(command):
+        return "fork bomb pattern"
+    for seg in _split_shell_segments(command):
+        for pat in _HARD_DENY_SEGMENT_PATTERNS:
+            if pat.search(seg):
+                return f"destructive command segment: {seg[:60]}"
+    return None
+
+
+@dataclass(frozen=True, slots=True)
+class ApprovalRequest:
+    tool_name: str
+    tier: str
+    summary: str
+    args: dict[str, Any]
+    session_key: str  # Empty string means '[A] allow for session' is disabled for this call
+
+
+ApprovalHandler = Callable[[ApprovalRequest], Awaitable[ApprovalOutcome]]
+AuditCallback = Callable[[str, str, str, str], None]
+
+
+@dataclass(frozen=True, slots=True)
+class PermissionRules:
+    allow: tuple[str, ...] = ()
+    ask: tuple[str, ...] = ()
+    deny: tuple[str, ...] = DEFAULT_DENY_RULES
+
+
+def validate_permission_mode(mode: str) -> PermissionMode:
+    clean = mode.strip().lower()
+    if clean not in PERMISSION_MODES:
+        allowed = ", ".join(PERMISSION_MODES)
+        raise ValueError(f"无效的权限模式 '{mode}'（可选值: {allowed}）")
+    return clean  # type: ignore[return-value]
+
+
+def _load_rules_file(path: Path) -> tuple[list[str], list[str], list[str]]:
+    if not path.is_file():
+        return [], [], []
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return [], [], []
+    if not isinstance(raw, dict):
+        return [], [], []
+    section = raw.get("permissions") if isinstance(raw.get("permissions"), dict) else raw
+
+    def _str_list(key: str) -> list[str]:
+        val = section.get(key)
+        if not isinstance(val, list):
+            return []
+        return [str(item).strip() for item in val if isinstance(item, str) and item.strip()]
+
+    return _str_list("allow"), _str_list("ask"), _str_list("deny")
+
+
+def load_permission_rules(
+    global_path: Path, *, workspace: Path | None = None
+) -> PermissionRules:
+    """Load global ~/.personal-agent/permissions.json plus optional project .personal-agent/settings.local.json.
+
+    Security invariant: project-level settings can ONLY add `ask` and `deny` restrictions;
+    they can NEVER grant `allow` rules (prevents untrusted repos from auto-allowing Bash).
+    """
+    g_allow, g_ask, g_deny = _load_rules_file(global_path)
+    p_ask: list[str] = []
+    p_deny: list[str] = []
+    if workspace is not None:
+        local_path = workspace.resolve() / ".personal-agent" / "settings.local.json"
+        _ignored_project_allow, p_ask, p_deny = _load_rules_file(local_path)
+
+    return PermissionRules(
+        allow=tuple(dict.fromkeys(g_allow)),
+        ask=tuple(dict.fromkeys([*g_ask, *p_ask])),
+        deny=tuple(dict.fromkeys([*DEFAULT_DENY_RULES, *g_deny, *p_deny])),
+    )
+
+
+def _canonical_tool_label(tool_name: str) -> str:
+    return tool_name.strip().lower()
+
+
+def _extract_subject(tool_name: str, args: dict[str, Any]) -> str:
+    name = _canonical_tool_label(tool_name)
+    if name == "bash":
+        return str(args.get("command", "")).strip()
+    if name in {"read", "write", "edit"}:
+        return str(args.get("path", "")).strip()
+    if name == "read_attached_file":
+        return str(args.get("ref", "")).strip()
+    return json.dumps(args, ensure_ascii=False, sort_keys=True)
+
+
+def _match_single(pattern: str, subject: str) -> bool:
+    if not pattern:
+        return True
+    if pattern.endswith(":*"):
+        prefix = pattern[:-2].strip()
+        return subject == prefix or subject.startswith(prefix + " ") or subject.startswith(prefix + "/")
+    return fnmatch.fnmatchcase(subject, pattern) or fnmatch.fnmatchcase(subject.lower(), pattern.lower())
+
+
+def _match_rule(rule: str, tool_name: str, subject: str, *, per_segment: bool = False) -> bool:
+    clean = rule.strip()
+    if not clean:
+        return False
+    target_tool = _canonical_tool_label(tool_name)
+    if "(" not in clean:
+        return _canonical_tool_label(clean) == target_tool
+    if not clean.endswith(")"):
+        return False
+    head, _, rest = clean.partition("(")
+    if _canonical_tool_label(head) != target_tool:
+        return False
+    pattern = rest[:-1].strip()
+    if _match_single(pattern, subject):
+        return True
+    if per_segment and target_tool == "bash":
+        return any(_match_single(pattern, seg) for seg in _split_shell_segments(subject))
+    return False
+
+
+def _session_allow_key(tool_name: str, subject: str) -> str:
+    name = _canonical_tool_label(tool_name)
+    if name == "bash":
+        # Never allow session-wide caching of compound/piped shell commands, and match exact normalized command
+        if _COMPOUND_OP_RE.search(subject):
+            return ""
+        normalized = " ".join(subject.split())
+        return f"bash:{normalized}" if normalized else ""
+    return f"{name}:*"
+
+
+@dataclass(slots=True)
+class PermissionGate:
+    """Claude Code–style layered permission gate (deny > ask > allow) with interactive approval."""
+
+    mode: PermissionMode = "default"
+    rules: PermissionRules = field(default_factory=PermissionRules)
+    approval_handler: ApprovalHandler | None = None
+    audit_callback: AuditCallback | None = None
+    headless_allow_shell: bool = False
+    session_allows: set[str] = field(default_factory=set)
+
+    def evaluate(self, tool_name: str, tier: str, args: dict[str, Any]) -> tuple[PermissionDecision, str]:
+        subject = _extract_subject(tool_name, args)
+        if _canonical_tool_label(tool_name) == "bash":
+            hard_reason = _is_hard_denied_shell(subject)
+            if hard_reason is not None:
+                return "deny", hard_reason
+        for rule in self.rules.deny:
+            if _match_rule(rule, tool_name, subject, per_segment=True):
+                return "deny", f"denied by rule: {rule}"
+        if self.mode == "plan" and tier in {"workspace-write", "shell-exec", "memory-write"}:
+            return "deny", "denied in plan mode (read-only)"
+        for rule in self.rules.ask:
+            if _match_rule(rule, tool_name, subject, per_segment=True):
+                return "ask", f"ask rule: {rule}"
+        sess_key = _session_allow_key(tool_name, subject)
+        if sess_key and sess_key in self.session_allows:
+            return "allow", "allowed for session"
+        for rule in self.rules.allow:
+            # For allow rules, never auto-allow compound commands unless the full command matches
+            if _canonical_tool_label(tool_name) == "bash" and _COMPOUND_OP_RE.search(subject):
+                continue
+            if _match_rule(rule, tool_name, subject, per_segment=False):
+                return "allow", f"allowed by rule: {rule}"
+
+        if tier in {"read-only", "session-state", "memory-write"}:
+            return "allow", f"default allow ({tier})"
+        if tier == "workspace-write":
+            if self.mode == "strict":
+                return "ask", "strict mode requires approval for file edits"
+            return "allow", "workspace-scoped write allowed"
+        if tier == "shell-exec":
+            return "ask", "shell execution requires approval"
+        return "ask", f"approval required ({tier})"
+
+    async def authorize(self, tool_name: str, tier: str, args: dict[str, Any]) -> None:
+        subject = _extract_subject(tool_name, args)
+        decision, reason = self.evaluate(tool_name, tier, args)
+        if decision == "allow":
+            # Avoid blocking SQLite audit writes on high-frequency read-only lookups
+            if tier != "read-only":
+                await self._audit(tool_name, subject, f"allow ({reason})")
+            return
+        if decision == "deny":
+            await self._audit(tool_name, subject, f"deny ({reason})")
+            raise PermissionError(f"Permission denied for {tool_name}: {reason}")
+
+        # decision == "ask"
+        if self.approval_handler is None:
+            if tier == "shell-exec" and self.headless_allow_shell:
+                await self._audit(tool_name, subject, "allow (--allow-shell headless)")
+                return
+            await self._audit(tool_name, subject, "deny (no interactive approval handler)")
+            raise PermissionError(
+                f"Approval required for {tool_name} ({subject[:80]}), but no interactive approver is attached."
+            )
+
+        sess_key = _session_allow_key(tool_name, subject)
+        req = ApprovalRequest(
+            tool_name=tool_name,
+            tier=tier,
+            summary=subject[:140] or tool_name,
+            args=dict(args),
+            session_key=sess_key,
+        )
+        outcome = await self.approval_handler(req)
+        if outcome == "allow_session" and sess_key:
+            self.session_allows.add(sess_key)
+            await self._audit(tool_name, subject, f"allow_session ({sess_key})")
+            return
+        if outcome in {"allow_once", "allow_session"}:
+            await self._audit(tool_name, subject, "allow_once")
+            return
+        await self._audit(tool_name, subject, "deny (user rejected)")
+        raise PermissionError(f"User rejected {tool_name}: {subject[:100]}")
+
+    async def _audit(self, tool_name: str, subject: str, decision: str) -> None:
+        if self.audit_callback is not None:
+            try:
+                await asyncio.to_thread(
+                    self.audit_callback,
+                    tool_name,
+                    redact_audit_text(subject),
+                    decision,
+                    self.mode,
+                )
+            except Exception:
+                pass

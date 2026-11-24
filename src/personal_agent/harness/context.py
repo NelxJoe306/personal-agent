@@ -532,7 +532,7 @@ class ContextHarness:
 
     # --- Recall & File Tools ---
 
-    def create_harness_tools(self) -> list[Any]:
+    def create_harness_tools(self, *, permission_gate: Any | None = None) -> list[Any]:
         harness = self
 
         @tool
@@ -568,13 +568,17 @@ class ContextHarness:
             return harness.read_bound_file(ref, max_chars=max(100, min(max_chars, 32_000)))
 
         @tool
-        def save_checkpoint(
+        async def save_checkpoint(
             task_id: str,
             goal: str,
             confirmed_progress: list[str] | None = None,
             next_steps: list[str] | None = None,
         ) -> str:
             """Save a versioned cross-session task checkpoint in SQLite (cannot hijack a different active task_id)."""
+            if permission_gate is not None:
+                await permission_gate.authorize(
+                    "save_checkpoint", "memory-write", {"task_id": task_id, "goal": goal}
+                )
             clean_tid = task_id.strip()
             if not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", clean_tid):
                 raise ValueError(

@@ -175,6 +175,17 @@ class FileBindingRecord:
     revoked_at: str = ""
 
 
+@dataclass(frozen=True, slots=True)
+class ToolAuditRecord:
+    id: str
+    session_id: str
+    tool_name: str
+    args_preview: str
+    decision: str
+    mode: str
+    created_at: str
+
+
 class SQLiteSessionStore:
     """SQLite WAL authoritative ledger for sessions, FTS5 search, checkpoints, compaction, and file bindings."""
 
@@ -390,6 +401,23 @@ class SQLiteSessionStore:
                 checkpoint_columns = {row["name"] for row in conn.execute("PRAGMA table_info(task_checkpoints);")}
                 if "goal_sources_json" not in checkpoint_columns:
                     conn.execute("ALTER TABLE task_checkpoints ADD COLUMN goal_sources_json TEXT NOT NULL DEFAULT '[]';")
+
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS tool_audit_log (
+                        id TEXT PRIMARY KEY,
+                        session_id TEXT NOT NULL DEFAULT '',
+                        tool_name TEXT NOT NULL,
+                        args_preview TEXT NOT NULL DEFAULT '',
+                        decision TEXT NOT NULL,
+                        mode TEXT NOT NULL DEFAULT 'default',
+                        created_at TEXT NOT NULL
+                    );
+                    """
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_tool_audit_created ON tool_audit_log(created_at DESC);"
+                )
 
                 conn.execute(
                     "INSERT OR REPLACE INTO schema_meta(key, value) VALUES ('schema_version', ?);",
@@ -1429,6 +1457,65 @@ class SQLiteSessionStore:
                 """
             ).fetchall()
             return {str(r["artifact_id"]) for r in rows}
+
+    def record_tool_audit(
+        self,
+        *,
+        session_id: str,
+        tool_name: str,
+        args_preview: str,
+        decision: str,
+        mode: str = "default",
+    ) -> ToolAuditRecord:
+        aid = f"aud_{uuid4().hex[:12]}"
+        now = _utc_now()
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE;")
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO tool_audit_log(id, session_id, tool_name, args_preview, decision, mode, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?);
+                    """,
+                    (aid, session_id, tool_name, args_preview[:240], decision, mode, now),
+                )
+                conn.execute("COMMIT;")
+            except Exception:
+                conn.execute("ROLLBACK;")
+                raise
+        return ToolAuditRecord(
+            id=aid,
+            session_id=session_id,
+            tool_name=tool_name,
+            args_preview=args_preview[:240],
+            decision=decision,
+            mode=mode,
+            created_at=now,
+        )
+
+    def list_tool_audit(self, *, limit: int = 25) -> list[ToolAuditRecord]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, session_id, tool_name, args_preview, decision, mode, created_at
+                FROM tool_audit_log
+                ORDER BY created_at DESC, id DESC
+                LIMIT ?;
+                """,
+                (max(1, min(limit, 200)),),
+            ).fetchall()
+            return [
+                ToolAuditRecord(
+                    id=str(r["id"]),
+                    session_id=str(r["session_id"]),
+                    tool_name=str(r["tool_name"]),
+                    args_preview=str(r["args_preview"]),
+                    decision=str(r["decision"]),
+                    mode=str(r["mode"]),
+                    created_at=str(r["created_at"]),
+                )
+                for r in rows
+            ]
 
     # --- Row Mappers ---
 

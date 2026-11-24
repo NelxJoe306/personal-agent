@@ -307,9 +307,9 @@ def test_polish_status_code_regex_memory_lines_assistant_budget_artifact_redact_
     """Verify PR #9 polish items: status_code=429, line-boundary MEMORY.md, assistant budget shrink, artifact_id & legacy next-turn redaction, shell guard."""
     from pi_python import ThinkingContent
     from personal_agent.harness import ContextHarness, MemoryPreferencesStore
+    from personal_agent.permissions import PermissionGate
     from personal_agent.provider_router import is_failover_error_text
     from personal_agent.storage import LocalBlobStore, SQLiteSessionStore
-    from personal_agent.tools import _guard_shell_command
 
     # 1. status_code=429 and Request failed: 500 recognized; bare 500 tokens rejected
     assert is_failover_error_text("Request failed with status_code=429") is True
@@ -393,8 +393,8 @@ def test_polish_status_code_regex_memory_lines_assistant_budget_artifact_redact_
     assert any("Still sunny tomorrow, no secrets here" in h.preview for h in sunny_hits)
     assert len(store.search_ledger_fts("WEATHER_REPORT_SUNNY_77")) == 1
 
-    # 5. Strengthened best-effort shell guard catches bypasses without false positives
-    _guard_shell_command("grep reboot notes.txt")
+    # 5. Default PermissionGate deny rules block destructive shell commands without false positives
+    gate = PermissionGate()
+    assert gate.evaluate("bash", "shell-exec", {"command": "grep reboot notes.txt"})[0] == "ask"
     for bad in ("rm -r -f /", "sudo rm -rf /", "find / -delete"):
-        with pytest.raises(PermissionError):
-            _guard_shell_command(bad)
+        assert gate.evaluate("bash", "shell-exec", {"command": bad})[0] == "deny"
