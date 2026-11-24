@@ -13,7 +13,7 @@ from personal_agent.storage import SQLiteSessionStore
 
 def test_sqlite_ledger_session_lifecycle(tmp_path: Path) -> None:
     store = SQLiteSessionStore(tmp_path / "personal_agent.db")
-    assert store.schema_version() == 1
+    assert store.schema_version() == 2
 
     rec = store.create_session(tmp_path, provider="magpie", model="deepseek/deepseek-chat")
     assert rec.message_count == 0

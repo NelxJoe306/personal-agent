@@ -48,6 +48,10 @@ class AgentPaths:
         return self.home / "blobs"
 
     @property
+    def memory_md_path(self) -> Path:
+        return self.home / "MEMORY.md"
+
+    @property
     def skills_dir(self) -> Path:
         return self.home / "skills"
 

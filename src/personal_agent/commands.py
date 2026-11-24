@@ -206,6 +206,10 @@ def create_default_command_registry() -> CommandRegistry:
         if diag["skipped_fallbacks"]:
             for fb_name, reason in diag["skipped_fallbacks"]:
                 lines.append(f"  [#ff4f4f]fallback[/]    {fb_name} skipped: {reason}")
+        if diag["extensions_health"]:
+            for eh in diag["extensions_health"]:
+                mark = "[#9cffb1]ok[/]" if eh.ok else "[#ff4f4f]err[/]"
+                lines.append(f"  [#667085]ext:{eh.kind:<7}[/] {eh.name} -> {mark} ({eh.detail})")
         if diag["extension_lock_recovery"]:
             lines.append(f"  [#ff4f4f]ext-lock[/]    {diag['extension_lock_recovery']}")
         if diag["extension_lock_error"]:
@@ -220,6 +224,108 @@ def create_default_command_registry() -> CommandRegistry:
                         lines.append(f"    [#ff4f4f]✖[/] {c.name}: {c.detail}")
             else:
                 lines.append("  [#667085]ext-locks[/]   0 local extensions locked")
+        return CommandResult(output="\n".join(lines))
+
+    async def _attach(runtime: AgentRuntime, args: str) -> CommandResult:
+        if not args:
+            return CommandResult(output="用法：/attach <文件路径>", is_error=True)
+        try:
+            rec = await asyncio.to_thread(runtime.attach_file, args)
+        except Exception as exc:
+            return CommandResult(output=f"挂载附件失败：{exc}", is_error=True)
+        return CommandResult(
+            output=(
+                f"已挂载附件 [#a7f3f0]{rec.filename}[/] v{rec.version} "
+                f"(binding={rec.id}, artifact={rec.artifact_id}, {rec.size_bytes}B)"
+            )
+        )
+
+    async def _files(runtime: AgentRuntime, args: str) -> CommandResult:
+        show_all = args.strip().lower() == "all"
+        records = await asyncio.to_thread(runtime.list_attached_files, active_only=not show_all)
+        if not records:
+            return CommandResult(output="当前会话没有已挂载的附件（使用 /attach <路径> 挂载）。")
+        lines = ["[bold #a7f3f0]当前会话附件列表[/]"]
+        for r in records:
+            badge = "[#9cffb1]active[/]" if r.status == "active" else "[#ff4f4f]revoked[/]"
+            lines.append(
+                f"  {badge}  {r.filename} v{r.version}  [#667085]id={r.id} · art={r.artifact_id} · {r.size_bytes}B[/]"
+            )
+        return CommandResult(output="\n".join(lines))
+
+    async def _revoke(runtime: AgentRuntime, args: str) -> CommandResult:
+        if not args:
+            return CommandResult(output="用法：/revoke <binding_id | artifact_id | 文件名>", is_error=True)
+        try:
+            rec = await asyncio.to_thread(runtime.revoke_file, args)
+        except Exception as exc:
+            return CommandResult(output=f"撤销附件失败：{exc}", is_error=True)
+        return CommandResult(
+            output=(
+                f"已撤销附件 [#ff4f4f]{rec.filename}[/] v{rec.version} "
+                f"(binding={rec.id}, artifact={rec.artifact_id})，后续轮次将不再注入且禁止读取。"
+            )
+        )
+
+    async def _memory(runtime: AgentRuntime, args: str) -> CommandResult:
+        if args.startswith("add "):
+            pref = args[4:].strip()
+            if not pref:
+                return CommandResult(output="用法：/memory add <长期偏好>", is_error=True)
+            bullet = await asyncio.to_thread(runtime.add_memory_preference, pref)
+            return CommandResult(output=f"已写入 MEMORY.md：{bullet}")
+        if args:
+            return CommandResult(output="用法：/memory 或 /memory add <长期偏好>", is_error=True)
+        content = await asyncio.to_thread(runtime.read_memory_preferences)
+        if not content:
+            return CommandResult(
+                output=f"MEMORY.md 尚无记录（{runtime.paths.memory_md_path}），可用 /memory add <偏好> 添加。"
+            )
+        return CommandResult(output=f"[bold #a7f3f0]常驻偏好（MEMORY.md）[/]\n{content}")
+
+    async def _checkpoint(runtime: AgentRuntime, args: str) -> CommandResult:
+        if not args:
+            cp = await asyncio.to_thread(runtime.get_active_checkpoint)
+            if cp is None:
+                return CommandResult(
+                    output="当前未绑定任务检查点（用法：/checkpoint <task_id> 或 /checkpoint save <task_id> <goal>）。"
+                )
+            lines = [
+                f"[bold #a7f3f0]当前任务检查点：{cp.task_id} (v{cp.version})[/]",
+                f"  [#667085]goal[/]  {cp.goal}",
+            ]
+            for item in cp.confirmed_progress:
+                lines.append(f"  [#9cffb1]✔[/] {item.text}")
+            for item in cp.blockers:
+                lines.append(f"  [#ff4f4f]![/] {item.text}")
+            for item in cp.next_steps:
+                lines.append(f"  [#a7f3f0]→[/] {item.text}")
+            return CommandResult(output="\n".join(lines))
+        if args.startswith("save "):
+            rest = args[5:].strip().split(maxsplit=1)
+            if len(rest) < 2:
+                return CommandResult(output="用法：/checkpoint save <task_id> <目标描述>", is_error=True)
+            task_id, goal = rest[0], rest[1]
+            cp = await asyncio.to_thread(
+                runtime.save_task_checkpoint, task_id=task_id, goal=goal
+            )
+            return CommandResult(output=f"已保存任务检查点 {cp.task_id} v{cp.version}：{cp.goal}")
+        task_id = args.strip().split()[0]
+        runtime.set_active_task(task_id)
+        cp = await asyncio.to_thread(runtime.get_active_checkpoint, task_id)
+        if cp is None:
+            return CommandResult(output=f"已切换到任务 {task_id}（暂无已保存检查点）。")
+        return CommandResult(output=f"已切换到任务检查点 {cp.task_id} v{cp.version}：{cp.goal}")
+
+    async def _search(runtime: AgentRuntime, args: str) -> CommandResult:
+        if not args:
+            return CommandResult(output="用法：/search <关键词或错误码>", is_error=True)
+        hits = await asyncio.to_thread(runtime.search_ledger, args, limit=8)
+        if not hits:
+            return CommandResult(output=f"未在账本中检索到匹配：{args}")
+        lines = [f"[bold #a7f3f0]账本全文检索结果（{len(hits)} 条）[/]"]
+        for h in hits:
+            lines.append(f"  [#9cffb1]{h.message_id}[/]  [#667085]{h.session_id} #{h.seq} ({h.role})[/]  {h.preview}")
         return CommandResult(output="\n".join(lines))
 
     async def _clear(runtime: AgentRuntime, _args: str) -> CommandResult:
@@ -248,7 +354,13 @@ def create_default_command_registry() -> CommandRegistry:
     registry.register(SlashCommand("session", "/session", "查看当前会话统计、Token 估算与存储路径", _session, aliases=("status",)))
     registry.register(SlashCommand("tools", "/tools", "列出当前会话可用工具", _tools))
     registry.register(SlashCommand("system", "/system", "只读查看当前 System Prompt", _system))
-    registry.register(SlashCommand("health", "/health", "查看 Runtime 超时、有界队列、故障转移与扩展哈希状态", _health))
+    registry.register(SlashCommand("attach", "/attach <path>", "挂载本地文件到 BlobStore 并绑定当前会话", _attach))
+    registry.register(SlashCommand("files", "/files [all]", "查看当前会话挂载的附件及状态", _files))
+    registry.register(SlashCommand("revoke", "/revoke <ref>", "主动撤销附件（后续上下文移除且禁止读取）", _revoke))
+    registry.register(SlashCommand("memory", "/memory [add <text>]", "查看或追加 MEMORY.md 长期偏好", _memory))
+    registry.register(SlashCommand("checkpoint", "/checkpoint [task_id]", "查看、切换或保存跨会话任务检查点", _checkpoint))
+    registry.register(SlashCommand("search", "/search <query>", "通过 SQLite FTS5 全文检索历史账本", _search))
+    registry.register(SlashCommand("health", "/health", "查看 Runtime 超时、有界队列、故障转移与扩展状态", _health))
     registry.register(SlashCommand("clear", "/clear", "清空当前对话并开启新会话", _clear))
     registry.register(SlashCommand("help", "/help", "显示命令列表与快捷键", _help, aliases=("hotkeys",)))
     registry.register(SlashCommand("quit", "/quit", "退出程序", _quit, aliases=("exit",)))
