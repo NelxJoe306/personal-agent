@@ -98,6 +98,9 @@ class LocalBlobStore:
     def exists(self, object_key: str) -> bool:
         return self._resolve_key(object_key).is_file()
 
+    def delete(self, object_key: str) -> None:
+        self._resolve_key(object_key).unlink(missing_ok=True)
+
     def _resolve_key(self, object_key: str) -> Path:
         candidate = (self.root / object_key).resolve()
         try:

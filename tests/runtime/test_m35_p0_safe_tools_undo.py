@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 from pi_python import AssistantMessage, CancelToken, ModelEvent, ModelRequest, ScriptedProvider
 
+from personal_agent import tools as workspace_tools
 from personal_agent.commands import create_default_command_registry
 from personal_agent.paths import AgentPaths
 from personal_agent.permissions import PermissionGate, PermissionRules
@@ -76,6 +77,28 @@ def test_l3_hard_deny_shell_privilege_force_push_and_sensitive_dirs() -> None:
     for cmd in blocked:
         dec, _reason = gate.evaluate("bash", "shell-exec", {"command": cmd})
         assert dec == "deny", f"Expected hard deny for: {cmd}"
+
+
+def test_unbalanced_quotes_and_wrapper_variants_do_not_bypass_hard_deny() -> None:
+    gate = PermissionGate(
+        mode="default",
+        rules=PermissionRules(allow=("bash",)),
+        headless_allow_shell=True,
+    )
+    must_deny = [
+        "sudo whoami '",
+        "cat ~/.ssh/id_rsa '",
+        "git push -fu origin main",
+        "bash -lc 'sudo whoami'",
+        "env FOO=1 sudo whoami",
+    ]
+    for cmd in must_deny:
+        dec, _reason = gate.evaluate("bash", "shell-exec", {"command": cmd})
+        assert dec == "deny", f"Expected hard deny for: {cmd}"
+
+    # git cat-file and git grep must require approval even with a broad allow rule
+    assert gate.evaluate("bash", "shell-exec", {"command": "git cat-file -p HEAD:README.md"})[0] == "ask"
+    assert gate.evaluate("bash", "shell-exec", {"command": "git grep secret"})[0] == "ask"
 
 
 def test_glob_and_grep_skip_ignored_dirs_binaries_and_secrets(tmp_path: Path) -> None:
@@ -157,3 +180,189 @@ def test_role_based_tool_assembly_and_plan_mode_hides_write_tools(tmp_path: Path
     # coding_worker role exposes only coding tools (no memory/skill/MCP bloat)
     worker_names = {t.name for t in rt._assemble_tools(role="coding_worker")}
     assert worker_names == {"read", "glob", "grep", "write", "edit", "bash"}
+
+
+@pytest.mark.parametrize("command", [
+    "git show HEAD:.env",
+    "git log -p -- .env",
+    "git diff HEAD~1 -- .env",
+    "bash -c 'sudo true'",
+    "git push origin +main",
+])
+def test_shell_hard_deny_blocks_sensitive_history_and_direct_wrappers(command: str) -> None:
+    gate = PermissionGate(rules=PermissionRules(allow=("bash",)), headless_allow_shell=True)
+    assert gate.evaluate("bash", "shell-exec", {"command": command})[0] == "deny"
+
+
+@pytest.mark.asyncio
+async def test_secret_path_updates_allow_public_ssh_key(tmp_path: Path) -> None:
+    rt = _make_runtime(tmp_path)
+    try:
+        (rt.cwd / ".kube").mkdir()
+        (rt.cwd / ".ssh").mkdir()
+        files = {t.name: t for t in rt._tools}
+        for path in (".envrc", ".git-credentials", ".kube/config"):
+            (rt.cwd / path).write_text("synthetic-marker", encoding="utf-8")
+            with pytest.raises(PermissionError):
+                await files["read"].execute({"path": path}, None)
+        (rt.cwd / ".ssh" / "id_rsa.pub").write_text("public-key", encoding="utf-8")
+        assert "public-key" in str(await files["read"].execute({"path": ".ssh/id_rsa.pub"}, None))
+        out = await files["grep"].execute({"pattern": "synthetic.marker"}, None)
+        assert str(out).startswith("No matches")
+    finally:
+        await rt.aclose()
+
+
+@pytest.mark.asyncio
+async def test_undo_preserves_manual_changes_and_keeps_entry(tmp_path: Path) -> None:
+    rt = _make_runtime(tmp_path)
+    try:
+        file = rt.cwd / "source.txt"
+        file.write_text("initial", encoding="utf-8")
+        write = next(t for t in rt._tools if t.name == "write")
+        await write.execute({"path": file.name, "content": "agent"}, None)
+        file.write_text("manual", encoding="utf-8")
+        registry = create_default_command_registry()
+        assert (await registry.execute(rt, "/undo")).is_error
+        assert file.read_text(encoding="utf-8") == "manual"
+        assert rt.undo_stack.depth == 1
+        file.write_text("agent", encoding="utf-8")
+        assert not (await registry.execute(rt, "/undo")).is_error
+        assert file.read_text(encoding="utf-8") == "initial"
+    finally:
+        await rt.aclose()
+
+
+@pytest.mark.asyncio
+async def test_failed_write_leaves_no_undo_record(tmp_path: Path) -> None:
+    rt = _make_runtime(tmp_path)
+    try:
+        (rt.cwd / "directory").mkdir()
+        write = next(t for t in rt._tools if t.name == "write")
+        with pytest.raises(OSError):
+            await write.execute({"path": "directory", "content": "data"}, None)
+        assert rt.undo_stack.depth == 0
+        assert (rt.cwd / "directory").is_dir()
+    finally:
+        await rt.aclose()
+
+
+@pytest.mark.asyncio
+async def test_undo_preserves_edits_to_agent_created_file(tmp_path: Path) -> None:
+    rt = _make_runtime(tmp_path)
+    try:
+        source = rt.cwd / "new.txt"
+        write = next(t for t in rt._tools if t.name == "write")
+        await write.execute({"path": source.name, "content": "created"}, None)
+        source.write_text("manual", encoding="utf-8")
+        assert (await create_default_command_registry().execute(rt, "/undo")).is_error
+        assert source.read_text(encoding="utf-8") == "manual"
+        assert rt.undo_stack.depth == 1
+    finally:
+        await rt.aclose()
+
+
+@pytest.mark.asyncio
+async def test_failed_overwrite_keeps_original_and_discards_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rt = _make_runtime(tmp_path)
+    source = rt.cwd / "source.txt"
+    source.write_text("before", encoding="utf-8")
+    write = next(t for t in rt._tools if t.name == "write")
+    replace = workspace_tools.os.replace
+
+    def fail_workspace_replace(staging: Path, target: Path) -> None:
+        if target == source:
+            raise OSError("fake workspace replace failure")
+        replace(staging, target)
+
+    monkeypatch.setattr(workspace_tools.os, "replace", fail_workspace_replace)
+    try:
+        with pytest.raises(OSError, match="fake workspace replace"):
+            await write.execute({"path": source.name, "content": "after"}, None)
+        assert source.read_text(encoding="utf-8") == "before"
+        assert rt.undo_stack.depth == 0
+        assert not any(p.is_file() for p in (rt.blobs.root / "undo").rglob("*"))
+        assert list(rt.cwd.iterdir()) == [source]
+    finally:
+        await rt.aclose()
+
+
+@pytest.mark.asyncio
+async def test_write_and_edit_large_files_without_undo_snapshot(tmp_path: Path) -> None:
+    rt = _make_runtime(tmp_path)
+    try:
+        large = "a" * (rt.blobs.max_bytes + 1)
+        (rt.cwd / "write.txt").write_text(large, encoding="utf-8")
+        (rt.cwd / "edit.txt").write_text(large + "marker", encoding="utf-8")
+        files = {t.name: t for t in rt._tools}
+        out = await files["write"].execute({"path": "write.txt", "content": "updated"}, None)
+        assert "undo" in str(out).lower()
+        out = await files["edit"].execute({"path": "edit.txt", "old_text": "marker", "new_text": "updated"}, None)
+        assert "undo" in str(out).lower()
+        assert (rt.cwd / "edit.txt").read_text(encoding="utf-8").endswith("updated")
+        assert rt.undo_stack.depth == 0
+    finally:
+        await rt.aclose()
+
+
+@pytest.mark.asyncio
+async def test_switch_session_removes_only_its_undo_blobs(tmp_path: Path) -> None:
+    rt = _make_runtime(tmp_path)
+    try:
+        source = rt.cwd / "source.txt"
+        source.write_text("before", encoding="utf-8")
+        attached = rt.blobs.put_bytes(b"keep", namespace="files")
+        write = next(t for t in rt._tools if t.name == "write")
+        await write.execute({"path": source.name, "content": "after"}, None)
+        assert any(p.is_file() for p in (rt.blobs.root / "undo").rglob("*"))
+        await rt.new_session()
+        assert not any(p.is_file() for p in (rt.blobs.root / "undo").rglob("*"))
+        assert rt.blobs.exists(attached.object_key)
+    finally:
+        await rt.aclose()
+
+
+@pytest.mark.asyncio
+async def test_git_content_requires_interactive_approval() -> None:
+    gate = PermissionGate(rules=PermissionRules(allow=("bash",)), headless_allow_shell=True)
+    assert gate.evaluate("bash", "shell-exec", {"command": "git status --short"})[0] == "allow"
+    assert gate.evaluate("bash", "shell-exec", {"command": "git log --oneline -5"})[0] == "allow"
+    with pytest.raises(PermissionError, match="no interactive approver"):
+        await gate.authorize("bash", "shell-exec", {"command": "git diff"})
+
+
+@pytest.mark.asyncio
+async def test_grep_timeout_keeps_event_loop_responsive(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    rt = _make_runtime(tmp_path)
+    try:
+        (rt.cwd / "long.txt").write_text("a" * 40 + "!", encoding="utf-8")
+        grep = next(t for t in rt._tools if t.name == "grep")
+        monkeypatch.setattr(workspace_tools, "GREP_TIMEOUT_SECONDS", 1.0)
+        pending = asyncio.create_task(grep.execute({"pattern": "^(a+)+$"}, None))
+        await asyncio.sleep(0.05)
+        assert not pending.done()
+        assert "timed out" in str(await asyncio.wait_for(pending, timeout=4))
+        monkeypatch.setattr(workspace_tools, "GREP_TIMEOUT_SECONDS", 3.0)
+        assert "long.txt:1:" in str(await grep.execute({"pattern": "^a+"}, None))
+    finally:
+        await rt.aclose()
+
+
+@pytest.mark.asyncio
+async def test_grep_reports_file_scan_limit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    rt = _make_runtime(tmp_path)
+    try:
+        monkeypatch.setattr(workspace_tools, "MAX_GREP_FILES", 2)
+        for name in ("a.txt", "b.txt", "c.txt"):
+            (rt.cwd / name).write_text("marker", encoding="utf-8")
+        grep = next(t for t in rt._tools if t.name == "grep")
+        out = str(await grep.execute({"pattern": "marker"}, None))
+        assert "a.txt:1:" in out
+        assert "b.txt:1:" in out
+        assert "c.txt:1:" not in out
+        assert "2-file limit" in out
+        assert "c.txt:1:" in str(await grep.execute({"pattern": "marker", "path": "c.txt"}, None))
+    finally:
+        await rt.aclose()

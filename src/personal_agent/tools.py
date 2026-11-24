@@ -2,38 +2,36 @@ from __future__ import annotations
 
 import asyncio
 import fnmatch
+import hashlib
+import json
+import logging
 import os
 import re
+import shutil
 import signal
+import stat
 import sys
+import tempfile
 from collections import deque
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from threading import RLock
 from typing import Any
+from uuid import uuid4
 
 from pi_python import tool
 
 from .permissions import PermissionGate, is_sensitive_workspace_path
 from .storage.blobs import LocalBlobStore
+from .workspace_search import iter_workspace_files
 
 MAX_READ_CHARS = 32_000
 MAX_BASH_CHARS = 24_000
-MAX_GREP_FILE_BYTES = 1_048_576  # 1 MiB per file cap for grep
+MAX_GREP_FILES = 2_000
+GREP_TIMEOUT_SECONDS = 3.0
 MAX_UNDO_ENTRIES = 50
-
-_IGNORED_DIR_NAMES: frozenset[str] = frozenset({
-    ".git",
-    ".venv",
-    "venv",
-    "node_modules",
-    "__pycache__",
-    ".pytest_cache",
-    ".ruff_cache",
-    ".mypy_cache",
-    "dist",
-    "build",
-})
+logger = logging.getLogger(__name__)
 
 _SENSITIVE_ENV_RE = re.compile(
     r"(?:^|_)(?:API_KEY|KEY|TOKEN|PAT|SECRET|PASSWORD|PASSWD|PASSPHRASE|CREDENTIAL|AUTH|COOKIE|PRIVATE_KEY)(?:$)|"
@@ -60,59 +58,144 @@ class UndoEntry:
     existed: bool
     object_key: str
     sha256: str
+    written_sha256: str
     tool_name: str
 
 
+def _write_bytes_atomically(
+    target: Path, data: bytes, *, before_replace: Callable[[], None] | None = None
+) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    staging = target.with_name(f".pa-write-{uuid4().hex}.tmp")
+    handle = staging.open("xb")
+    try:
+        with handle:
+            handle.write(data)
+        if target.is_file():
+            shutil.copymode(target, staging)
+        if before_replace is not None:
+            before_replace()
+        os.replace(staging, target)
+    finally:
+        try:
+            staging.unlink(missing_ok=True)
+        except PermissionError:
+            if os.name != "nt":
+                raise
+            staging.chmod(stat.S_IWRITE)
+            staging.unlink(missing_ok=True)
+
+
+def _text_file_bytes(text: str) -> bytes:
+    return text.replace("\n", os.linesep).encode("utf-8")
+
+
 class WorkspaceUndoStack:
-    """Bounded per-session file edit undo stack backed by LocalBlobStore (namespace='undo')."""
+    """Bounded file undo history, with snapshots owned by this session."""
 
     def __init__(self, workspace: Path, blobs: LocalBlobStore, *, max_entries: int = MAX_UNDO_ENTRIES) -> None:
         self.workspace = workspace.resolve()
         self.blobs = blobs
         self._stack: deque[UndoEntry] = deque(maxlen=max_entries)
+        self._lock = RLock()
+        self._snapshot_dir: tempfile.TemporaryDirectory[str] | None = None
+        self._snapshots: LocalBlobStore | None = None
 
     @property
     def depth(self) -> int:
-        return len(self._stack)
+        with self._lock:
+            return len(self._stack)
 
     def clear(self) -> None:
-        self._stack.clear()
+        with self._lock:
+            self._stack.clear()
+            if self._snapshot_dir is not None:
+                self._snapshot_dir.cleanup()
+                self._snapshot_dir = None
+                self._snapshots = None
 
-    def record_before_write(self, target: Path, *, tool_name: str) -> UndoEntry:
-        rel_posix = target.resolve().relative_to(self.workspace).as_posix()
-        if target.is_file():
-            stored = self.blobs.put_bytes(target.read_bytes(), namespace="undo", suffix=target.suffix)
-            entry = UndoEntry(
-                rel_path=rel_posix,
-                existed=True,
-                object_key=stored.object_key,
-                sha256=stored.sha256,
+    def _snapshot_store(self) -> LocalBlobStore:
+        if self._snapshots is None:
+            root = self.blobs.root / "undo"
+            root.mkdir(exist_ok=True)
+            self._snapshot_dir = tempfile.TemporaryDirectory(dir=root, ignore_cleanup_errors=True)
+            self._snapshots = LocalBlobStore(Path(self._snapshot_dir.name), max_bytes=self.blobs.max_bytes)
+        return self._snapshots
+
+    def _release_snapshot(self, object_key: str) -> None:
+        if not object_key or any(entry.object_key == object_key for entry in self._stack):
+            return
+        try:
+            self._snapshot_store().delete(object_key)
+        except OSError as exc:
+            logger.warning("Could not remove an undo snapshot: %s", exc)
+
+    def write(self, target: Path, *, tool_name: str, render: Callable[[], str]) -> bool:
+        """Write a file and add its undo entry only after the write succeeds."""
+        with self._lock:
+            rel_path = target.relative_to(self.workspace).as_posix()
+            if target.resolve() != target:
+                raise ValueError(f"Workspace file path changed before writing: {rel_path}")
+            data = _text_file_bytes(render())
+            existed = target.is_file()
+            previous = b""
+            if existed:
+                with target.open("rb") as handle:
+                    previous = handle.read(self.blobs.max_bytes + 1)
+            can_undo = len(previous) <= self.blobs.max_bytes and bool(self._stack.maxlen)
+            stored = self._snapshot_store().put_bytes(previous) if existed and can_undo else None
+            try:
+                _write_bytes_atomically(target, data)
+            except BaseException:
+                if stored is not None:
+                    self._release_snapshot(stored.object_key)
+                raise
+            if not can_undo:
+                stale = [entry for entry in self._stack if entry.rel_path == rel_path]
+                for entry in stale:
+                    self._stack.remove(entry)
+                    self._release_snapshot(entry.object_key)
+                return False
+            evicted = self._stack[0] if len(self._stack) == self._stack.maxlen else None
+            self._stack.append(UndoEntry(
+                rel_path=rel_path,
+                existed=existed,
+                object_key=stored.object_key if stored else "",
+                sha256=stored.sha256 if stored else "",
+                written_sha256=hashlib.sha256(data).hexdigest(),
                 tool_name=tool_name,
-            )
-        else:
-            entry = UndoEntry(
-                rel_path=rel_posix,
-                existed=False,
-                object_key="",
-                sha256="",
-                tool_name=tool_name,
-            )
-        self._stack.append(entry)
-        return entry
+            ))
+            if evicted is not None:
+                self._release_snapshot(evicted.object_key)
+            return True
 
     def undo_last(self) -> UndoEntry:
-        if not self._stack:
-            raise IndexError("当前会话没有可回滚的文件修改记录。")
-        entry = self._stack.pop()
-        target = (self.workspace / entry.rel_path).resolve()
-        target.relative_to(self.workspace)
-        if entry.existed:
-            raw = self.blobs.get_bytes(entry.object_key, expected_sha256=entry.sha256)
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(raw)
-        elif target.exists():
-            target.unlink()
-        return entry
+        with self._lock:
+            if not self._stack:
+                raise IndexError("当前会话没有可回滚的文件修改记录。")
+            entry = self._stack[-1]
+            target = self.workspace / entry.rel_path
+            conflict = f"文件 {entry.rel_path} 在 Agent 写入后已变更，已保留当前内容。"
+            if target.resolve() != target or not target.is_file():
+                raise ValueError(conflict)
+
+            def verify_current() -> None:
+                if target.resolve() != target or not target.is_file():
+                    raise ValueError(conflict)
+                with target.open("rb") as handle:
+                    current_sha256 = hashlib.file_digest(handle, "sha256").hexdigest()
+                if current_sha256 != entry.written_sha256:
+                    raise ValueError(conflict)
+
+            if entry.existed:
+                raw = self._snapshot_store().get_bytes(entry.object_key, expected_sha256=entry.sha256)
+                _write_bytes_atomically(target, raw, before_replace=verify_current)
+            else:
+                verify_current()
+                target.unlink()
+            self._stack.pop()
+            self._release_snapshot(entry.object_key)
+            return entry
 
 
 # The wrapper waits until the parent has assigned it to a job before launching the shell.
@@ -190,40 +273,6 @@ def _resolve_in_workspace(cwd: Path, raw_path: str, private_dir: Path | None) ->
     return resolved, "." if rel_posix == "" else rel_posix
 
 
-def _iter_workspace_files(root: Path, workspace: Path, private_dir: Path | None) -> list[tuple[Path, str]]:
-    """Walk workspace files skipping ignored/heavy directories, symlinks/junctions, and sensitive files."""
-    results: list[tuple[Path, str]] = []
-    if root.is_file():
-        rel = root.resolve().relative_to(workspace).as_posix()
-        if not is_sensitive_workspace_path(rel):
-            results.append((root, rel))
-        return results
-    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-        current_dir = Path(dirpath)
-        dirnames[:] = sorted(
-            d
-            for d in dirnames
-            if d not in _IGNORED_DIR_NAMES
-            and not (current_dir / d).is_symlink()
-            and not (current_dir / d).is_junction()
-        )
-        for fname in sorted(filenames):
-            fpath = current_dir / fname
-            if fpath.is_symlink():
-                continue
-            try:
-                resolved = fpath.resolve()
-                rel = resolved.relative_to(workspace).as_posix()
-            except (OSError, ValueError):
-                continue
-            if private_dir is not None and resolved.is_relative_to(private_dir):
-                continue
-            if is_sensitive_workspace_path(rel):
-                continue
-            results.append((resolved, rel))
-    return results
-
-
 def _truncate(text: str, limit: int, *, tail: bool = False) -> str:
     if len(text) <= limit:
         return text
@@ -231,6 +280,40 @@ def _truncate(text: str, limit: int, *, tail: bool = False) -> str:
     if tail:
         return f"... [truncated {omitted} leading chars] ...\n{text[-limit:]}"
     return f"{text[:limit]}\n... [truncated {omitted} trailing chars] ..."
+
+
+async def _run_grep(query: dict[str, Any]) -> str:
+    # A timed-out re.search can hold the GIL. A process can be terminated without
+    # leaving a blocked thread or freezing the event loop.
+    runner = "import sys; sys.path.insert(0, sys.argv[1]); from personal_agent.workspace_search import main; main()"
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable, "-I", "-B", "-c", runner, str(Path(__file__).resolve().parents[1]),
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        env=scrub_subprocess_env(),
+    )
+    try:
+        raw, _ = await asyncio.wait_for(
+            proc.communicate(json.dumps(query).encode("utf-8")),
+            timeout=GREP_TIMEOUT_SECONDS,
+        )
+    except (TimeoutError, asyncio.CancelledError) as exc:
+        if proc.returncode is None:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+        await proc.communicate()
+        if isinstance(exc, asyncio.CancelledError):
+            raise
+        return f"Search timed out after {GREP_TIMEOUT_SECONDS:g}s. Narrow the path or simplify the pattern."
+    if proc.returncode != 0:
+        raise RuntimeError("Workspace grep worker failed")
+    result = json.loads(raw)
+    if "regex_error" in result:
+        raise re.error(result["regex_error"])
+    return result["output"]
 
 
 def create_coding_tools(
@@ -242,6 +325,13 @@ def create_coding_tools(
 ) -> list[Any]:
     workspace = cwd.resolve()
     private = private_dir.resolve() if private_dir is not None else None
+
+    def save_file(target: Path, tool_name: str, render: Callable[[], str]) -> str:
+        if undo_stack is None:
+            _write_bytes_atomically(target, _text_file_bytes(render()))
+        elif not undo_stack.write(target, tool_name=tool_name, render=render):
+            return " (undo snapshot unavailable for this write)"
+        return ""
 
     @tool
     async def read(path: str, offset: int = 1, limit: int = 400) -> str:
@@ -278,7 +368,7 @@ def create_coding_tools(
         cap = max(1, min(limit, 500))
         norm_pat = pattern.strip().replace("\\", "/")
         matched: list[str] = []
-        for _fpath, rel in _iter_workspace_files(target, workspace, private):
+        for _fpath, rel in iter_workspace_files(target, workspace, private):
             rel_from_target = rel if rel_posix == "." else rel.removeprefix(f"{rel_posix}/")
             if (
                 fnmatch.fnmatchcase(rel_from_target, norm_pat)
@@ -306,33 +396,19 @@ def create_coding_tools(
             await permission_gate.authorize("grep", "read-only", {"path": rel_posix, "pattern": pattern})
         if not target.exists():
             raise FileNotFoundError(f"Path not found: {path}")
-        flags = 0 if case_sensitive else re.IGNORECASE
-        regex = re.compile(pattern, flags)
-        cap = max(1, min(limit, 200))
-        norm_glob = glob_filter.strip().replace("\\", "/")
-        hits: list[str] = []
-        for fpath, rel in _iter_workspace_files(target, workspace, private):
-            if norm_glob and not (
-                fnmatch.fnmatchcase(rel, norm_glob) or fnmatch.fnmatchcase(fpath.name, norm_glob)
-            ):
-                continue
-            try:
-                if fpath.stat().st_size > MAX_GREP_FILE_BYTES:
-                    continue
-                raw = fpath.read_bytes()
-            except OSError:
-                continue
-            if b"\x00" in raw[:4096]:
-                continue
-            text = raw.decode("utf-8", errors="replace")
-            for idx, line in enumerate(text.splitlines(), start=1):
-                if regex.search(line):
-                    hits.append(f"{rel}:{idx}: {line[:200]}")
-                    if len(hits) >= cap:
-                        return "\n".join(hits)
-        if not hits:
-            return f"No matches for /{pattern}/ under '{rel_posix}'."
-        return "\n".join(hits)
+        query = {
+            "root": str(target),
+            "workspace": str(workspace),
+            "private_dir": str(private) if private else None,
+            "rel_path": rel_posix,
+            "pattern": pattern,
+            "glob_filter": glob_filter,
+            "case_sensitive": case_sensitive,
+            "limit": max(1, min(limit, 200)),
+            "max_files": MAX_GREP_FILES,
+        }
+        return await _run_grep(query)
+
 
     @tool
     async def write(path: str, content: str) -> str:
@@ -340,11 +416,8 @@ def create_coding_tools(
         target, rel_posix = _resolve_in_workspace(workspace, path, private)
         if permission_gate is not None:
             await permission_gate.authorize("write", "workspace-write", {"path": rel_posix})
-        if undo_stack is not None:
-            undo_stack.record_before_write(target, tool_name="write")
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(content, encoding="utf-8")
-        return f"Wrote {len(content)} chars to {rel_posix}"
+        status = save_file(target, "write", lambda: content)
+        return f"Wrote {len(content)} chars to {rel_posix}{status}"
 
     @tool
     async def edit(path: str, old_text: str, new_text: str) -> str:
@@ -352,19 +425,19 @@ def create_coding_tools(
         target, rel_posix = _resolve_in_workspace(workspace, path, private)
         if permission_gate is not None:
             await permission_gate.authorize("edit", "workspace-write", {"path": rel_posix})
-        if not target.is_file():
-            raise FileNotFoundError(f"File not found: {path}")
-        source = target.read_text(encoding="utf-8")
-        count = source.count(old_text)
-        if count == 0:
-            raise ValueError("old_text not found in file")
-        if count > 1:
-            raise ValueError(f"old_text matched {count} times; provide more surrounding context")
-        if undo_stack is not None:
-            undo_stack.record_before_write(target, tool_name="edit")
-        updated = source.replace(old_text, new_text, 1)
-        target.write_text(updated, encoding="utf-8")
-        return f"Updated {rel_posix}"
+        def render() -> str:
+            if not target.is_file():
+                raise FileNotFoundError(f"File not found: {path}")
+            source = target.read_text(encoding="utf-8")
+            count = source.count(old_text)
+            if count == 0:
+                raise ValueError("old_text not found in file")
+            if count > 1:
+                raise ValueError(f"old_text matched {count} times; provide more surrounding context")
+            return source.replace(old_text, new_text, 1)
+
+        status = save_file(target, "edit", render)
+        return f"Updated {rel_posix}{status}"
 
     @tool
     async def bash(command: str, timeout_seconds: int = 60) -> str:
