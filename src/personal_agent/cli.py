@@ -70,12 +70,13 @@ def main(
         code = asyncio.run(_run_print(prompt, workspace, resume, allow_shell=allow_shell))
         raise typer.Exit(code=code)
     try:
+        # Interactive TUI registers bash by default and gates every non-readonly command via [Y]/[A]/[N] approval
         runtime = AgentRuntime(
             cwd=workspace,
             paths=AgentPaths(),
             session_id=resume,
             require_existing_session=resume is not None,
-            allow_shell=allow_shell,
+            allow_shell=True,
         )
     except KeyError as exc:
         typer.echo(f"错误：{exc}", err=True)

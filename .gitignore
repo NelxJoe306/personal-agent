@@ -10,3 +10,4 @@ build/
 .env
 skills/
 prompts/
+mcp/

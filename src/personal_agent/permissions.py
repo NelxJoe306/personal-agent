@@ -31,6 +31,29 @@ DEFAULT_DENY_RULES: tuple[str, ...] = (
 
 _COMPOUND_SPLIT_RE = re.compile(r"\s*(?:&&|\|\||[;|\n])\s*")
 _COMPOUND_OP_RE = re.compile(r"(?:&&|\|\||[;|\n`]|[$]\()")
+_REDIR_OP_RE = re.compile(r"[<>]")
+
+_SAFE_READONLY_SHELL_RE: tuple[re.Pattern[str], ...] = (
+    re.compile(r"^(?:pwd|whoami|date|uname(?:\s+-[a-z]+)?)$", re.IGNORECASE),
+    re.compile(r"^(?:ls|dir)(?:\s+-[A-Za-z0-9]+)*(?:\s+[A-Za-z0-9_.\-/\\]+)?$", re.IGNORECASE),
+    re.compile(r"^(?:which|where)\s+[A-Za-z0-9_.\-]+$", re.IGNORECASE),
+    re.compile(r"^git\s+(?:status|branch|log|diff|show|rev-parse)(?:\s+[^\n]*)?$", re.IGNORECASE),
+    re.compile(r"^(?:python|python3|uv|node|npm|git)\s+--version$", re.IGNORECASE),
+    re.compile(r"^coros-mcp\s+(?:login-status|list-tools)(?:\s+--issuer\s+https://[A-Za-z0-9.\-]+)?$", re.IGNORECASE),
+)
+
+
+def _is_safe_readonly_shell(command: str) -> bool:
+    """Claude Code–style basic read-only shell allowlist (single command, no pipes/redirection/subshells)."""
+    cmd = " ".join(command.strip().split())
+    if not cmd or _COMPOUND_OP_RE.search(cmd) or _REDIR_OP_RE.search(cmd):
+        return False
+    # Reject git flags that can write or invoke external helpers
+    if cmd.lower().startswith("git ") and any(
+        tok in cmd.lower().split() for tok in ("-c", "--output", "-o", "--exec", "-d", "-D", "--delete")
+    ):
+        return False
+    return any(p.fullmatch(cmd) for p in _SAFE_READONLY_SHELL_RE)
 
 _HARD_DENY_SEGMENT_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(
@@ -251,6 +274,8 @@ class PermissionGate:
                 return "ask", "strict mode requires approval for file edits"
             return "allow", "workspace-scoped write allowed"
         if tier == "shell-exec":
+            if self.mode == "default" and _is_safe_readonly_shell(subject):
+                return "allow", "safe read-only shell command"
             return "ask", "shell execution requires approval"
         return "ask", f"approval required ({tier})"
 

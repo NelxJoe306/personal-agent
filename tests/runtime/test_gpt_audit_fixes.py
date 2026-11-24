@@ -248,3 +248,22 @@ def test_update_plan_respects_deny_tool_card_reads_arguments_and_slash_skill_aut
             assert "README.md" in str(body.render())
 
     asyncio.run(_run())
+
+
+def test_claude_style_basic_readonly_bash_permissions() -> None:
+    gate = PermissionGate(mode="default")
+    # Basic read-only commands allowed without nagging
+    assert gate.evaluate("bash", "shell-exec", {"command": "git status"})[0] == "allow"
+    assert gate.evaluate("bash", "shell-exec", {"command": "pwd"})[0] == "allow"
+    assert gate.evaluate("bash", "shell-exec", {"command": "python --version"})[0] == "allow"
+    # Mutating, redirected, piped, or write-flag commands still ask
+    assert gate.evaluate("bash", "shell-exec", {"command": "git push origin main"})[0] == "ask"
+    assert gate.evaluate("bash", "shell-exec", {"command": "git branch -D feat"})[0] == "ask"
+    assert gate.evaluate("bash", "shell-exec", {"command": "ls > out.txt"})[0] == "ask"
+    assert gate.evaluate("bash", "shell-exec", {"command": "ls | grep py"})[0] == "ask"
+    # Strict mode asks even for read-only commands
+    strict_gate = PermissionGate(mode="strict")
+    assert strict_gate.evaluate("bash", "shell-exec", {"command": "git status"})[0] == "ask"
+    # Plan mode denies all bash
+    plan_gate = PermissionGate(mode="plan")
+    assert plan_gate.evaluate("bash", "shell-exec", {"command": "git status"})[0] == "deny"

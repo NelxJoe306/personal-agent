@@ -133,17 +133,17 @@ class PersonalAgentApp(App[None]):
     .tool-card {
         margin: 0 0 0 0;
         padding: 0 1;
-        background: #07090d;
-        border-left: thick #8a7a52;
-        color: #cbd5e1;
+        background: #06080c;
+        border-left: thick #2e3440;
+        color: #667085;
     }
     .tool-card CollapsibleTitle {
-        color: #c7b88a;
+        color: #7b8698;
         padding: 0 1;
     }
     .tool-card-body {
         padding: 0 2 1 2;
-        color: #9aa5b8;
+        color: #7b8698;
     }
 
     #plan-bar {
@@ -672,7 +672,7 @@ class PersonalAgentApp(App[None]):
             body = Static(Text(f"args:\n{args_full}"), classes="tool-card-body")
             safe_name = escape_markup(name)
             safe_arg = escape_markup(short_arg)
-            title = f"▶ {safe_name}({safe_arg}) · running..." if safe_arg else f"▶ {safe_name} · running..."
+            title = f"{safe_name}({safe_arg}) · running..." if safe_arg else f"{safe_name} · running..."
             card = Collapsible(body, title=title, collapsed=True, classes="tool-card")
             self._transcript().mount(card)
             self._tool_cards[call_id] = (card, body, name, short_arg, time.monotonic())
@@ -698,9 +698,9 @@ class PersonalAgentApp(App[None]):
                 elapsed = max(0.0, time.monotonic() - started_at)
                 safe_name = escape_markup(name)
                 safe_arg = escape_markup(short_arg)
-                safe_out = escape_markup(compact_out or "(empty)")
-                head = f"{icon} {safe_name}({safe_arg})" if safe_arg else f"{icon} {safe_name}"
-                card.title = f"{head} · {elapsed:.1f}s · {safe_out}"
+                head = f"{safe_name}({safe_arg})" if safe_arg else safe_name
+                status_note = " · error" if is_err else ""
+                card.title = f"{head} · {elapsed:.1f}s{status_note}"
                 out_display = full_out if len(full_out) <= 4000 else full_out[:4000] + f"\n... [{len(full_out) - 4000} more chars]"
                 prev_text = str(body.render())
                 body.update(Text(f"{prev_text}\n\noutput:\n{out_display or '(empty)'}"))
@@ -831,7 +831,7 @@ class PersonalAgentApp(App[None]):
                 elapsed = max(0.0, time.monotonic() - started_at)
                 safe_name = escape_markup(name)
                 safe_arg = escape_markup(short_arg)
-                head = f"✖ {safe_name}({safe_arg})" if safe_arg else f"✖ {safe_name}"
+                head = f"{safe_name}({safe_arg})" if safe_arg else safe_name
                 card.title = f"{head} · {elapsed:.1f}s · aborted"
             self._tool_cards.clear()
             self._stop_activity()
