@@ -120,16 +120,46 @@ def infer_topic(text: str) -> str:
     return "general"
 
 
+_QUESTION_PREFIX_RE = re.compile(
+    r"^(?:what|which|how|why|where|when|who|whom|whose|does|do|did|is|are|was|were|can|could|would|should|will|have|has)\b"
+    r"|^(?:请问|怎么|如何|为什么|为何|哪|什么|是否|能否|能不能|可不可以)",
+    re.IGNORECASE,
+)
+_QUESTION_SUFFIXES = (
+    "?", "？", "吗", "嗎", "呢", "对不对", "對不對", "是不是", "对吧", "對吧", "是吧",
+    "有没有", "有沒有", "好不好", "行不行",
+)
+
+
+def _is_question_sentence(sentence: str) -> bool:
+    s = sentence.strip().rstrip("。.!！…").rstrip()
+    if not s:
+        return True
+    if s.endswith(_QUESTION_SUFFIXES):
+        return True
+    return bool(_QUESTION_PREFIX_RE.search(s))
+
+
+_SKILL_BLOCK_RE = re.compile(r"<skill\b[^>]*>.*?</skill>", re.IGNORECASE | re.DOTALL)
+
+
 def extract_candidate_facts(text: str) -> list[tuple[str, str]]:
-    """Deterministically screen committed user turn text for reusable environment/project facts (redacted)."""
+    """Deterministically screen committed user turn text for reusable environment/project facts (redacted, no questions/skills)."""
     from ..permissions import redact_audit_text
 
     if not text or text.startswith("[REDACTED:"):
         return []
+    stripped_text = _SKILL_BLOCK_RE.sub(" ", text).strip()
+    if not stripped_text:
+        return []
     candidates: list[tuple[str, str]] = []
     seen: set[str] = set()
-    for line in re.split(r"[\n。！？!?]+", text):
-        clean = " ".join(line.strip().split())
+    # Keep sentence-ending punctuation so questions (? / ？) are detected and skipped
+    for raw_part in re.split(r"(?<=[。！？!?])|\n+", stripped_text):
+        clean = " ".join(raw_part.strip().split())
+        if _is_question_sentence(clean):
+            continue
+        clean = clean.rstrip("。!！")
         if len(clean) < 10 or len(clean) > 200:
             continue
         if not _FACT_SIGNAL_RE.search(clean):

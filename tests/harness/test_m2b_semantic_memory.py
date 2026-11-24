@@ -158,6 +158,85 @@ def test_m2b_word_boundary_matching_and_no_false_positive_similarity() -> None:
 # --- M2-B: Auto Background Worker, Restart Resume, Workspace Isolation & Job Fault Isolation ---
 
 
+def test_memory_job_survives_reopen_with_its_ledger_messages(tmp_path: Path) -> None:
+    rt, _ = _make_runtime(tmp_path)
+    session = rt.store.create_session(rt.cwd, title="pending")
+    messages = [UserMessage("Staging gateway runs on port 18201."), AssistantMessage.text("Recorded.")]
+    recorded = rt.store.append_messages(session.id, messages, enqueue_memory_distill=True)
+
+    restarted, _ = _make_runtime(tmp_path)
+    ledger = restarted.store.list_ledger_records(session.id)
+    (job,) = restarted.store.list_pending_memory_jobs()
+    assert job.session_id == session.id
+    assert job.message_ids == tuple(rec.id for rec in ledger) == tuple(rec.id for rec in recorded)
+
+
+def test_ledger_append_rolls_back_if_its_memory_job_cannot_be_created(tmp_path: Path) -> None:
+    rt, _ = _make_runtime(tmp_path)
+    session = rt.store.create_session(rt.cwd, title="rollback")
+    with sqlite3.connect(rt.paths.database_path) as conn:
+        conn.execute(
+            """
+            CREATE TRIGGER reject_memory_job BEFORE INSERT ON memory_jobs
+            BEGIN
+                SELECT RAISE(ABORT, 'memory job unavailable');
+            END;
+            """
+        )
+
+    with pytest.raises(sqlite3.IntegrityError, match="memory job unavailable"):
+        rt.store.append_messages(
+            session.id, [UserMessage("Staging gateway runs on port 18202.")], enqueue_memory_distill=True
+        )
+    assert rt.store.list_ledger_records(session.id) == []
+    assert rt.store.list_pending_memory_jobs() == []
+
+    # Callers that do not request distillation can still append records independently.
+    assert rt.store.append_messages(session.id, [UserMessage("Manual append.")])
+    assert rt.store.list_pending_memory_jobs() == []
+
+
+@pytest.mark.parametrize("stale_projection", [False, True])
+async def test_runtime_setup_repairs_topic_markdown_after_projection_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stale_projection: bool
+) -> None:
+    rt, _ = _make_runtime(tmp_path)
+    await rt.ensure_extensions_setup()
+    session = rt.store.create_session(rt.cwd, title="projection")
+    path = rt.harness.workspace_topics_dir / "deploy.md"
+    if stale_projection:
+        path.write_text("Stale projection.", encoding="utf-8")
+    fact = "The staging deployment uses port 18203"
+    (message,) = rt.store.append_messages(session.id, [UserMessage(fact)])
+    job = rt.store.enqueue_memory_job(session.id, [message.id])
+
+    def fail_sync() -> None:
+        raise OSError("simulated write failure")
+
+    monkeypatch.setattr(rt.harness, "sync_all_topics", fail_sync)
+    receipt = rt.harness.distill_job(job)
+    assert receipt.facts_committed == 1
+    assert rt.store.list_pending_memory_jobs() == []
+    assert path.exists() == stale_projection
+    await rt.aclose()
+
+    restarted, _ = _make_runtime(tmp_path)
+    await restarted.ensure_extensions_setup()
+    assert fact in path.read_text(encoding="utf-8")
+    assert restarted.store.get_memory_receipt(job.id) == receipt
+    assert restarted.store.list_pending_memory_jobs() == []
+    await restarted.aclose()
+
+
+@pytest.mark.parametrize("tag", ["，对不对。", "對不對！", "，是不是。", "吗。", "，对吧。"])
+def test_distillation_ignores_chinese_confirmation_questions(tag: str) -> None:
+    statement = "测试环境的部署端口是 18204"
+    assert extract_candidate_facts(f"{statement}{tag}") == []
+    assert extract_candidate_facts(f"{statement}。") == [("deploy", statement)]
+    check_statement = "我验证了部署配置对不对才发布。"
+    assert extract_candidate_facts(check_statement) == [("deploy", check_statement.rstrip("。"))]
+
+
 def test_m2b_auto_background_distill_and_restart_resume(tmp_path: Path) -> None:
     rt1, _ = _make_runtime(
         tmp_path,

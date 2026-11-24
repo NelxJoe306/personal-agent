@@ -31,6 +31,78 @@ DEFAULT_DENY_RULES: tuple[str, ...] = (
 
 _COMPOUND_SPLIT_RE = re.compile(r"\s*(?:&&|\|\||[;|\n])\s*")
 _COMPOUND_OP_RE = re.compile(r"(?:&&|\|\||[;|\n`]|[$]\()")
+_REDIR_OP_RE = re.compile(r"[<>]")
+
+_SAFE_READONLY_SHELL_RE: tuple[re.Pattern[str], ...] = (
+    re.compile(r"^(?:pwd|whoami|date|uname(?:\s+-[a-z]+)?)$", re.IGNORECASE),
+    re.compile(r"^(?:ls|dir)(?:\s+-[A-Za-z0-9]+)*(?:\s+[A-Za-z0-9_.\-/\\]+)?$", re.IGNORECASE),
+    re.compile(r"^(?:which|where)\s+[A-Za-z0-9_.\-]+$", re.IGNORECASE),
+    re.compile(r"^git\s+(?:status|log|diff|show|rev-parse)(?:\s+[^\n]*)?$", re.IGNORECASE),
+    re.compile(r"^git\s+branch(?:\s+(?:--show-current|-a|--all|-r|--remotes|--list))*$", re.IGNORECASE),
+    re.compile(r"^(?:python|python3|uv|node|npm|git)\s+--version$", re.IGNORECASE),
+    re.compile(r"^coros-mcp\s+(?:login-status|list-tools)(?:\s+--issuer\s+https://[A-Za-z0-9.\-]+)?$", re.IGNORECASE),
+)
+
+_CONTROL_PLANE_WRITE_PREFIXES: tuple[str, ...] = (
+    "skills/",
+    "prompts/",
+    "mcp/",
+    ".personal-agent/",
+    ".git/hooks/",
+    ".github/workflows/",
+)
+_CONTROL_PLANE_WRITE_EXACT: frozenset[str] = frozenset({
+    "mcp.json",
+    ".mcp.json",
+    ".git/config",
+})
+
+
+def _is_protected_control_plane_path(raw_path: str) -> bool:
+    import posixpath
+
+    norm = posixpath.normpath(raw_path.strip().replace("\\", "/")).lower()
+    while norm.startswith("./"):
+        norm = norm[2:]
+    norm = norm.lstrip("/")
+    if not norm or norm == ".":
+        return False
+    if norm in _CONTROL_PLANE_WRITE_EXACT or norm.endswith("/skill.md") or norm == "skill.md":
+        return True
+    return any(norm.startswith(prefix) for prefix in _CONTROL_PLANE_WRITE_PREFIXES)
+
+
+def _has_unsafe_path_token(tokens: list[str]) -> bool:
+    for tok in tokens:
+        t = tok.strip("\"'")
+        lower = t.lower().replace("\\", "/")
+        if ".." in lower or lower.startswith(("/", "~")) or re.match(r"^[a-z]:", lower):
+            return True
+        if any(sens in lower for sens in (".ssh", ".aws", ".gnupg", ".personal-agent")):
+            return True
+    return False
+
+
+def _is_safe_readonly_shell(command: str) -> bool:
+    """Claude Code–style basic read-only shell allowlist (single command, no pipes/redirection/subshells/escapes)."""
+    cmd = " ".join(command.strip().split())
+    if not cmd or _COMPOUND_OP_RE.search(cmd) or _REDIR_OP_RE.search(cmd):
+        return False
+    tokens = cmd.split()
+    head = tokens[0].lower()
+    if head in {"ls", "dir"} and _has_unsafe_path_token(tokens[1:]):
+        return False
+    if head == "git":
+        lower_tokens = [t.lower() for t in tokens[1:]]
+        blocked_flags = ("-c", "--no-index", "--output", "-o", "--exec", "-d", "-D", "--delete", "--ext-diff")
+        if any(
+            t in blocked_flags or t.startswith("--no-index") or t.startswith("--output=")
+            for t in lower_tokens
+        ):
+            return False
+        if _has_unsafe_path_token([t for t in tokens[2:] if not t.startswith("-")]):
+            return False
+    return any(p.fullmatch(cmd) for p in _SAFE_READONLY_SHELL_RE)
 
 _HARD_DENY_SEGMENT_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(
@@ -54,8 +126,36 @@ _SECRET_REDACT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
 )
 
 
+_SECRET_FIELD_RE = re.compile(
+    r"(?:^|_)(?:api_?key|auth(?:orization)?|token|secret|password|passwd|passphrase|pat)(?:_|$)"
+)
+
+
+def _redact_structured_fields(value: Any) -> Any:
+    if isinstance(value, dict):
+        sanitized = {}
+        for key, item in value.items():
+            normalized = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", key)
+            normalized = re.sub(r"[^a-z0-9]+", "_", normalized.lower())
+            if _SECRET_FIELD_RE.search(normalized):
+                sanitized[key] = "[REDACTED]"
+            else:
+                sanitized[key] = _redact_structured_fields(item)
+        return sanitized
+    if isinstance(value, list):
+        return [_redact_structured_fields(item) for item in value]
+    return value
+
+
 def redact_audit_text(text: str) -> str:
     cleaned = text
+    if text.lstrip().startswith(("{", "[")):
+        try:
+            cleaned = json.dumps(_redact_structured_fields(json.loads(text)), ensure_ascii=False)
+        except json.JSONDecodeError:
+            pass
+        except RecursionError:
+            return "[REDACTED]"
     for pattern, repl in _SECRET_REDACT_PATTERNS:
         cleaned = pattern.sub(repl, cleaned)
     return cleaned[:240]
@@ -219,6 +319,7 @@ class PermissionGate:
     audit_callback: AuditCallback | None = None
     headless_allow_shell: bool = False
     session_allows: set[str] = field(default_factory=set)
+    _approval_lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False, repr=False)
 
     def evaluate(self, tool_name: str, tier: str, args: dict[str, Any]) -> tuple[PermissionDecision, str]:
         subject = _extract_subject(tool_name, args)
@@ -229,7 +330,7 @@ class PermissionGate:
         for rule in self.rules.deny:
             if _match_rule(rule, tool_name, subject, per_segment=True):
                 return "deny", f"denied by rule: {rule}"
-        if self.mode == "plan" and tier in {"workspace-write", "shell-exec", "memory-write"}:
+        if self.mode == "plan" and tier in {"workspace-write", "shell-exec", "memory-write", "mcp"}:
             return "deny", "denied in plan mode (read-only)"
         for rule in self.rules.ask:
             if _match_rule(rule, tool_name, subject, per_segment=True):
@@ -247,14 +348,25 @@ class PermissionGate:
         if tier in {"read-only", "session-state", "memory-write"}:
             return "allow", f"default allow ({tier})"
         if tier == "workspace-write":
+            if _is_protected_control_plane_path(subject):
+                return "ask", f"ask rule: protected control-plane path ({subject})"
             if self.mode == "strict":
                 return "ask", "strict mode requires approval for file edits"
             return "allow", "workspace-scoped write allowed"
         if tier == "shell-exec":
+            if self.mode == "default" and _is_safe_readonly_shell(subject):
+                return "allow", "safe read-only shell command"
             return "ask", "shell execution requires approval"
         return "ask", f"approval required ({tier})"
 
     async def authorize(self, tool_name: str, tier: str, args: dict[str, Any]) -> None:
+        if self.approval_handler is not None and self.evaluate(tool_name, tier, args)[0] == "ask":
+            async with self._approval_lock:
+                await self._authorize(tool_name, tier, args)
+        else:
+            await self._authorize(tool_name, tier, args)
+
+    async def _authorize(self, tool_name: str, tier: str, args: dict[str, Any]) -> None:
         subject = _extract_subject(tool_name, args)
         decision, reason = self.evaluate(tool_name, tier, args)
         if decision == "allow":
@@ -268,15 +380,20 @@ class PermissionGate:
 
         # decision == "ask"
         if self.approval_handler is None:
-            if tier == "shell-exec" and self.headless_allow_shell:
+            # --allow-shell only bypasses the default shell prompt, NEVER explicit ask rules!
+            if (
+                tier == "shell-exec"
+                and self.headless_allow_shell
+                and not reason.startswith("ask rule:")
+            ):
                 await self._audit(tool_name, subject, "allow (--allow-shell headless)")
                 return
-            await self._audit(tool_name, subject, "deny (no interactive approval handler)")
+            await self._audit(tool_name, subject, f"deny (no interactive approval handler; {reason})")
             raise PermissionError(
                 f"Approval required for {tool_name} ({subject[:80]}), but no interactive approver is attached."
             )
 
-        sess_key = _session_allow_key(tool_name, subject)
+        sess_key = "" if reason.startswith("ask rule:") else _session_allow_key(tool_name, subject)
         req = ApprovalRequest(
             tool_name=tool_name,
             tier=tier,
@@ -287,7 +404,7 @@ class PermissionGate:
         outcome = await self.approval_handler(req)
         if outcome == "allow_session" and sess_key:
             self.session_allows.add(sess_key)
-            await self._audit(tool_name, subject, f"allow_session ({sess_key})")
+            await self._audit(tool_name, subject, "allow_session")
             return
         if outcome in {"allow_once", "allow_session"}:
             await self._audit(tool_name, subject, "allow_once")
@@ -302,7 +419,7 @@ class PermissionGate:
                     self.audit_callback,
                     tool_name,
                     redact_audit_text(subject),
-                    decision,
+                    redact_audit_text(decision),
                     self.mode,
                 )
             except Exception:

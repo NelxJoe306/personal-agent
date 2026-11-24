@@ -734,8 +734,14 @@ class SQLiteSessionStore:
     # --- Immutable Ledger Messages + FTS5 ---
 
     def append_messages(
-        self, session_id: str, messages: Sequence[Message], *, source_binding_ids: Sequence[str] = ()
+        self,
+        session_id: str,
+        messages: Sequence[Message],
+        *,
+        source_binding_ids: Sequence[str] = (),
+        enqueue_memory_distill: bool = False,
     ) -> list[LedgerMessageRecord]:
+        """Append ledger records and, when requested, queue their distillation in the same transaction."""
         filtered = [m for m in messages if not isinstance(m, SystemMessage)]
         if not filtered:
             return []
@@ -810,6 +816,8 @@ class SQLiteSessionStore:
                     "UPDATE sessions SET updated_at = ? WHERE id = ?;",
                     (now, session_id),
                 )
+                if enqueue_memory_distill:
+                    self._insert_memory_job(conn, session_id, [record.id for record in inserted], now)
                 conn.execute("COMMIT;")
             except Exception:
                 conn.execute("ROLLBACK;")
@@ -1770,7 +1778,13 @@ class SQLiteSessionStore:
         seed_terms = extract_salient_terms(f"{query} {recent_context}".strip(), max_terms=16)
         if not seed_terms:
             return []
-        excluded = {mid.strip() for mid in exclude_message_ids if mid and mid.strip()}
+        excluded = sorted({mid.strip() for mid in exclude_message_ids if mid and mid.strip()})
+        excl_sql = ""
+        excl_params: list[Any] = []
+        if excluded:
+            excl_ph = ",".join("?" for _ in excluded)
+            excl_sql = f" AND g.message_id NOT IN ({excl_ph})"
+            excl_params.extend(excluded)
         term_ph = ",".join("?" for _ in seed_terms)
         ws_sql, ws_params = self._workspace_filter("g.session_id")
         with self._connect() as conn:
@@ -1794,12 +1808,13 @@ class SQLiteSessionStore:
                        SUM(CASE WHEN g.src_term IN ({term_ph}) THEN g.weight ELSE g.weight * 0.4 END) AS graph_score
                 FROM memory_graph_edges g
                 JOIN ledger_messages m ON m.id = g.message_id
-                WHERE g.src_term IN ({exp_ph}){ws_sql}
+                WHERE g.src_term IN ({exp_ph}){ws_sql}{excl_sql}
+                  AND m.text_preview NOT LIKE '[REDACTED:%'
                 GROUP BY g.message_id
                 ORDER BY graph_score DESC, m.created_at DESC
                 LIMIT ?;
                 """,
-                (*seed_terms, *expanded_terms, *ws_params, max(limit * 4, 20)),
+                (*seed_terms, *expanded_terms, *ws_params, *excl_params, max(limit * 2, 10)),
             ).fetchall()
 
         hits: list[FtsHit] = []
@@ -1825,24 +1840,19 @@ class SQLiteSessionStore:
                 break
         return hits
 
-    def enqueue_memory_job(self, session_id: str, message_ids: Sequence[str]) -> MemoryJobRecord:
+    @staticmethod
+    def _insert_memory_job(
+        conn: sqlite3.Connection, session_id: str, message_ids: Sequence[str], now: str
+    ) -> MemoryJobRecord:
         jid = f"mjob_{uuid4().hex[:12]}"
-        now = _utc_now()
         clean_ids = tuple(dict.fromkeys(mid.strip() for mid in message_ids if mid and mid.strip()))
-        with self._connect() as conn:
-            conn.execute("BEGIN IMMEDIATE;")
-            try:
-                conn.execute(
-                    """
-                    INSERT INTO memory_jobs(id, session_id, message_ids_json, status, attempts, error, created_at, updated_at)
-                    VALUES (?, ?, ?, 'pending', 0, '', ?, ?);
-                    """,
-                    (jid, session_id, json.dumps(list(clean_ids)), now, now),
-                )
-                conn.execute("COMMIT;")
-            except Exception:
-                conn.execute("ROLLBACK;")
-                raise
+        conn.execute(
+            """
+            INSERT INTO memory_jobs(id, session_id, message_ids_json, status, attempts, error, created_at, updated_at)
+            VALUES (?, ?, ?, 'pending', 0, '', ?, ?);
+            """,
+            (jid, session_id, json.dumps(list(clean_ids)), now, now),
+        )
         return MemoryJobRecord(
             id=jid,
             session_id=session_id,
@@ -1853,6 +1863,17 @@ class SQLiteSessionStore:
             created_at=now,
         )
 
+    def enqueue_memory_job(self, session_id: str, message_ids: Sequence[str]) -> MemoryJobRecord:
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE;")
+            try:
+                job = self._insert_memory_job(conn, session_id, message_ids, _utc_now())
+                conn.execute("COMMIT;")
+                return job
+            except Exception:
+                conn.execute("ROLLBACK;")
+                raise
+
     def list_pending_memory_jobs(self, *, limit: int = 32) -> list[MemoryJobRecord]:
         ws_sql, ws_params = self._workspace_filter("session_id")
         with self._connect() as conn:
@@ -1861,7 +1882,7 @@ class SQLiteSessionStore:
                 SELECT id, session_id, message_ids_json, status, attempts, error, created_at
                 FROM memory_jobs
                 WHERE status = 'pending'{ws_sql}
-                ORDER BY created_at ASC
+                ORDER BY attempts ASC, created_at ASC
                 LIMIT ?;
                 """,
                 (*ws_params, max(1, min(limit, 100))),
@@ -1894,12 +1915,16 @@ class SQLiteSessionStore:
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE;")
             try:
-                # Idempotency: if receipt already exists, return it without duplicate writes
+                # Idempotency: if receipt already exists, ensure job is marked done and return without duplicate writes
                 existing_rcpt = conn.execute(
                     "SELECT * FROM memory_receipts WHERE job_id = ?;",
                     (job_id,),
                 ).fetchone()
                 if existing_rcpt is not None:
+                    conn.execute(
+                        "UPDATE memory_jobs SET status = 'done', updated_at = ? WHERE id = ? AND status != 'done';",
+                        (now, job_id),
+                    )
                     conn.execute("COMMIT;")
                     return MemoryReceiptRecord(
                         job_id=str(existing_rcpt["job_id"]),

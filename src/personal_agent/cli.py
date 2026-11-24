@@ -7,6 +7,7 @@ from typing import Annotated
 import typer
 from pi_python import AssistantMessage, TextContent
 
+from .extensions.skills import SkillCommandError
 from .paths import AgentPaths
 from .runtime import AgentRuntime
 from .tui import PersonalAgentApp
@@ -42,6 +43,9 @@ async def _run_print(prompt_text: str, cwd: Path, session_id: str | None, *, all
             typer.echo(f"status={result.status}: {result.errors}", err=True)
             return 1
         return 0
+    except SkillCommandError as exc:
+        typer.echo(f"错误：{exc}", err=True)
+        return 1
     finally:
         await runtime.aclose()
 
@@ -70,12 +74,13 @@ def main(
         code = asyncio.run(_run_print(prompt, workspace, resume, allow_shell=allow_shell))
         raise typer.Exit(code=code)
     try:
+        # Interactive TUI registers bash by default and gates every non-readonly command via [Y]/[A]/[N] approval
         runtime = AgentRuntime(
             cwd=workspace,
             paths=AgentPaths(),
             session_id=resume,
             require_existing_session=resume is not None,
-            allow_shell=allow_shell,
+            allow_shell=True,
         )
     except KeyError as exc:
         typer.echo(f"错误：{exc}", err=True)

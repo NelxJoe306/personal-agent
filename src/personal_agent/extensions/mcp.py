@@ -1,0 +1,347 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+from collections.abc import Callable, Iterable
+from contextlib import AbstractAsyncContextManager, AsyncExitStack
+from dataclasses import dataclass, field, replace
+from pathlib import Path
+from typing import Any, Literal
+
+from pi_python import Tool, ToolContext, ToolResult
+from pi_python.mcp import connect_http, connect_stdio
+
+from ..runtime_ext import ExtensionHealth
+from ..tools import scrub_subprocess_env
+
+logger = logging.getLogger(__name__)
+
+MCPTransport = Literal["stdio", "http"]
+
+
+@dataclass(frozen=True, slots=True)
+class MCPServerConfig:
+    name: str
+    transport: MCPTransport
+    command: str = ""
+    args: tuple[str, ...] = ()
+    env: dict[str, str] = field(default_factory=dict)
+    cwd: str = ""
+    url: str = ""
+    headers: dict[str, str] = field(default_factory=dict)
+    prefix: str | None = None
+    names: tuple[str, ...] | None = None
+    enabled: bool = True
+    init_timeout: float = 15.0
+
+
+@dataclass(frozen=True, slots=True)
+class MCPServerStatus:
+    name: str
+    transport: str
+    state: Literal["connected", "disabled", "error"]
+    tool_names: tuple[str, ...] = ()
+    detail: str = ""
+
+
+MCPConnector = Callable[[MCPServerConfig], AbstractAsyncContextManager[list[Tool]]]
+
+
+def _parse_bool(raw: Any, *, default: bool = True) -> bool:
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, str):
+        lowered = raw.strip().lower()
+        if lowered in {"false", "0", "no", "off", ""}:
+            return False
+        if lowered in {"true", "1", "yes", "on"}:
+            return True
+    if isinstance(raw, (int, float)):
+        return bool(raw)
+    return default
+
+
+def load_mcp_configs(config_path: Path) -> tuple[list[MCPServerConfig], list[str]]:
+    """Load user-level ~/.personal-agent/mcp.json server declarations safely (never executes untrusted repo configs)."""
+    diagnostics: list[str] = []
+    if not config_path.is_file():
+        return [], diagnostics
+    try:
+        raw = json.loads(config_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        diagnostics.append(f"Invalid mcp.json: {type(exc).__name__}: {exc}")
+        return [], diagnostics
+    if not isinstance(raw, dict):
+        diagnostics.append("Invalid mcp.json: root must be a JSON object")
+        return [], diagnostics
+    servers_obj = raw.get("mcpServers", raw.get("servers", {}))
+    if not isinstance(servers_obj, dict):
+        diagnostics.append("Invalid mcp.json: 'mcpServers' must be an object")
+        return [], diagnostics
+
+    configs: list[MCPServerConfig] = []
+    for name, entry in servers_obj.items():
+        if not isinstance(name, str) or not name.strip() or not isinstance(entry, dict):
+            diagnostics.append(f"Skipped invalid MCP server entry: {name!r}")
+            continue
+        clean_name = name.strip()
+        raw_transport = str(entry.get("transport", "")).strip().lower()
+        command = str(entry.get("command", "")).strip()
+        url = str(entry.get("url", "")).strip()
+        if not raw_transport:
+            raw_transport = "http" if url and not command else "stdio"
+        if raw_transport not in {"stdio", "http"}:
+            diagnostics.append(f"MCP server '{clean_name}': unsupported transport '{raw_transport}'")
+            continue
+        if raw_transport == "stdio" and not command:
+            diagnostics.append(f"MCP server '{clean_name}': stdio server requires 'command'")
+            continue
+        if raw_transport == "http" and not url:
+            diagnostics.append(f"MCP server '{clean_name}': http server requires 'url'")
+            continue
+        raw_args = entry.get("args", [])
+        args = tuple(str(a) for a in raw_args) if isinstance(raw_args, list) else ()
+        raw_env = entry.get("env", {})
+        env = {str(k): str(v) for k, v in raw_env.items()} if isinstance(raw_env, dict) else {}
+        raw_headers = entry.get("headers", {})
+        headers = {str(k): str(v) for k, v in raw_headers.items()} if isinstance(raw_headers, dict) else {}
+        raw_names = entry.get("names")
+        names = (
+            tuple(str(n).strip() for n in raw_names if str(n).strip())
+            if isinstance(raw_names, list)
+            else None
+        )
+        prefix_val = entry.get("prefix")
+        prefix = str(prefix_val).strip() if isinstance(prefix_val, str) and prefix_val.strip() else clean_name
+        enabled = _parse_bool(entry.get("enabled", True), default=True)
+        try:
+            init_timeout = max(1.0, float(entry.get("init_timeout", 15.0)))
+        except (TypeError, ValueError):
+            init_timeout = 15.0
+        configs.append(
+            MCPServerConfig(
+                name=clean_name,
+                transport=raw_transport,  # type: ignore[arg-type]
+                command=command,
+                args=args,
+                env=env,
+                cwd=str(entry.get("cwd", "")).strip(),
+                url=url,
+                headers=headers,
+                prefix=prefix,
+                names=names,
+                enabled=enabled,
+                init_timeout=init_timeout,
+            )
+        )
+    return configs, diagnostics
+
+
+def _default_connector(cfg: MCPServerConfig) -> AbstractAsyncContextManager[list[Tool]]:
+    if cfg.transport == "stdio":
+        merged_env = scrub_subprocess_env(os.environ)
+        merged_env.update(cfg.env)
+        return connect_stdio(
+            cfg.command,
+            cfg.args,
+            env=merged_env,
+            cwd=cfg.cwd or None,
+            prefix=cfg.prefix,
+            names=cfg.names,
+            server_name=cfg.name,
+            init_timeout=cfg.init_timeout,
+        )
+    return connect_http(
+        cfg.url,
+        headers=cfg.headers or None,
+        prefix=cfg.prefix,
+        names=cfg.names,
+        server_name=cfg.name,
+        init_timeout=cfg.init_timeout,
+    )
+
+
+def _wrap_mcp_tool(raw_tool: Tool, *, server_name: str, permission_gate: Any | None) -> Tool:
+    """Wrap an MCP tool with PermissionGate authorization while preserving its schema and Tool contract."""
+    orig_execute = raw_tool.execute
+
+    async def _gated_execute(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+        if permission_gate is not None:
+            await permission_gate.authorize(raw_tool.name, "mcp", dict(args))
+        return await orig_execute(args, ctx)
+
+    wrapped = replace(
+        raw_tool,
+        description=f"[MCP:{server_name}] {raw_tool.description}".strip(),
+        execute=_gated_execute,
+    )
+    setattr(wrapped, "permission_tier", "mcp")
+    setattr(wrapped, "mcp_server", server_name)
+    return wrapped
+
+
+class MCPManagerExtension:
+    """Manages local/remote MCP server lifecycles on a single dedicated owner task (anyio cancel-scope safe)."""
+
+    name: str = "mcp_manager"
+    kind: str = "tools"
+
+    def __init__(
+        self,
+        *,
+        config_path: Path,
+        permission_gate: Any | None = None,
+        connector: MCPConnector | None = None,
+        reserved_tool_names: Iterable[str] = (),
+    ) -> None:
+        self.config_path = config_path
+        self.permission_gate = permission_gate
+        self._connector: MCPConnector = connector or _default_connector
+        self._reserved_tool_names = frozenset(reserved_tool_names)
+        self._owner_task: asyncio.Task[None] | None = None
+        self._cmd_queue: asyncio.Queue[tuple[str, asyncio.Future[Any]]] | None = None
+        self.configs: list[MCPServerConfig] = []
+        self.statuses: list[MCPServerStatus] = []
+        self.tools: list[Tool] = []
+        self.diagnostics: list[str] = []
+
+    def _ensure_owner(self) -> asyncio.Queue[tuple[str, asyncio.Future[Any]]]:
+        if self._owner_task is None or self._owner_task.done() or self._cmd_queue is None:
+            queue: asyncio.Queue[tuple[str, asyncio.Future[Any]]] = asyncio.Queue()
+            self._cmd_queue = queue
+            self._owner_task = asyncio.create_task(self._owner_loop(queue))
+        return self._cmd_queue
+
+    async def _owner_loop(
+        self, queue: asyncio.Queue[tuple[str, asyncio.Future[Any]]]
+    ) -> None:
+        """All AsyncExitStack enter/exit calls happen exclusively inside this task."""
+        stack: AsyncExitStack | None = None
+        try:
+            while True:
+                cmd, fut = await queue.get()
+                if cmd == "reload":
+                    try:
+                        if stack is not None:
+                            await stack.aclose()
+                            stack = None
+                        self.tools = []
+                        configs, diagnostics = load_mcp_configs(self.config_path)
+                        self.configs = configs
+                        self.diagnostics = list(diagnostics)
+                        self.statuses = []
+                        if configs:
+                            stack = AsyncExitStack()
+                            seen_tool_names: set[str] = set()
+                            for cfg in configs:
+                                if not cfg.enabled:
+                                    self.statuses.append(
+                                        MCPServerStatus(
+                                            cfg.name, cfg.transport, "disabled", detail="disabled in mcp.json"
+                                        )
+                                    )
+                                    continue
+                                try:
+                                    raw_tools = await stack.enter_async_context(self._connector(cfg))
+                                    exposed: list[str] = []
+                                    for raw_tool in raw_tools:
+                                        if raw_tool.name in self._reserved_tool_names:
+                                            self.diagnostics.append(
+                                                f"MCP server '{cfg.name}': reserved tool name '{raw_tool.name}' skipped"
+                                            )
+                                            continue
+                                        if raw_tool.name in seen_tool_names:
+                                            self.diagnostics.append(
+                                                f"MCP server '{cfg.name}': duplicate tool name '{raw_tool.name}' skipped"
+                                            )
+                                            continue
+                                        seen_tool_names.add(raw_tool.name)
+                                        wrapped = _wrap_mcp_tool(
+                                            raw_tool,
+                                            server_name=cfg.name,
+                                            permission_gate=self.permission_gate,
+                                        )
+                                        self.tools.append(wrapped)
+                                        exposed.append(wrapped.name)
+                                    self.statuses.append(
+                                        MCPServerStatus(
+                                            cfg.name,
+                                            cfg.transport,
+                                            "connected",
+                                            tool_names=tuple(exposed),
+                                            detail=f"{len(exposed)} tool(s)",
+                                        )
+                                    )
+                                except Exception as exc:
+                                    msg = f"{type(exc).__name__}: {exc}"
+                                    logger.warning("Failed to connect MCP server '%s': %s", cfg.name, msg)
+                                    self.diagnostics.append(f"MCP '{cfg.name}': {msg}")
+                                    self.statuses.append(
+                                        MCPServerStatus(cfg.name, cfg.transport, "error", detail=msg)
+                                    )
+                        if not fut.done():
+                            fut.set_result(list(self.statuses))
+                    except Exception as exc:
+                        if not fut.done():
+                            fut.set_exception(exc)
+                elif cmd == "close":
+                    try:
+                        if stack is not None:
+                            await stack.aclose()
+                            stack = None
+                        self.tools = []
+                        if not fut.done():
+                            fut.set_result(None)
+                    except Exception as exc:
+                        if not fut.done():
+                            fut.set_exception(exc)
+                    break
+        finally:
+            if stack is not None:
+                try:
+                    await stack.aclose()
+                except Exception:
+                    pass
+            self.tools = []
+
+    async def reload(self) -> list[MCPServerStatus]:
+        """Serialize reload onto the single owner task so enter/exit always share the same cancel scope."""
+        queue = self._ensure_owner()
+        fut: asyncio.Future[list[MCPServerStatus]] = asyncio.get_running_loop().create_future()
+        await queue.put(("reload", fut))
+        return await fut
+
+    # --- RuntimeExtension protocol ---
+
+    async def setup(self, _context: Any) -> None:
+        await self.reload()
+
+    def health_check(self) -> ExtensionHealth:
+        connected = sum(1 for s in self.statuses if s.state == "connected")
+        errors = sum(1 for s in self.statuses if s.state == "error")
+        detail = f"servers={connected}/{len(self.statuses)}, tools={len(self.tools)}"
+        if errors:
+            detail += f", errors={errors}"
+        return ExtensionHealth(self.name, self.kind, errors == 0, detail)
+
+    async def aclose(self, *, timeout: float = 3.0) -> None:
+        task = self._owner_task
+        queue = self._cmd_queue
+        if task is not None and not task.done() and queue is not None:
+            fut: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+            await queue.put(("close", fut))
+            try:
+                await asyncio.wait_for(fut, timeout=timeout)
+                await asyncio.wait_for(task, timeout=timeout)
+            except asyncio.TimeoutError:
+                logger.warning("MCP manager close timed out after %.1fs; cancelling owner task", timeout)
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+        self._owner_task = None
+        self._cmd_queue = None
+        self.tools = []

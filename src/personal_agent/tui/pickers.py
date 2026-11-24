@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from rich.text import Text
 from textual.app import ComposeResult
 from textual.containers import Horizontal, Vertical
 from textual.screen import ModalScreen
@@ -91,7 +92,7 @@ class ModelPickerModal(ModalScreen[tuple[str, ThinkingLevel] | str | None]):
                 prof = self._config.profiles[name]
                 mark = "● " if name == self._config.active_profile else "  "
                 label = f"{mark}{name:<14} {prof.provider}/{prof.model}  [thinking={prof.thinking_level}]"
-                options.append(Option(label, id=name))
+                options.append(Option(Text(label), id=name))
             if not options:
                 options.append(Option("（暂无已保存 Profile，点击下方「新增/编辑」创建）", id="__empty__", disabled=True))
             yield OptionList(*options, id="model-option-list", classes="picker-list")
@@ -161,7 +162,7 @@ class ResumeSessionModal(ModalScreen[str | None]):
                 title = rec.title or "(未命名)"
                 model_str = f"{rec.provider}/{rec.model}" if rec.model else "unconfigured"
                 label = f"{mark}{title[:32]:<32}  {rec.message_count:>3} msgs  {model_str}  ({rec.id})"
-                options.append(Option(label, id=rec.id))
+                options.append(Option(Text(label), id=rec.id))
             if not options:
                 options.append(Option("（暂无历史会话）", id="__empty__", disabled=True))
             yield OptionList(*options, id="resume-option-list", classes="picker-list")

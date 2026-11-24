@@ -9,7 +9,7 @@ description = "Standalone Personal Agent Harness with a lightweight Textual TUI 
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
-    "pi-python-core",
+    "pi-python-core[mcp]",
     "rich>=13.0",
     "textual>=1.0",
     "typer>=0.12",

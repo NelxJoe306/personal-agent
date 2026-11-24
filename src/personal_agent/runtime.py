@@ -19,6 +19,7 @@ from pi_python import (
     RunLimits,
     SystemMessage,
     TextContent,
+    UserMessage,
     tool,
 )
 
@@ -32,10 +33,15 @@ from .config import (
     fetch_api_model_catalog,
     fetch_api_models,
     load_config,
-    save_config,
+    update_config,
     validate_thinking_level,
 )
-from .extensions import ExtensionLockStore
+from .extensions import (
+    ExtensionLockStore,
+    MCPConnector,
+    MCPManagerExtension,
+    SkillsPromptsExtension,
+)
 from .harness import ContextHarness, RecallHit
 from .paths import AgentPaths
 from .permissions import (
@@ -141,6 +147,8 @@ class AgentRuntime:
         require_existing_session: bool = False,
         allow_shell: bool = False,
         permission_mode: PermissionMode = "default",
+        mcp_connector: MCPConnector | None = None,
+        trust_workspace_skills: bool = False,
     ) -> None:
         self.cwd = cwd.resolve()
         self.paths = paths or AgentPaths()
@@ -166,21 +174,25 @@ class AgentRuntime:
         self._plan_listeners: list[Callable[[list[PlanItem]], Any]] = []
         self.extensions = ExtensionRegistry()
         self.extensions.register(self.harness)
+        self.skills_ext = SkillsPromptsExtension(
+            global_skills_dir=self.paths.skills_dir,
+            global_prompts_dir=self.paths.prompts_dir,
+            workspace=self.cwd,
+            trusted_workspaces_path=self.paths.trusted_workspaces_path,
+            trust_workspace=trust_workspace_skills,
+        )
+        builtin_tools = self._assemble_builtin_tools()
+        self.mcp_ext = MCPManagerExtension(
+            config_path=self.paths.mcp_config_path,
+            reserved_tool_names={"bash", *(tool.name for tool in builtin_tools)},
+            permission_gate=self.permissions,
+            connector=mcp_connector,
+        )
+        self.extensions.register(self.skills_ext)
+        self.extensions.register(self.mcp_ext)
         self.extension_lock = ExtensionLockStore(self.paths.extensions_dir)
         self.background_queue: BoundedWorkQueue[dict[str, Any]] = BoundedWorkQueue()
-        self._tools = [
-            *(
-                t
-                for t in create_coding_tools(
-                    self.cwd,
-                    private_dir=self.paths.home,
-                    permission_gate=self.permissions,
-                )
-                if allow_shell or t.name != "bash"
-            ),
-            *self.harness.create_harness_tools(permission_gate=self.permissions),
-            self._create_plan_tool(),
-        ]
+        self._tools = builtin_tools
 
         self._injected_provider: Any | None = provider
         self._provider: Any | None = provider
@@ -188,8 +200,8 @@ class AgentRuntime:
         self._model: Any | None = model
         self._resolved_model: str = ""
         self._catalogs: dict[tuple[str, str, str], dict[str, str]] = {}
-        self._catalog_task: asyncio.Task[None] | None = None
-        self._catalog_aborted = False
+        self._preflight_task: asyncio.Task[str] | None = None
+        self._preflight_aborted = False
         self._prompt_running = False
         self._revocation_revision = self.store.revocation_revision()
         self._catalog_failed_at: dict[tuple[str, str, str], float] = {}
@@ -201,6 +213,7 @@ class AgentRuntime:
         self._total_duration_ms = 0
         self._session_persisted = False
         self._extensions_ready = False
+        self._setup_lock: asyncio.Lock | None = None
         self._distill_task: asyncio.Task[None] | None = None
         self._window_message_ids: list[str] = []
 
@@ -298,29 +311,39 @@ class AgentRuntime:
             max(256, profile.max_tokens), self.harness.context_window // 2, *output_limits
         )
 
-    def _find_matching_profile_name(self, record: SessionRecord) -> str | None:
-        if record.profile_name and record.profile_name in self.config.profiles:
-            prof = self.config.profiles[record.profile_name]
+    @staticmethod
+    def _find_matching_profile_name(config: AppConfig, record: SessionRecord) -> str | None:
+        if record.profile_name and record.profile_name in config.profiles:
+            prof = config.profiles[record.profile_name]
             if not record.model or prof.model == record.model:
                 return record.profile_name
         if record.model:
-            for name, prof in self.config.profiles.items():
+            for name, prof in config.profiles.items():
                 if prof.model == record.model and (
                     not record.provider or prof.provider == record.provider
                 ):
                     return name
-            for name, prof in self.config.profiles.items():
+            for name, prof in config.profiles.items():
                 if prof.model == record.model:
                     return name
-        if record.profile_name and record.profile_name in self.config.profiles:
+        if record.profile_name and record.profile_name in config.profiles:
             return record.profile_name
         return None
 
     def _restore_model_for_session(self, record: SessionRecord) -> None:
-        matched_name = self._find_matching_profile_name(record)
+        matched_name = None
+
+        def restore_selection(config: AppConfig) -> bool:
+            nonlocal matched_name
+            matched_name = self._find_matching_profile_name(config, record)
+            if matched_name is None or matched_name == config.active_profile:
+                return False
+            config.select_profile(matched_name)
+            return True
+
+        self.config = update_config(self.paths, restore_selection, initial=self.config)
         if matched_name is not None:
-            profile = self.config.select_profile(matched_name)
-            save_config(self.config, self.paths)
+            profile = self.config.profiles[matched_name]
             if self._injected_provider is not None:
                 self._provider = self._injected_provider
                 self._owns_provider = False
@@ -415,6 +438,8 @@ class AgentRuntime:
             for name, tier, desc in self.list_tools_with_tiers()
         ]
         tools_block = "\n".join(tool_lines) if tool_lines else "- (none)"
+        skills_index = self.skills_ext.skills_index_prompt()
+        skills_section = f"\n\n{skills_index}" if skills_index else ""
         return (
             f"{self.system_prompt}\n\n"
             f"Runtime Identity (authoritative — when asked which model you are, report Active Model (API) and Configured Model verbatim):\n"
@@ -425,7 +450,7 @@ class AgentRuntime:
             f"- Thinking Level: {self._thinking_level}\n"
             f"- Permission Mode: {self.permissions.mode}\n\n"
             f"Available Tools & Permission Tiers:\n"
-            f"{tools_block}\n\n"
+            f"{tools_block}{skills_section}\n\n"
             f"Security & Memory Rules:\n"
             f"- read/write/edit are strictly confined to the Workspace directory above.\n"
             f"- Shell access is {'enabled with local user permissions' if self.allow_shell else 'disabled for this run'}.\n"
@@ -443,6 +468,36 @@ class AgentRuntime:
             base_url=target.base_url,
             api_key=target.api_key,
         )
+
+    def _assemble_builtin_tools(self) -> list[Any]:
+        return [
+            *(
+                t
+                for t in create_coding_tools(
+                    self.cwd,
+                    private_dir=self.paths.home,
+                    permission_gate=self.permissions,
+                )
+                if self.allow_shell or t.name != "bash"
+            ),
+            *self.harness.create_harness_tools(permission_gate=self.permissions),
+            self.skills_ext.create_skill_tool(permission_gate=self.permissions),
+            self._create_plan_tool(),
+        ]
+
+    def _assemble_tools(self) -> list[Any]:
+        return [*self._assemble_builtin_tools(), *self.mcp_ext.tools]
+
+    def _rebuild_agent_tools(self) -> None:
+        self._tools = self._assemble_tools()
+        if self._provider is not None and self._agent is not None:
+            preserved = self._current_messages()
+            self._build_agent(
+                self._provider,
+                self._model or "mock",
+                thinking_level=self._thinking_level,
+                messages=preserved,
+            )
 
     def list_tools_with_tiers(self) -> list[tuple[str, str, str]]:
         result: list[tuple[str, str, str]] = []
@@ -486,8 +541,9 @@ class AgentRuntime:
         runtime = self
 
         @tool
-        def update_plan(items: list[dict[str, Any]]) -> str:
+        async def update_plan(items: list[dict[str, Any]]) -> str:
             """Update the lightweight task checklist shown in the UI (up to 12 items with title and status: pending|in_progress|done|blocked)."""
+            await runtime.permissions.authorize("update_plan", "session-state", {"items": items})
             parsed: list[PlanItem] = []
             for raw in items[:12]:
                 if not isinstance(raw, dict):
@@ -524,11 +580,28 @@ class AgentRuntime:
             return self.store.load_messages(self.session.id)
         return []
 
+    def _expand_history_commands(self, messages: list[Message]) -> list[Message]:
+        """Re-expand persisted raw `/skill:...` and `/<prompt>` user turns right before model calls."""
+        from .extensions.skills import SkillCommandError
+
+        expanded_list: list[Message] = []
+        for msg in messages:
+            if isinstance(msg, UserMessage) and isinstance(msg.content, str) and msg.content.lstrip().startswith("/"):
+                try:
+                    expanded, kind = self.skills_ext.expand_user_input(msg.content)
+                except SkillCommandError:
+                    expanded, kind = msg.content, None
+                if kind is not None and expanded != msg.content:
+                    expanded_list.append(replace(msg, content=expanded))
+                    continue
+            expanded_list.append(msg)
+        return expanded_list
+
     def _transform_context(self, messages: list[Message], *_args: Any) -> list[Message]:
         if self.store.revocation_revision() != self._revocation_revision:
             raise RuntimeError("附件状态已变更，请重试当前请求。")
         return self.harness.build_context(
-            messages,
+            self._expand_history_commands(messages),
             base_system_prompt=self.effective_system_prompt(),
             session_id=self.session.id,
             task_id=self.active_task_id,
@@ -561,21 +634,21 @@ class AgentRuntime:
         validated_thinking = validate_thinking_level(profile.thinking_level)
         profile.thinking_level = validated_thinking
 
-        profile_name = (name or self.config.active_profile or profile.provider).strip()
-        existing_prof = self.config.profiles.get(profile_name)
-        if existing_prof is not None and not profile.resolved_model:
-            if (
-                existing_prof.provider == profile.provider
-                and existing_prof.model == profile.model
-                and existing_prof.base_url.strip() == profile.base_url.strip()
-            ):
-                profile.resolved_model = existing_prof.resolved_model
+        saved_name = (name or self.config.active_profile or profile.provider).strip() or "default"
+        prov = mdl = None
 
-        prov, mdl = build_routed_provider(self.config, profile_name, profile_override=profile)
-        next_config = replace(self.config, profiles=dict(self.config.profiles))
-        saved_name = next_config.upsert_profile(profile_name, profile, activate=True)
+        def install_profile(config: AppConfig) -> bool:
+            nonlocal prov, mdl
+            existing = config.profiles.get(saved_name)
+            if existing is not None and not profile.resolved_model:
+                if self._catalog_key(existing) == self._catalog_key(profile):
+                    profile.resolved_model = existing.resolved_model
+            prov, mdl = build_routed_provider(config, saved_name, profile_override=profile)
+            config.upsert_profile(saved_name, profile, activate=True)
+            return True
+
         try:
-            save_config(next_config, self.paths)
+            next_config = update_config(self.paths, install_profile, initial=self.config)
         except Exception:
             close = getattr(prov, "aclose", None)
             if callable(close):
@@ -653,6 +726,7 @@ class AgentRuntime:
         self._model_calls = 0
         self._total_duration_ms = 0
         self._window_message_ids = []
+        self.permissions.session_allows.clear()
         self.set_active_task("")
         self._clear_plan()
         self.harness.active_session_id = self.session.id
@@ -679,7 +753,9 @@ class AgentRuntime:
         self._window_message_ids = [
             r.id for r in self.store.list_ledger_records(record.id, limit=100_000)
         ]
+        self.permissions.session_allows.clear()
         self.set_active_task("")
+        self._clear_plan()
         self.harness.active_session_id = record.id
         has_restorable_model = bool(
             record.model
@@ -747,10 +823,48 @@ class AgentRuntime:
     async def ensure_extensions_setup(self) -> None:
         if self._extensions_ready:
             return
-        await self.extensions.setup_all(self)
-        self._extensions_ready = True
+        if self._setup_lock is None:
+            self._setup_lock = asyncio.Lock()
+        async with self._setup_lock:
+            if self._extensions_ready:
+                return
+            await self.extensions.setup_all(self)
+            if self.mcp_ext.tools:
+                self._rebuild_agent_tools()
+            self._extensions_ready = True
+            if self.store.list_pending_memory_jobs(limit=1):
+                self._schedule_background_distill()
+
+    def trust_workspace_skills(self) -> None:
+        self.skills_ext.trust_current_workspace()
+        self._rebuild_agent_tools()
+
+    def untrust_workspace_skills(self) -> None:
+        self.skills_ext.untrust_current_workspace()
+        self._rebuild_agent_tools()
+
+    async def reload_extensions(self) -> dict[str, Any]:
+        """Reload skills, prompt templates, and MCP servers without losing current session history."""
+        if not self._extensions_ready:
+            if self._setup_lock is None:
+                self._setup_lock = asyncio.Lock()
+            async with self._setup_lock:
+                if not self._extensions_ready:
+                    await self.extensions.setup_all(self)
+                    self._extensions_ready = True
+        skills, prompts, skill_diags = self.skills_ext.reload()
+        statuses = await self.mcp_ext.reload()
+        self._rebuild_agent_tools()
         if self.store.list_pending_memory_jobs(limit=1):
             self._schedule_background_distill()
+        return {
+            "skills": len(skills),
+            "prompts": len(prompts),
+            "mcp_servers": len(statuses),
+            "mcp_connected": sum(1 for s in statuses if s.state == "connected"),
+            "mcp_tools": len(self.mcp_ext.tools),
+            "diagnostics": [*skill_diags, *self.mcp_ext.diagnostics],
+        }
 
     def _schedule_background_distill(self) -> None:
         """Spawn a non-blocking background worker task to drain pending memory_jobs."""
@@ -764,10 +878,13 @@ class AgentRuntime:
 
     async def _run_background_distill(self) -> None:
         try:
-            while self.background_queue.pending_count > 0 or self.store.list_pending_memory_jobs(limit=1):
-                receipts = await asyncio.to_thread(self.distill_pending_memory)
-                if not receipts and self.background_queue.pending_count == 0:
+            pending_jobs = self.store.list_pending_memory_jobs(limit=32)
+            while pending_jobs or self.background_queue.pending_count:
+                await asyncio.to_thread(self.distill_pending_memory)
+                next_pending = self.store.list_pending_memory_jobs(limit=32)
+                if pending_jobs == next_pending and not self.background_queue.pending_count:
                     break
+                pending_jobs = next_pending
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -778,25 +895,33 @@ class AgentRuntime:
         if task is not None and not task.done():
             await asyncio.wait_for(asyncio.shield(task), timeout=timeout)
 
-    async def _prompt(self, text: str) -> Any:
+    async def _prepare_prompt(self, text: str) -> tuple[str, str | None]:
         await self.ensure_extensions_setup()
+        expanded_text, expanded_kind = self.skills_ext.expand_user_input(text)
         revision = self.store.revocation_revision()
         if revision != self._revocation_revision:
             self._revocation_revision = revision
             self._reload_history()
-        agent = self._agent
+        await self._try_resolve_model_from_catalog()
+        return expanded_text, expanded_kind
+
+    async def _prompt(self, text: str) -> Any:
         target_session_id = self.session.id
-        self._catalog_aborted = False
-        self._catalog_task = asyncio.create_task(self._try_resolve_model_from_catalog())
+        target_provider = self._provider
+        self._preflight_aborted = False
+        self._preflight_task = asyncio.create_task(self._prepare_prompt(text))
         try:
-            await self._catalog_task
+            expanded_text, expanded_kind = await self._preflight_task
         except asyncio.CancelledError:
-            if self._catalog_aborted:
+            if self._preflight_aborted:
                 raise RuntimeError("当前请求已中止。") from None
             raise
         finally:
-            self._catalog_task = None
-        if agent is not self._agent or target_session_id != self.session.id:
+            self._preflight_task = None
+        if self._preflight_aborted:
+            raise RuntimeError("当前请求已中止。")
+        agent = self._agent
+        if agent is None or target_provider is not self._provider or target_session_id != self.session.id:
             raise RuntimeError("请求准备期间会话或模型已切换，请重新发送。")
         self._ensure_session_persisted()
         self.harness.begin_turn()
@@ -808,28 +933,33 @@ class AgentRuntime:
             resolved_model=self._resolved_model,
         )
         started = time.perf_counter()
-        result = await agent.prompt(text)
+        result = await agent.prompt(expanded_text)
         elapsed_ms = int((time.perf_counter() - started) * 1000)
         if self.session.id == target_session_id:
             self._model_calls += 1
             self._total_duration_ms += elapsed_ms
 
         new_messages = list(getattr(result, "messages", None) or [])
+        if expanded_kind is not None and expanded_text != text:
+            # Persist only the raw `/skill:...` or `/<prompt>` command in the ledger & indexes;
+            # `_transform_context` re-expands it before model calls (including after --resume or reload).
+            for idx, msg in enumerate(new_messages):
+                if isinstance(msg, UserMessage) and msg.content == expanded_text:
+                    new_messages[idx] = replace(msg, content=text)
+                    break
         if new_messages:
             persisted = self.store.append_messages(
-                target_session_id, new_messages, source_binding_ids=self.harness.source_binding_ids
+                target_session_id, new_messages,
+                source_binding_ids=self.harness.source_binding_ids,
+                enqueue_memory_distill=True,
             )
             if persisted:
-                job = self.store.enqueue_memory_job(
-                    target_session_id, [r.id for r in persisted]
-                )
                 try:
                     self.background_queue.enqueue(
-                        {"kind": "memory_distill", "job_id": job.id, "session_id": target_session_id}
+                        {"kind": "memory_distill", "session_id": target_session_id}
                     )
                 except QueueFullError:
-                    # Durable memory_jobs row remains pending in SQLite for later drain/resume
-                    logger.debug("Background queue full; memory job %s remains durable in SQLite", job.id)
+                    logger.debug("Background queue full; memory job remains durable in SQLite")
                 self._schedule_background_distill()
             if self.session.id == target_session_id:
                 self._window_message_ids.extend(r.id for r in persisted)
@@ -991,9 +1121,20 @@ class AgentRuntime:
         if not clean or clean == "mock" or clean == self._resolved_model:
             return
         self._resolved_model = clean
-        if self.config.active is not None:
-            self.config.active.resolved_model = clean
-            save_config(self.config, self.paths)
+        active = self.config.active
+        active_name = self.config.active_profile
+        if active is not None and active_name:
+            identity = self._catalog_key(active)
+            active.resolved_model = clean
+
+            def update_identity(config: AppConfig) -> bool:
+                current = config.profiles.get(active_name)
+                if current is None or self._catalog_key(current) != identity or current.resolved_model == clean:
+                    return False
+                current.resolved_model = clean
+                return True
+
+            update_config(self.paths, update_identity)
         sid = target_session_id or (self.session.id if self._session_persisted else "")
         if sid:
             self.store.update_session_resolved_model(sid, clean)
@@ -1050,9 +1191,9 @@ class AgentRuntime:
         }
 
     def abort(self) -> None:
-        if self._catalog_task is not None and not self._catalog_task.done():
-            self._catalog_aborted = True
-            self._catalog_task.cancel()
+        if self._preflight_task is not None:
+            self._preflight_aborted = True
+            self._preflight_task.cancel()
         if self._agent is not None:
             self._agent.abort()
 
