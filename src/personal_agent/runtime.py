@@ -1258,3 +1258,4 @@ class AgentRuntime:
                     pass
         await self.extensions.aclose_all(grace_timeout=self.timeouts.shutdown_grace_timeout)
         await self._close_agent_and_provider()
+        self.undo_stack.clear()
