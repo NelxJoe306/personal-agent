@@ -64,7 +64,9 @@ from .storage import (
     SessionRecord,
     TaskCheckpointRecord,
 )
-from .tools import create_coding_tools
+from .tools import UndoEntry, WorkspaceUndoStack, create_coding_tools
+
+ToolRole = Literal["interactive", "coding_worker", "verifier"]
 
 logger = logging.getLogger(__name__)
 
@@ -158,6 +160,8 @@ class AgentRuntime:
         self.timeouts: RuntimeTimeouts = self.config.timeouts
         self.store = SQLiteSessionStore(self.paths.database_path, workspace=self.cwd)
         self.blobs = LocalBlobStore(self.paths.blobs_dir)
+        self.undo_stack = WorkspaceUndoStack(self.cwd, self.blobs)
+        self.tool_role: ToolRole | None = None
         self.harness = ContextHarness(
             store=self.store,
             blobs=self.blobs,
@@ -469,24 +473,48 @@ class AgentRuntime:
             api_key=target.api_key,
         )
 
-    def _assemble_builtin_tools(self) -> list[Any]:
-        return [
-            *(
+    @property
+    def effective_tool_role(self) -> ToolRole:
+        if self.tool_role is not None:
+            return self.tool_role
+        return "verifier" if self.permissions.mode == "plan" else "interactive"
+
+    def _assemble_builtin_tools(self, *, role: ToolRole | None = None) -> list[Any]:
+        active_role = role or self.effective_tool_role
+        coding = create_coding_tools(
+            self.cwd,
+            private_dir=self.paths.home,
+            permission_gate=self.permissions,
+            undo_stack=self.undo_stack,
+        )
+        if active_role == "verifier":
+            readonly_coding = [t for t in coding if getattr(t, "permission_tier", "") == "read-only"]
+            readonly_harness = [
                 t
-                for t in create_coding_tools(
-                    self.cwd,
-                    private_dir=self.paths.home,
-                    permission_gate=self.permissions,
-                )
-                if self.allow_shell or t.name != "bash"
-            ),
+                for t in self.harness.create_harness_tools(permission_gate=self.permissions)
+                if getattr(t, "permission_tier", "") == "read-only"
+            ]
+            return [
+                *readonly_coding,
+                *readonly_harness,
+                self.skills_ext.create_skill_tool(permission_gate=self.permissions),
+                self._create_plan_tool(),
+            ]
+        if active_role == "coding_worker":
+            return [t for t in coding if self.allow_shell or t.name != "bash"]
+        return [
+            *(t for t in coding if self.allow_shell or t.name != "bash"),
             *self.harness.create_harness_tools(permission_gate=self.permissions),
             self.skills_ext.create_skill_tool(permission_gate=self.permissions),
             self._create_plan_tool(),
         ]
 
-    def _assemble_tools(self) -> list[Any]:
-        return [*self._assemble_builtin_tools(), *self.mcp_ext.tools]
+    def _assemble_tools(self, *, role: ToolRole | None = None) -> list[Any]:
+        active_role = role or self.effective_tool_role
+        builtin = self._assemble_builtin_tools(role=active_role)
+        if active_role in {"verifier", "coding_worker"}:
+            return builtin
+        return [*builtin, *self.mcp_ext.tools]
 
     def _rebuild_agent_tools(self) -> None:
         self._tools = self._assemble_tools()
@@ -526,8 +554,14 @@ class AgentRuntime:
 
     def set_permission_mode(self, mode: str) -> PermissionMode:
         validated = validate_permission_mode(mode)
+        changed = self.permissions.mode != validated
         self.permissions.mode = validated
+        if changed:
+            self._rebuild_agent_tools()
         return validated
+
+    def undo_last_edit(self) -> UndoEntry:
+        return self.undo_stack.undo_last()
 
     def subscribe_plan(self, listener: Callable[[list[PlanItem]], Any]) -> None:
         self._plan_listeners.append(listener)
@@ -727,6 +761,7 @@ class AgentRuntime:
         self._total_duration_ms = 0
         self._window_message_ids = []
         self.permissions.session_allows.clear()
+        self.undo_stack.clear()
         self.set_active_task("")
         self._clear_plan()
         self.harness.active_session_id = self.session.id
@@ -754,6 +789,7 @@ class AgentRuntime:
             r.id for r in self.store.list_ledger_records(record.id, limit=100_000)
         ]
         self.permissions.session_allows.clear()
+        self.undo_stack.clear()
         self.set_active_task("")
         self._clear_plan()
         self.harness.active_session_id = record.id

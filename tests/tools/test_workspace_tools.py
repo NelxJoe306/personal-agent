@@ -16,7 +16,7 @@ from personal_agent.tools import create_coding_tools
 @pytest.mark.asyncio
 async def test_coding_tools_workspace_sandbox(tmp_path: Path) -> None:
     tools = create_coding_tools(tmp_path)
-    assert {t.name for t in tools} == {"read", "write", "edit", "bash"}
+    assert {t.name for t in tools} == {"read", "glob", "grep", "write", "edit", "bash"}
 
     async with Agent(provider=ScriptedProvider([]), tools=tools) as agent:
         res_write = await agent.execute_tools(

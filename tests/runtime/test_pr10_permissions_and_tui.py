@@ -194,7 +194,8 @@ async def test_pr10_review_blockers_compound_deny_no_project_allow_exact_session
     exact_gate = PermissionGate(mode="default", approval_handler=approve_session)
     await exact_gate.authorize("bash", "shell-exec", {"command": "git status"})
     assert exact_gate.evaluate("bash", "shell-exec", {"command": "git status"})[0] == "allow"
-    assert exact_gate.evaluate("bash", "shell-exec", {"command": "git push --force origin main"})[0] == "ask"
+    assert exact_gate.evaluate("bash", "shell-exec", {"command": "git push origin main"})[0] == "ask"
+    assert exact_gate.evaluate("bash", "shell-exec", {"command": "git push --force origin main"})[0] == "deny"
     await exact_gate.authorize("bash", "shell-exec", {"command": "echo hi; ls"})
     assert seen_keys[-1] == ""  # Compound command disables [A]
     assert exact_gate.evaluate("bash", "shell-exec", {"command": "echo hi; ls"})[0] == "ask"

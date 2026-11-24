@@ -528,6 +528,19 @@ def create_default_command_registry() -> CommandRegistry:
             lines.append(f"  [#ff4f4f]![/] {escape_markup(diag)}")
         return CommandResult(output="\n".join(lines))
 
+    async def _undo(runtime: AgentRuntime, _args: str) -> CommandResult:
+        try:
+            entry = await asyncio.to_thread(runtime.undo_last_edit)
+        except Exception as exc:
+            return CommandResult(output=escape_markup(str(exc)), is_error=True)
+        verb = "已恢复" if entry.existed else "已删除新建文件"
+        return CommandResult(
+            output=(
+                f"{verb} [#a7f3f0]{escape_markup(entry.rel_path)}[/] "
+                f"[#667085]（回滚 {escape_markup(entry.tool_name)}，剩余可撤销 {runtime.undo_stack.depth} 步）[/]"
+            )
+        )
+
     async def _clear(runtime: AgentRuntime, _args: str) -> CommandResult:
         record = await runtime.new_session()
         return CommandResult(
@@ -566,6 +579,7 @@ def create_default_command_registry() -> CommandRegistry:
     registry.register(SlashCommand("search", "/search <query>", "通过 FTS5 + 向量 + 联想图三路召回历史账本", _search))
     registry.register(SlashCommand("topics", "/topics [distill|<topic>]", "查看或触发后台提炼 topics/ 语义事实", _topics))
     registry.register(SlashCommand("mode", "/mode [default|strict|plan]", "查看或切换工具权限模式", _mode))
+    registry.register(SlashCommand("undo", "/undo", "回滚当前会话最近一次 write/edit 文件修改", _undo))
     registry.register(SlashCommand("audit", "/audit [limit]", "查看最近工具调用权限审计日志", _audit))
     registry.register(SlashCommand("health", "/health", "查看 Runtime 超时、有界队列、故障转移与扩展状态", _health))
     registry.register(SlashCommand("clear", "/clear", "清空当前对话并开启新会话", _clear))
