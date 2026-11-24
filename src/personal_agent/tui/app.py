@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import time
 from typing import Any
 
 from pi_python import AssistantMessage, Event, Message, TextContent, ToolResultMessage, UserMessage
@@ -9,7 +10,8 @@ from textual import events, work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
-from textual.widgets import Input, Markdown, Static
+from textual.timer import Timer
+from textual.widgets import Collapsible, Input, Markdown, Static
 
 from ..commands import CommandRegistry, create_default_command_registry
 from ..config import ModelProfile, ThinkingLevel
@@ -18,10 +20,14 @@ from .pickers import ModelPickerModal, ResumeSessionModal
 from .setup_modal import SetupModal
 
 
+_SPINNER_FRAMES = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
+
+
 class PersonalAgentApp(App[None]):
     TITLE = "Personal Agent"
     BINDINGS = [
         Binding("f2", "open_setup", "Setup"),
+        Binding("ctrl+t", "toggle_thinking", "Thinking"),
         Binding("ctrl+l", "clear_chat", "Clear"),
         Binding("escape", "abort_run", "Abort"),
         Binding("ctrl+c", "quit_or_abort", "Quit"),
@@ -87,6 +93,13 @@ class PersonalAgentApp(App[None]):
         border-left: thick #6ea6a0;
         color: #d8dee9;
     }
+    .msg-assistant-stream {
+        margin: 1 0 0 0;
+        padding: 0 2;
+        background: #000000;
+        border-left: thick #6ea6a0;
+        color: #d8dee9;
+    }
     .msg-assistant MarkdownH1, .msg-assistant MarkdownH2, .msg-assistant MarkdownH3 {
         color: #a7f3f0;
     }
@@ -94,6 +107,34 @@ class PersonalAgentApp(App[None]):
         background: #161b21;
         border: none;
         padding: 1 2;
+    }
+
+    .thinking-box {
+        margin: 1 0 0 0;
+        padding: 0 1;
+        background: #080b0f;
+        border-left: thick #4c566a;
+        color: #7b8698;
+    }
+    .thinking-box CollapsibleTitle {
+        color: #8892a4;
+        padding: 0 1;
+    }
+    .thinking-content {
+        padding: 0 2 1 2;
+        color: #7b8698;
+        text-style: italic;
+    }
+
+    #activity-bar {
+        display: none;
+        height: 1;
+        padding: 0 2;
+        background: #000000;
+        color: #a7f3f0;
+    }
+    #activity-bar.visible {
+        display: block;
     }
 
     .msg-tool {
@@ -180,7 +221,18 @@ class PersonalAgentApp(App[None]):
         self.commands = commands or create_default_command_registry()
         self._busy = False
         self._stream_buffer = ""
-        self._active_md: Markdown | None = None
+        self._stream_dirty = False
+        self._active_stream_widget: Static | None = None
+        self._thinking_buffer = ""
+        self._thinking_dirty = False
+        self._thinking_started_at: float | None = None
+        self._active_thinking_box: Collapsible | None = None
+        self._active_thinking_body: Static | None = None
+        self._last_thinking_box: Collapsible | None = None
+        self._activity_phase = "Working"
+        self._activity_started_at: float | None = None
+        self._spinner_index = 0
+        self._spinner_timer: Timer | None = None
         self.runtime.subscribe(self._on_agent_event)
 
     def compose(self) -> ComposeResult:
@@ -190,10 +242,11 @@ class PersonalAgentApp(App[None]):
         yield VerticalScroll(id="transcript")
         with Vertical(id="composer-wrap"):
             yield Static("", id="slash-suggestions")
-            yield Input(placeholder="› 输入消息，或输入 / 查看全部命令（F2 配置模型）...", id="composer")
+            yield Static("", id="activity-bar")
+            yield Input(placeholder="› 输入消息，或输入 / 查看全部命令（F2 配置 · Ctrl+T 折叠思考）...", id="composer")
             with Horizontal(id="status-bar"):
                 yield Static("", id="status-left")
-                yield Static("F2 setup · /model · /resume · Esc stop", id="status-right")
+                yield Static("F2 setup · Ctrl+T thinking · /model · Esc stop", id="status-right")
 
     async def on_mount(self) -> None:
         self._refresh_chrome("ready")
@@ -244,11 +297,102 @@ class PersonalAgentApp(App[None]):
         self._transcript().mount(Static(Text(text), classes="msg-user"))
         self._scroll_bottom()
 
-    def _ensure_assistant_markdown(self) -> Markdown:
-        if self._active_md is None:
-            self._active_md = Markdown("", classes="msg-assistant")
-            self._transcript().mount(self._active_md)
-        return self._active_md
+    def _ensure_stream_widget(self) -> Static:
+        if self._active_stream_widget is None:
+            self._active_stream_widget = Static(Text(""), classes="msg-assistant-stream")
+            self._transcript().mount(self._active_stream_widget)
+        return self._active_stream_widget
+
+    def _ensure_thinking_box(self) -> tuple[Collapsible, Static]:
+        if self._active_thinking_box is None or self._active_thinking_body is None:
+            self._thinking_started_at = time.monotonic()
+            body = Static(Text(""), classes="thinking-content")
+            box = Collapsible(body, title="✦ Thinking...", collapsed=False, classes="thinking-box")
+            self._transcript().mount(box)
+            self._active_thinking_box = box
+            self._active_thinking_body = body
+            self._last_thinking_box = box
+        return self._active_thinking_box, self._active_thinking_body
+
+    def _finalize_thinking_box(self) -> None:
+        if self._active_thinking_box is None or self._active_thinking_body is None:
+            return
+        if self._thinking_buffer:
+            self._active_thinking_body.update(Text(self._thinking_buffer))
+        elapsed = (
+            max(0.1, time.monotonic() - self._thinking_started_at)
+            if self._thinking_started_at is not None
+            else 0.1
+        )
+        self._active_thinking_box.title = f"Thought for {elapsed:.1f}s (click or Ctrl+T to toggle)"
+        self._active_thinking_box.collapsed = True
+        self._active_thinking_box = None
+        self._active_thinking_body = None
+        self._thinking_buffer = ""
+        self._thinking_dirty = False
+        self._thinking_started_at = None
+
+    def _finalize_stream_markdown(self) -> None:
+        text = self._stream_buffer
+        widget = self._active_stream_widget
+        self._active_stream_widget = None
+        self._stream_buffer = ""
+        self._stream_dirty = False
+        if widget is not None:
+            widget.remove()
+        if text.strip():
+            self._transcript().mount(Markdown(text, classes="msg-assistant"))
+            self._scroll_bottom()
+
+    def _start_activity(self, phase: str) -> None:
+        self._activity_phase = phase
+        if self._activity_started_at is None:
+            self._activity_started_at = time.monotonic()
+        bar = self.query_one("#activity-bar", Static)
+        bar.add_class("visible")
+        self._render_activity_bar()
+        if self._spinner_timer is None:
+            self._spinner_timer = self.set_interval(0.09, self._tick_activity)
+
+    def _stop_activity(self) -> None:
+        if self._spinner_timer is not None:
+            self._spinner_timer.stop()
+            self._spinner_timer = None
+        self._activity_started_at = None
+        bar = self.query_one("#activity-bar", Static)
+        bar.remove_class("visible")
+        bar.update("")
+
+    def _render_activity_bar(self) -> None:
+        frame = _SPINNER_FRAMES[self._spinner_index % len(_SPINNER_FRAMES)]
+        elapsed = (
+            time.monotonic() - self._activity_started_at
+            if self._activity_started_at is not None
+            else 0.0
+        )
+        bar = self.query_one("#activity-bar", Static)
+        bar.update(
+            f"[#a7f3f0]{frame}[/] [#d8dee9]{self._activity_phase}...[/] [#667085]({elapsed:.1f}s · Esc to stop)[/]"
+        )
+
+    def _tick_activity(self) -> None:
+        self._spinner_index = (self._spinner_index + 1) % len(_SPINNER_FRAMES)
+        if self._busy:
+            self._render_activity_bar()
+        if self._thinking_dirty and self._active_thinking_body is not None:
+            self._active_thinking_body.update(Text(self._thinking_buffer))
+            self._thinking_dirty = False
+            self._scroll_bottom()
+        if self._stream_dirty and self._active_stream_widget is not None:
+            self._active_stream_widget.update(Text(self._stream_buffer))
+            self._stream_dirty = False
+            self._scroll_bottom()
+
+    def action_toggle_thinking(self) -> None:
+        boxes = list(self._transcript().query(".thinking-box"))
+        target = self._active_thinking_box or self._last_thinking_box or (boxes[-1] if boxes else None)
+        if isinstance(target, Collapsible):
+            target.collapsed = not target.collapsed
 
     def _render_messages(self, messages: list[Message]) -> None:
         for msg in messages:
@@ -257,6 +401,16 @@ class PersonalAgentApp(App[None]):
                 if text:
                     self._append_user(text)
             elif isinstance(msg, AssistantMessage):
+                thinking_text = _thinking_text(msg)
+                if thinking_text:
+                    box = Collapsible(
+                        Static(Text(thinking_text), classes="thinking-content"),
+                        title="Thought (click or Ctrl+T to toggle)",
+                        collapsed=True,
+                        classes="thinking-box",
+                    )
+                    self._transcript().mount(box)
+                    self._last_thinking_box = box
                 text = _message_text(msg)
                 if text:
                     self._transcript().mount(Markdown(text, classes="msg-assistant"))
@@ -264,7 +418,8 @@ class PersonalAgentApp(App[None]):
                 preview = _message_text(msg)
                 if len(preview) > 140:
                     preview = preview[:140] + "…"
-                self._append_system(f"[#9cffb1]✔[/] [#667085]{msg.tool_name}[/]  {preview or '(empty)'}", classes="msg-tool")
+                tool_label = getattr(msg, "name", None) or getattr(msg, "tool_name", "tool")
+                self._append_system(f"[#9cffb1]✔[/] [#667085]{tool_label}[/]  {preview or '(empty)'}", classes="msg-tool")
         self._scroll_bottom()
 
     def on_input_changed(self, event: Input.Changed) -> None:
@@ -301,14 +456,23 @@ class PersonalAgentApp(App[None]):
         if event.type == "message_update":
             delta_type = event.data.get("delta_type")
             delta = event.data.get("delta", "")
-            if delta_type == "text_delta" and delta:
-                self._stream_buffer += str(delta)
-                md = self._ensure_assistant_markdown()
-                md.update(self._stream_buffer)
-                self._scroll_bottom()
-            elif delta_type == "thinking_delta":
+            if delta_type == "thinking_delta" and delta:
+                self._ensure_thinking_box()
+                self._thinking_buffer += str(delta)
+                self._thinking_dirty = True
+                self._activity_phase = "Thinking"
                 self._refresh_chrome("thinking...")
+            elif delta_type == "text_delta" and delta:
+                if self._active_thinking_box is not None:
+                    self._finalize_thinking_box()
+                self._ensure_stream_widget()
+                self._stream_buffer += str(delta)
+                self._stream_dirty = True
+                self._activity_phase = "Responding"
+                self._refresh_chrome("streaming...")
         elif event.type == "tool_execution_start":
+            self._finalize_thinking_box()
+            self._finalize_stream_markdown()
             name = event.data.get("tool_name") or event.data.get("name") or "tool"
             args = event.data.get("args")
             args_preview = ""
@@ -316,6 +480,7 @@ class PersonalAgentApp(App[None]):
                 raw = json.dumps(args, ensure_ascii=False)
                 args_preview = f"  [#667085]{raw[:100]}{'…' if len(raw) > 100 else ''}[/]"
             self._append_system(f"[#a7f3f0]▶[/] [bold]{name}[/]{args_preview}", classes="msg-tool")
+            self._activity_phase = f"Running {name}"
             self._refresh_chrome(f"tool: {name}")
         elif event.type == "tool_execution_end":
             result = event.data.get("result") or {}
@@ -328,11 +493,13 @@ class PersonalAgentApp(App[None]):
             is_err = bool(event.data.get("is_error") or result.get("is_error"))
             icon = "[#ff4f4f]✖[/]" if is_err else "[#9cffb1]✔[/]"
             self._append_system(f"{icon} [#667085]{event.call_id}[/]  {preview or '(empty)'}", classes="msg-tool")
-            self._active_md = None
-            self._stream_buffer = ""
+            self._activity_phase = "Thinking"
             self._refresh_chrome("streaming...")
 
     async def on_input_submitted(self, event: Input.Submitted) -> None:
+        # Defense-in-depth: ignore submissions from any modal or non-composer Input widget
+        if event.input.id != "composer":
+            return
         text = event.value.strip()
         event.input.value = ""
         self.query_one("#slash-suggestions", Static).remove_class("visible")
@@ -392,24 +559,47 @@ class PersonalAgentApp(App[None]):
     async def _run_prompt(self, text: str) -> None:
         self._busy = True
         self._stream_buffer = ""
-        self._active_md = None
-        self._refresh_chrome("streaming...")
+        self._stream_dirty = False
+        self._active_stream_widget = None
+        self._thinking_buffer = ""
+        self._thinking_dirty = False
+        self._active_thinking_box = None
+        self._active_thinking_body = None
+        self._start_activity("Thinking")
+        self._refresh_chrome("working...")
         try:
+            prev_thinking_box = self._last_thinking_box
             result = await self.runtime.prompt(text)
+            had_streamed_thinking = (
+                self._active_thinking_box is not None or self._last_thinking_box is not prev_thinking_box
+            )
+            self._finalize_thinking_box()
+            final_thinking = _extract_final_thinking(result)
+            if final_thinking and not had_streamed_thinking:
+                box = Collapsible(
+                    Static(Text(final_thinking), classes="thinking-content"),
+                    title="Thought (click or Ctrl+T to toggle)",
+                    collapsed=True,
+                    classes="thinking-box",
+                )
+                self._transcript().mount(box)
+                self._last_thinking_box = box
             final_text = _extract_final_text(result)
-            if final_text and not self._stream_buffer:
-                md = self._ensure_assistant_markdown()
-                md.update(final_text)
+            if self._active_stream_widget is not None or self._stream_buffer:
+                self._finalize_stream_markdown()
+            elif final_text:
+                self._transcript().mount(Markdown(final_text, classes="msg-assistant"))
                 self._scroll_bottom()
             if result.status != "completed":
                 err_detail = "; ".join(str(e) for e in (result.errors or [])) or result.status
                 self._append_system(f"运行结束（{result.status}）：{err_detail}", classes="msg-error")
         except Exception as exc:
+            self._finalize_thinking_box()
+            self._finalize_stream_markdown()
             self._append_system(f"错误：{exc}", classes="msg-error")
         finally:
             self._busy = False
-            self._active_md = None
-            self._stream_buffer = ""
+            self._stop_activity()
             self._refresh_chrome("ready")
 
     def action_open_setup(self) -> None:
@@ -512,6 +702,18 @@ class PersonalAgentApp(App[None]):
             self.exit()
 
 
+def _thinking_text(msg: Any) -> str:
+    content = getattr(msg, "content", None)
+    if isinstance(content, list):
+        parts = [
+            getattr(b, "thinking", "")
+            for b in content
+            if isinstance(getattr(b, "thinking", None), str) and getattr(b, "thinking", "").strip()
+        ]
+        return "\n".join(parts).strip()
+    return ""
+
+
 def _message_text(msg: Any) -> str:
     content = getattr(msg, "content", None)
     if isinstance(content, str):
@@ -519,6 +721,14 @@ def _message_text(msg: Any) -> str:
     if isinstance(content, list):
         parts = [b.text for b in content if isinstance(b, TextContent) and b.text]
         return "".join(parts).strip()
+    return ""
+
+
+def _extract_final_thinking(result: Any) -> str:
+    messages = getattr(result, "messages", None) or []
+    for msg in reversed(messages):
+        if isinstance(msg, AssistantMessage):
+            return _thinking_text(msg)
     return ""
 
 

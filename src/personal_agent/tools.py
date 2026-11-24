@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from pathlib import Path
 from typing import Any
 
@@ -8,6 +9,22 @@ from pi_python import tool
 
 MAX_READ_CHARS = 32_000
 MAX_BASH_CHARS = 24_000
+
+_DANGEROUS_SHELL_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\brm\s+-[a-z]*r[a-z]*f[a-z]*\s+(?:/(?:\s|$|\*)|~(?:\s|$))", re.IGNORECASE),
+    re.compile(r"\b(?:del|erase|rd|rmdir)\s+/[sqf\s]+(?:[a-z]:\\|/)", re.IGNORECASE),
+    re.compile(r"\bremove-item\b[^\n]*-recurse[^\n]*-force[^\n]*(?:[a-z]:\\|/)", re.IGNORECASE),
+    re.compile(r"\b(?:mkfs(?:\.[a-z0-9]+)?|format\s+[a-z]:|diskpart|shutdown\s+-[hrsf]|reboot)\b", re.IGNORECASE),
+    re.compile(r":\(\)\s*\{\s*:\|:\s*&\s*\}\s*;:"),
+)
+
+
+def _guard_shell_command(command: str) -> None:
+    for pattern in _DANGEROUS_SHELL_PATTERNS:
+        if pattern.search(command):
+            raise PermissionError(
+                f"Blocked high-risk destructive shell command: {command!r}"
+            )
 
 
 def _resolve_in_workspace(cwd: Path, raw_path: str) -> Path:
@@ -75,7 +92,8 @@ def create_coding_tools(cwd: Path) -> list[Any]:
 
     @tool
     async def bash(command: str, timeout_seconds: int = 60) -> str:
-        """Run a shell command in the workspace root and return exit code plus combined output."""
+        """Run a shell command in the workspace root (inherits local user env; destructive system commands blocked)."""
+        _guard_shell_command(command)
         proc = await asyncio.create_subprocess_shell(
             command,
             cwd=str(workspace),
@@ -89,8 +107,17 @@ def create_coding_tools(cwd: Path) -> list[Any]:
             proc.kill()
             await proc.wait()
             return f"exit_code=timeout ({timeout_seconds}s)"
+        except asyncio.CancelledError:
+            proc.kill()
+            await proc.wait()
+            raise
         output = raw_out.decode("utf-8", errors="replace").strip()
         body = _truncate(output, MAX_BASH_CHARS, tail=True) if output else "(no output)"
         return f"exit_code={proc.returncode}\n{body}"
+
+    setattr(read, "permission_tier", "read-only")
+    setattr(write, "permission_tier", "workspace-write")
+    setattr(edit, "permission_tier", "workspace-write")
+    setattr(bash, "permission_tier", "shell-exec")
 
     return [read, write, edit, bash]

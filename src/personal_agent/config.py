@@ -365,6 +365,7 @@ def build_provider_and_model(profile: ModelProfile) -> tuple[Any, Any]:
             model_id,
             context_window=max(4096, profile.context_window),
             max_tokens=max(256, profile.max_tokens),
+            reasoning=validate_thinking_level(profile.thinking_level) != "off",
         )
         return provider, model
 

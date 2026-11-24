@@ -1091,20 +1091,35 @@ class SQLiteSessionStore:
     def _redact_revoked_ledger_entries(
         self, conn: sqlite3.Connection, bindings: Sequence[FileBindingRecord]
     ) -> int:
-        """Delete FTS5 rows and redact ledger message payloads that embed revoked file contents."""
+        """Delete FTS5 rows and redact tool_result ledger payloads in scope without corrupting ToolCall blocks."""
         redacted_count = 0
         for binding in bindings:
             notice = (
                 f"[REDACTED: attached file '{binding.filename}' "
                 f"({binding.id} / {binding.artifact_id}) was revoked]"
             )
+            # Restrict redaction to the binding's session (and any sessions sharing its non-empty task_id)
+            if binding.task_id:
+                scoped_sessions = [
+                    str(r["session_id"])
+                    for r in conn.execute(
+                        "SELECT DISTINCT session_id FROM file_bindings WHERE task_id = ? UNION SELECT ?;",
+                        (binding.task_id, binding.session_id),
+                    ).fetchall()
+                ]
+            else:
+                scoped_sessions = [binding.session_id]
+            sess_placeholders = ",".join("?" for _ in scoped_sessions)
+
             matching = conn.execute(
-                """
-                SELECT id, payload_json
+                f"""
+                SELECT id, role, payload_json
                 FROM ledger_messages
-                WHERE payload_json LIKE ? OR payload_json LIKE ?;
+                WHERE session_id IN ({sess_placeholders})
+                  AND role = 'tool_result'
+                  AND (payload_json LIKE ? OR payload_json LIKE ?);
                 """,
-                (f"%{binding.id}%", f"%{binding.artifact_id}%"),
+                (*scoped_sessions, f"%{binding.id}%", f"%{binding.artifact_id}%"),
             ).fetchall()
             for row in matching:
                 mid = str(row["id"])

@@ -18,6 +18,7 @@ from pi_python import (
 from ..runtime_ext import ExtensionHealth
 from ..storage.blobs import LocalBlobStore
 from ..storage.sqlite import (
+    CheckpointItem,
     FileBindingRecord,
     FtsHit,
     SQLiteSessionStore,
@@ -486,4 +487,37 @@ class ContextHarness:
             """Read an active attached file in the current session/task by binding_id, artifact_id, or filename. Revoked files are rejected."""
             return harness.read_bound_file(ref, max_chars=max(100, min(max_chars, 32_000)))
 
-        return [search_ledger, fetch_messages, read_attached_file]
+        @tool
+        def remember_preference(preference: str) -> str:
+            """Persist a durable user preference into ~/.personal-agent/MEMORY.md for future sessions."""
+            bullet = harness.memory.add_preference(preference)
+            return f"Saved permanent preference to MEMORY.md: {bullet}"
+
+        @tool
+        def save_checkpoint(
+            task_id: str,
+            goal: str,
+            confirmed_progress: list[str] | None = None,
+            next_steps: list[str] | None = None,
+        ) -> str:
+            """Save a versioned cross-session task checkpoint in SQLite and bind it as the active task."""
+            sid = harness.active_session_id or "detached"
+            progress_items = [CheckpointItem(text=p.strip()) for p in (confirmed_progress or []) if p.strip()]
+            next_items = [CheckpointItem(text=n.strip()) for n in (next_steps or []) if n.strip()]
+            cp = harness.store.save_task_checkpoint(
+                task_id=task_id,
+                session_id=sid,
+                goal=goal,
+                confirmed_progress=progress_items,
+                next_steps=next_items,
+            )
+            harness.active_task_id = cp.task_id
+            return f"Saved checkpoint {cp.task_id} v{cp.version}: {cp.goal}"
+
+        setattr(search_ledger, "permission_tier", "read-only")
+        setattr(fetch_messages, "permission_tier", "read-only")
+        setattr(read_attached_file, "permission_tier", "read-only")
+        setattr(remember_preference, "permission_tier", "memory-write")
+        setattr(save_checkpoint, "permission_tier", "memory-write")
+
+        return [search_ledger, fetch_messages, read_attached_file, remember_preference, save_checkpoint]

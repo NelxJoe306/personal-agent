@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import time
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, replace
@@ -10,6 +11,7 @@ import httpx
 from pi_python import CancelToken, ModelEvent, ModelInfo, ModelRequest
 
 RETRYABLE_STATUS_CODES = {408, 429, 500, 502, 503, 504}
+_RETRYABLE_STATUS_RE = re.compile(r"\b(?:408|429|500|502|503|504)\b")
 _RETRYABLE_ERROR_PHRASES = (
     "rate limit",
     "rate_limit",
@@ -18,7 +20,22 @@ _RETRYABLE_ERROR_PHRASES = (
     "quota exceeded",
     "service unavailable",
     "overloaded",
+    "bad gateway",
+    "gateway timeout",
+    "timed out",
+    "connection reset",
+    "connection refused",
 )
+
+
+def is_failover_error_text(text: str) -> bool:
+    """Check whether a provider error message indicates a transient retryable failure."""
+    msg = (text or "").lower()
+    if not msg:
+        return False
+    if _RETRYABLE_STATUS_RE.search(msg):
+        return True
+    return any(phrase in msg for phrase in _RETRYABLE_ERROR_PHRASES)
 
 
 def is_failover_error(exc: BaseException) -> bool:
@@ -131,6 +148,7 @@ class FailoverProvider:
                 model_info=model_info,
             )
             emitted_any = False
+            failed_over_event = False
             stream_iter = target.provider.stream(target_req, cancel).__aiter__()
             try:
                 while True:
@@ -141,8 +159,28 @@ class FailoverProvider:
                             event = await anext(stream_iter)
                     except StopAsyncIteration:
                         break
+                    if event.type == "error":
+                        reason = str(getattr(event, "reason", "") or "")
+                        err_msg = str(
+                            getattr(getattr(event, "message", None), "error", None)
+                            or getattr(event, "error", None)
+                            or reason
+                        )
+                        retryable = reason != "aborted" and is_failover_error_text(err_msg)
+                        if retryable:
+                            target.failure_count += 1
+                            target.last_error = err_msg or "ProviderErrorEvent"
+                            target.cooldown_until = self._clock() + self.cooldown_seconds
+                        if not emitted_any and retryable and idx < len(candidates) - 1:
+                            self.failover_count += 1
+                            failed_over_event = True
+                            break
+                        yield event
+                        return
                     emitted_any = True
                     yield event
+                if failed_over_event:
+                    continue
                 target.cooldown_until = 0.0
                 target.last_error = ""
                 self.last_served_target = target.name

@@ -186,6 +186,9 @@ class SetupModal(ModalScreen[tuple[str, ModelProfile] | None]):
             base_input.value = detect_magpie_base_url() if kind == "magpie" else str(defaults["base_url"])
         if model_input.value.strip() in known_models:
             model_input.value = str(defaults["model"])
+        # Clear API key when switching to a different provider so secrets never leak to another endpoint
+        if kind != self._current.provider:
+            self.query_one("#apikey-input", Input).value = ""
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         if event.button.id == "cancel-btn":
@@ -224,7 +227,8 @@ class SetupModal(ModalScreen[tuple[str, ModelProfile] | None]):
         select.add_class("visible")
         error_box.update(f"[#9cffb1]✔ 已从 API 获取 {len(models)} 个模型，请在下方下拉框选择。[/]")
 
-    def on_input_submitted(self, _event: Input.Submitted) -> None:
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        event.stop()
         self._submit()
 
     def action_cancel(self) -> None:
@@ -262,5 +266,7 @@ class SetupModal(ModalScreen[tuple[str, ModelProfile] | None]):
             context_window=self._current.context_window,
             max_tokens=self._current.max_tokens,
             resolved_model=self._current.resolved_model if same_endpoint else "",
+            fallback_profiles=list(self._current.fallback_profiles),
+            cooldown_seconds=self._current.cooldown_seconds,
         )
         self.dismiss((name or provider_val, profile))
