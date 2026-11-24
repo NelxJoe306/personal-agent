@@ -140,16 +140,22 @@ def _is_question_sentence(sentence: str) -> bool:
     return bool(_QUESTION_PREFIX_RE.search(s))
 
 
+_SKILL_BLOCK_RE = re.compile(r"<skill\b[^>]*>.*?</skill>", re.IGNORECASE | re.DOTALL)
+
+
 def extract_candidate_facts(text: str) -> list[tuple[str, str]]:
-    """Deterministically screen committed user turn text for reusable environment/project facts (redacted, no questions)."""
+    """Deterministically screen committed user turn text for reusable environment/project facts (redacted, no questions/skills)."""
     from ..permissions import redact_audit_text
 
     if not text or text.startswith("[REDACTED:"):
         return []
+    stripped_text = _SKILL_BLOCK_RE.sub(" ", text).strip()
+    if not stripped_text:
+        return []
     candidates: list[tuple[str, str]] = []
     seen: set[str] = set()
     # Keep sentence-ending punctuation so questions (? / ？) are detected and skipped
-    for raw_part in re.split(r"(?<=[。！？!?])|\n+", text):
+    for raw_part in re.split(r"(?<=[。！？!?])|\n+", stripped_text):
         clean = " ".join(raw_part.strip().split())
         if _is_question_sentence(clean):
             continue

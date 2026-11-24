@@ -326,14 +326,22 @@ class MCPManagerExtension:
             detail += f", errors={errors}"
         return ExtensionHealth(self.name, self.kind, errors == 0, detail)
 
-    async def aclose(self) -> None:
+    async def aclose(self, *, timeout: float = 3.0) -> None:
         task = self._owner_task
         queue = self._cmd_queue
         if task is not None and not task.done() and queue is not None:
             fut: asyncio.Future[None] = asyncio.get_running_loop().create_future()
             await queue.put(("close", fut))
-            await fut
-            await task
+            try:
+                await asyncio.wait_for(fut, timeout=timeout)
+                await asyncio.wait_for(task, timeout=timeout)
+            except asyncio.TimeoutError:
+                logger.warning("MCP manager close timed out after %.1fs; cancelling owner task", timeout)
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
         self._owner_task = None
         self._cmd_queue = None
         self.tools = []

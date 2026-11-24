@@ -37,22 +37,71 @@ _SAFE_READONLY_SHELL_RE: tuple[re.Pattern[str], ...] = (
     re.compile(r"^(?:pwd|whoami|date|uname(?:\s+-[a-z]+)?)$", re.IGNORECASE),
     re.compile(r"^(?:ls|dir)(?:\s+-[A-Za-z0-9]+)*(?:\s+[A-Za-z0-9_.\-/\\]+)?$", re.IGNORECASE),
     re.compile(r"^(?:which|where)\s+[A-Za-z0-9_.\-]+$", re.IGNORECASE),
-    re.compile(r"^git\s+(?:status|branch|log|diff|show|rev-parse)(?:\s+[^\n]*)?$", re.IGNORECASE),
+    re.compile(r"^git\s+(?:status|log|diff|show|rev-parse)(?:\s+[^\n]*)?$", re.IGNORECASE),
+    re.compile(r"^git\s+branch(?:\s+(?:--show-current|-a|--all|-r|--remotes|--list))*$", re.IGNORECASE),
     re.compile(r"^(?:python|python3|uv|node|npm|git)\s+--version$", re.IGNORECASE),
     re.compile(r"^coros-mcp\s+(?:login-status|list-tools)(?:\s+--issuer\s+https://[A-Za-z0-9.\-]+)?$", re.IGNORECASE),
 )
 
+_CONTROL_PLANE_WRITE_PREFIXES: tuple[str, ...] = (
+    "skills/",
+    "prompts/",
+    "mcp/",
+    ".personal-agent/",
+    ".git/hooks/",
+    ".github/workflows/",
+)
+_CONTROL_PLANE_WRITE_EXACT: frozenset[str] = frozenset({
+    "mcp.json",
+    ".mcp.json",
+    ".git/config",
+})
+
+
+def _is_protected_control_plane_path(raw_path: str) -> bool:
+    import posixpath
+
+    norm = posixpath.normpath(raw_path.strip().replace("\\", "/")).lower()
+    while norm.startswith("./"):
+        norm = norm[2:]
+    norm = norm.lstrip("/")
+    if not norm or norm == ".":
+        return False
+    if norm in _CONTROL_PLANE_WRITE_EXACT or norm.endswith("/skill.md") or norm == "skill.md":
+        return True
+    return any(norm.startswith(prefix) for prefix in _CONTROL_PLANE_WRITE_PREFIXES)
+
+
+def _has_unsafe_path_token(tokens: list[str]) -> bool:
+    for tok in tokens:
+        t = tok.strip("\"'")
+        lower = t.lower().replace("\\", "/")
+        if ".." in lower or lower.startswith(("/", "~")) or re.match(r"^[a-z]:", lower):
+            return True
+        if any(sens in lower for sens in (".ssh", ".aws", ".gnupg", ".personal-agent")):
+            return True
+    return False
+
 
 def _is_safe_readonly_shell(command: str) -> bool:
-    """Claude Code–style basic read-only shell allowlist (single command, no pipes/redirection/subshells)."""
+    """Claude Code–style basic read-only shell allowlist (single command, no pipes/redirection/subshells/escapes)."""
     cmd = " ".join(command.strip().split())
     if not cmd or _COMPOUND_OP_RE.search(cmd) or _REDIR_OP_RE.search(cmd):
         return False
-    # Reject git flags that can write or invoke external helpers
-    if cmd.lower().startswith("git ") and any(
-        tok in cmd.lower().split() for tok in ("-c", "--output", "-o", "--exec", "-d", "-D", "--delete")
-    ):
+    tokens = cmd.split()
+    head = tokens[0].lower()
+    if head in {"ls", "dir"} and _has_unsafe_path_token(tokens[1:]):
         return False
+    if head == "git":
+        lower_tokens = [t.lower() for t in tokens[1:]]
+        blocked_flags = ("-c", "--no-index", "--output", "-o", "--exec", "-d", "-D", "--delete", "--ext-diff")
+        if any(
+            t in blocked_flags or t.startswith("--no-index") or t.startswith("--output=")
+            for t in lower_tokens
+        ):
+            return False
+        if _has_unsafe_path_token([t for t in tokens[2:] if not t.startswith("-")]):
+            return False
     return any(p.fullmatch(cmd) for p in _SAFE_READONLY_SHELL_RE)
 
 _HARD_DENY_SEGMENT_PATTERNS: tuple[re.Pattern[str], ...] = (
@@ -299,6 +348,8 @@ class PermissionGate:
         if tier in {"read-only", "session-state", "memory-write"}:
             return "allow", f"default allow ({tier})"
         if tier == "workspace-write":
+            if _is_protected_control_plane_path(subject):
+                return "ask", f"ask rule: protected control-plane path ({subject})"
             if self.mode == "strict":
                 return "ask", "strict mode requires approval for file edits"
             return "allow", "workspace-scoped write allowed"

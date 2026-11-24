@@ -827,10 +827,18 @@ class AgentRuntime:
 
     async def reload_extensions(self) -> dict[str, Any]:
         """Reload skills, prompt templates, and MCP servers without losing current session history."""
+        if not self._extensions_ready:
+            if self._setup_lock is None:
+                self._setup_lock = asyncio.Lock()
+            async with self._setup_lock:
+                if not self._extensions_ready:
+                    await self.extensions.setup_all(self)
+                    self._extensions_ready = True
         skills, prompts, skill_diags = self.skills_ext.reload()
         statuses = await self.mcp_ext.reload()
         self._rebuild_agent_tools()
-        self._extensions_ready = True
+        if self.store.list_pending_memory_jobs(limit=1):
+            self._schedule_background_distill()
         return {
             "skills": len(skills),
             "prompts": len(prompts),

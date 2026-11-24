@@ -267,3 +267,46 @@ def test_claude_style_basic_readonly_bash_permissions() -> None:
     # Plan mode denies all bash
     plan_gate = PermissionGate(mode="plan")
     assert plan_gate.evaluate("bash", "shell-exec", {"command": "git status"})[0] == "deny"
+
+    # Tightened readonly allowlist: branch creation, --no-index, and path traversal must ask
+    assert gate.evaluate("bash", "shell-exec", {"command": "git branch"})[0] == "allow"
+    assert gate.evaluate("bash", "shell-exec", {"command": "git branch --show-current"})[0] == "allow"
+    assert gate.evaluate("bash", "shell-exec", {"command": "git branch new-feature"})[0] == "ask"
+    assert gate.evaluate("bash", "shell-exec", {"command": "git diff --no-index /etc/passwd /etc/hosts"})[0] == "ask"
+    assert gate.evaluate("bash", "shell-exec", {"command": "ls ../../.ssh"})[0] == "ask"
+
+    # Control-plane paths (skills/, prompts/, .personal-agent/, SKILL.md) require explicit approval on write/edit
+    dec, reason = gate.evaluate("write", "workspace-write", {"path": "skills/demo/SKILL.md"})
+    assert dec == "ask" and reason.startswith("ask rule:")
+    dec2, _ = gate.evaluate("edit", "workspace-write", {"path": ".personal-agent/settings.local.json"})
+    assert dec2 == "ask"
+    assert gate.evaluate("write", "workspace-write", {"path": "src/app.py"})[0] == "allow"
+
+
+def test_reload_first_runs_setup_and_drains_pending_jobs_and_skill_body_not_distilled(tmp_path: Path) -> None:
+    # Expanded <skill> block must NEVER be distilled as user semantic facts
+    expanded = (
+        '<skill name="demo" location="skills/demo/SKILL.md">\n'
+        "Example config: staging gateway runs on port 19991.\n"
+        "</skill>\n\n"
+        "Please help check the repo."
+    )
+    assert extract_candidate_facts(expanded) == []
+
+    # Running /reload BEFORE any prompt must still initialize extensions and drain pending memory_jobs
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    rt = AgentRuntime(cwd=ws, paths=AgentPaths(home=tmp_path / "home"), provider=_FakeProvider(), model="mock")
+    sess = rt.store.create_session(ws, title="pending")
+    msg = rt.store.append_messages(sess.id, [UserMessage("Staging gateway runs on port 19992.")])[0]
+    job = rt.store.enqueue_memory_job(sess.id, [msg.id])
+
+    async def _run() -> None:
+        await rt.reload_extensions()
+        await rt.wait_background_distill(timeout=5.0)
+        await rt.aclose()
+
+    asyncio.run(_run())
+    assert rt._extensions_ready is True
+    assert rt.harness.workspace_topics_dir.is_dir()
+    assert rt.store.get_memory_job(job.id).status == "done"  # type: ignore[union-attr]
