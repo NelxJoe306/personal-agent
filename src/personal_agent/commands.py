@@ -386,6 +386,21 @@ def create_default_command_registry() -> CommandRegistry:
 
     async def _skills(runtime: AgentRuntime, args: str) -> CommandResult:
         clean = args.strip()
+        if clean.lower() == "trust":
+            runtime.trust_workspace_skills()
+            return CommandResult(
+                output=(
+                    f"已信任当前工作区（{escape_markup(str(runtime.cwd))}），"
+                    f"现已加载 {len(runtime.skills_ext.skills)} 个 Skills 与 {len(runtime.skills_ext.prompts)} 个 Prompts。"
+                )
+            )
+        if clean.lower() == "untrust":
+            runtime.untrust_workspace_skills()
+            return CommandResult(
+                output=(
+                    f"已取消信任当前工作区，当前仅保留全局 Skills（{len(runtime.skills_ext.skills)} 个）。"
+                )
+            )
         if clean:
             skill = runtime.skills_ext.get_skill(clean)
             if skill is None:
@@ -398,12 +413,18 @@ def create_default_command_registry() -> CommandRegistry:
             ]
             return CommandResult(output="\n".join(lines))
         skills = runtime.skills_ext.skills
+        trust_hint = (
+            ""
+            if runtime.skills_ext.is_workspace_trusted
+            else f"\n  [#667085]提示：当前工作区未信任，项目内 skills/ 默认不加载；如需加载请执行 /skills trust。[/]"
+        )
         if not skills:
             return CommandResult(
                 output=(
                     f"暂无已加载的 Skills。\n"
-                    f"  [#667085]可将 SKILL.md 放入[/] {escape_markup(str(runtime.cwd / 'skills'))} "
-                    f"[#667085]或[/] {escape_markup(str(runtime.paths.skills_dir))}[#667085]，再执行 /reload。[/]"
+                    f"  [#667085]全局目录：[/]{escape_markup(str(runtime.paths.skills_dir))}\n"
+                    f"  [#667085]项目目录：[/]{escape_markup(str(runtime.cwd / 'skills'))}"
+                    f"{trust_hint}"
                 )
             )
         lines = [f"[bold #a7f3f0]已加载 Skills（{len(skills)} 个 · 默认仅注入索引，按需展开）[/]"]
@@ -412,6 +433,8 @@ def create_default_command_registry() -> CommandRegistry:
                 f"  [#9cffb1]{escape_markup(s.name):<20}[/] [#667085][{escape_markup(s.plugin or 'local')}][/]  "
                 f"[#aab4c2]{escape_markup(s.description)}[/]"
             )
+        if trust_hint:
+            lines.append(trust_hint.lstrip("\n"))
         return CommandResult(output="\n".join(lines))
 
     async def _prompts(runtime: AgentRuntime, args: str) -> CommandResult:
@@ -448,9 +471,13 @@ def create_default_command_registry() -> CommandRegistry:
         return CommandResult(output="\n".join(lines))
 
     async def _mcp(runtime: AgentRuntime, _args: str) -> CommandResult:
-        await runtime.ensure_extensions_setup()
+        # Never race with an in-flight prompt setup; only initialize when idle.
+        if not runtime._extensions_ready and not runtime._prompt_running:
+            await runtime.ensure_extensions_setup()
         statuses = runtime.mcp_ext.statuses
         if not statuses:
+            if not runtime._extensions_ready and runtime._prompt_running:
+                return CommandResult(output="MCP 扩展正在初始化中，请稍后再执行 /mcp 查看。")
             return CommandResult(
                 output=(
                     f"未配置 MCP 服务器（配置文件：{escape_markup(str(runtime.paths.mcp_config_path))}）。\n"

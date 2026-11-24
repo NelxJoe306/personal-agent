@@ -260,14 +260,10 @@ class ContextHarness:
 
     @property
     def workspace_topics_dir(self) -> Path:
-        """Human-readable workspace-isolated subdirectory under topics_dir (<name>-<8-char-hash>)."""
+        """Workspace-isolated subdirectory under topics_dir so different workspaces never overwrite each other."""
         ws = self.store.workspace
-        if not ws:
-            return self.topics_dir / "global"
-        raw_name = Path(ws).name or "workspace"
-        safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", raw_name).strip("._-")[:24] or "workspace"
-        digest = hashlib.sha256(ws.encode("utf-8")).hexdigest()[:8]
-        return self.topics_dir / f"{safe_name}-{digest}"
+        slug = hashlib.sha256(ws.encode("utf-8")).hexdigest()[:12] if ws else "global"
+        return self.topics_dir / slug
 
     # --- RuntimeExtension protocol ---
 

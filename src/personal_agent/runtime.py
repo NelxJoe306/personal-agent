@@ -147,6 +147,7 @@ class AgentRuntime:
         allow_shell: bool = False,
         permission_mode: PermissionMode = "default",
         mcp_connector: MCPConnector | None = None,
+        trust_workspace_skills: bool = False,
     ) -> None:
         self.cwd = cwd.resolve()
         self.paths = paths or AgentPaths()
@@ -176,6 +177,8 @@ class AgentRuntime:
             global_skills_dir=self.paths.skills_dir,
             global_prompts_dir=self.paths.prompts_dir,
             workspace=self.cwd,
+            trusted_workspaces_path=self.paths.trusted_workspaces_path,
+            trust_workspace=trust_workspace_skills,
         )
         self.mcp_ext = MCPManagerExtension(
             config_path=self.paths.mcp_config_path,
@@ -207,6 +210,7 @@ class AgentRuntime:
         self._total_duration_ms = 0
         self._session_persisted = False
         self._extensions_ready = False
+        self._setup_lock: asyncio.Lock | None = None
         self._distill_task: asyncio.Task[None] | None = None
         self._window_message_ids: list[str] = []
 
@@ -783,12 +787,25 @@ class AgentRuntime:
     async def ensure_extensions_setup(self) -> None:
         if self._extensions_ready:
             return
-        await self.extensions.setup_all(self)
-        self._extensions_ready = True
-        if self.mcp_ext.tools:
-            self._rebuild_agent_tools()
-        if self.store.list_pending_memory_jobs(limit=1):
-            self._schedule_background_distill()
+        if self._setup_lock is None:
+            self._setup_lock = asyncio.Lock()
+        async with self._setup_lock:
+            if self._extensions_ready:
+                return
+            await self.extensions.setup_all(self)
+            self._extensions_ready = True
+            if self.mcp_ext.tools:
+                self._rebuild_agent_tools()
+            if self.store.list_pending_memory_jobs(limit=1):
+                self._schedule_background_distill()
+
+    def trust_workspace_skills(self) -> None:
+        self.skills_ext.trust_current_workspace()
+        self._rebuild_agent_tools()
+
+    def untrust_workspace_skills(self) -> None:
+        self.skills_ext.untrust_current_workspace()
+        self._rebuild_agent_tools()
 
     async def reload_extensions(self) -> dict[str, Any]:
         """Reload skills, prompt templates, and MCP servers without losing current session history."""

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -19,8 +20,47 @@ from pi_python.plugins import (
 from ..runtime_ext import ExtensionHealth
 
 
+def _is_safe_contained_file(path: Path | None, root: Path) -> bool:
+    """Reject symlinks and any path that resolves outside its declared root directory."""
+    if path is None:
+        return False
+    try:
+        if path.is_symlink():
+            return False
+        resolved_root = root.resolve()
+        # Reject any symlink component between root and file
+        cur = path
+        while True:
+            if cur.is_symlink():
+                return False
+            if cur == root or cur.parent == cur:
+                break
+            cur = cur.parent
+        resolved_path = path.resolve()
+        return resolved_path.is_relative_to(resolved_root)
+    except OSError:
+        return False
+
+
+def _load_trusted_workspaces(path: Path | None) -> set[str]:
+    if path is None or not path.is_file():
+        return set()
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return set()
+    if isinstance(data, list):
+        return {str(Path(item).resolve()) for item in data if isinstance(item, str) and item.strip()}
+    return set()
+
+
+def _save_trusted_workspaces(path: Path, trusted: set[str]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(sorted(trusted), ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
 class SkillsPromptsExtension:
-    """Loads SKILL.md and Markdown prompt templates via pi_python.plugins with on-demand expansion."""
+    """Loads SKILL.md and Markdown prompt templates via pi_python.plugins with trust boundaries and symlink guards."""
 
     name: str = "skills_prompts"
     kind: str = "tools"
@@ -31,51 +71,102 @@ class SkillsPromptsExtension:
         global_skills_dir: Path,
         global_prompts_dir: Path,
         workspace: Path,
+        trusted_workspaces_path: Path | None = None,
+        trust_workspace: bool = False,
     ) -> None:
         self.global_skills_dir = global_skills_dir
         self.global_prompts_dir = global_prompts_dir
         self.workspace = workspace.resolve()
+        self.trusted_workspaces_path = trusted_workspaces_path
+        self._explicit_trust = trust_workspace
         self.skills: list[Skill] = []
         self.prompts: list[PromptTemplate] = []
         self.diagnostics: list[str] = []
         self.reload()
 
     @property
+    def is_workspace_trusted(self) -> bool:
+        if self._explicit_trust:
+            return True
+        return str(self.workspace) in _load_trusted_workspaces(self.trusted_workspaces_path)
+
+    def trust_current_workspace(self) -> None:
+        self._explicit_trust = True
+        if self.trusted_workspaces_path is not None:
+            trusted = _load_trusted_workspaces(self.trusted_workspaces_path)
+            trusted.add(str(self.workspace))
+            _save_trusted_workspaces(self.trusted_workspaces_path, trusted)
+        self.reload()
+
+    def untrust_current_workspace(self) -> None:
+        self._explicit_trust = False
+        if self.trusted_workspaces_path is not None:
+            trusted = _load_trusted_workspaces(self.trusted_workspaces_path)
+            trusted.discard(str(self.workspace))
+            _save_trusted_workspaces(self.trusted_workspaces_path, trusted)
+        self.reload()
+
+    @property
     def skill_roots(self) -> tuple[tuple[str, Path], ...]:
-        """Precedence order (later overrides earlier): global < .personal-agent/skills < workspace/skills."""
-        return (
-            ("global", self.global_skills_dir),
-            ("workspace-hidden", self.workspace / ".personal-agent" / "skills"),
-            ("workspace", self.workspace / "skills"),
-        )
+        """Global skills always load; workspace skills (.personal-agent/skills & outer skills/) require trust."""
+        roots: list[tuple[str, Path]] = [("global", self.global_skills_dir)]
+        if self.is_workspace_trusted:
+            roots.append(("workspace-hidden", self.workspace / ".personal-agent" / "skills"))
+            roots.append(("workspace", self.workspace / "skills"))
+        return tuple(roots)
 
     @property
     def prompt_roots(self) -> tuple[tuple[str, Path], ...]:
-        """Precedence order (later overrides earlier): global < .personal-agent/prompts < workspace/prompts."""
-        return (
-            ("global", self.global_prompts_dir),
-            ("workspace-hidden", self.workspace / ".personal-agent" / "prompts"),
-            ("workspace", self.workspace / "prompts"),
-        )
+        """Global prompts always load; workspace prompts (.personal-agent/prompts & outer prompts/) require trust."""
+        roots: list[tuple[str, Path]] = [("global", self.global_prompts_dir)]
+        if self.is_workspace_trusted:
+            roots.append(("workspace-hidden", self.workspace / ".personal-agent" / "prompts"))
+            roots.append(("workspace", self.workspace / "prompts"))
+        return tuple(roots)
 
     def reload(self) -> tuple[list[Skill], list[PromptTemplate], list[str]]:
         diagnostics: list[str] = []
-        skills_by_name: dict[str, Skill] = {}
+        # Case-insensitive keys; global items cannot be silently shadowed by workspace items.
+        skills_by_key: dict[str, Skill] = {}
         for source_label, root in self.skill_roots:
             if not root.exists():
                 continue
             for item in load_skills(root, source_label, diagnostics):
-                skills_by_name[item.name] = item
+                if not _is_safe_contained_file(item.path, root):
+                    diagnostics.append(
+                        f"Skipped skill '{item.name}' ({source_label}): symlink or path outside {root}"
+                    )
+                    continue
+                key = item.name.lower()
+                existing = skills_by_key.get(key)
+                if existing is not None and existing.plugin == "global" and source_label != "global":
+                    diagnostics.append(
+                        f"Skipped workspace skill '{item.name}': cannot override global skill '{existing.name}'"
+                    )
+                    continue
+                skills_by_key[key] = item
 
-        prompts_by_name: dict[str, PromptTemplate] = {}
+        prompts_by_key: dict[str, PromptTemplate] = {}
         for source_label, root in self.prompt_roots:
             if not root.exists():
                 continue
             for item in load_prompt_templates(root, source_label, diagnostics):
-                prompts_by_name[item.name] = item
+                if not _is_safe_contained_file(item.path, root):
+                    diagnostics.append(
+                        f"Skipped prompt '/{item.name}' ({source_label}): symlink or path outside {root}"
+                    )
+                    continue
+                key = item.name.lower()
+                existing = prompts_by_key.get(key)
+                if existing is not None and existing.plugin == "global" and source_label != "global":
+                    diagnostics.append(
+                        f"Skipped workspace prompt '/{item.name}': cannot override global prompt '/{existing.name}'"
+                    )
+                    continue
+                prompts_by_key[key] = item
 
-        self.skills = sorted(skills_by_name.values(), key=lambda s: s.name)
-        self.prompts = sorted(prompts_by_name.values(), key=lambda p: p.name)
+        self.skills = sorted(skills_by_key.values(), key=lambda s: s.name.lower())
+        self.prompts = sorted(prompts_by_key.values(), key=lambda p: p.name.lower())
         self.diagnostics = diagnostics
         return self.skills, self.prompts, self.diagnostics
 
@@ -99,16 +190,24 @@ class SkillsPromptsExtension:
         if not stripped.startswith("/"):
             return text, None
         if stripped.startswith("/skill:"):
-            expanded = expand_skill_command(stripped, self.skills)
-            if expanded != stripped:
-                cmd_name = stripped[len("/skill:") :].split(maxsplit=1)[0]
-                return expanded, f"skill:{cmd_name}"
+            cmd_token = stripped[len("/skill:") :].split(maxsplit=1)[0]
+            matched = self.get_skill(cmd_token)
+            if matched is not None:
+                # Normalize case so expand_skill_command matches regardless of user casing
+                rest = stripped[len("/skill:") + len(cmd_token) :]
+                normalized = f"/skill:{matched.name}{rest}"
+                expanded = expand_skill_command(normalized, self.skills)
+                if expanded != normalized:
+                    return expanded, f"skill:{matched.name}"
             return text, None
         token = stripped[1:].split(maxsplit=1)[0]
-        if self.get_prompt(token) is not None:
-            expanded = expand_prompt_template(stripped, self.prompts)
-            if expanded != stripped:
-                return expanded, f"prompt:{token}"
+        matched_tpl = self.get_prompt(token)
+        if matched_tpl is not None:
+            rest = stripped[1 + len(token) :]
+            normalized = f"/{matched_tpl.name}{rest}"
+            expanded = expand_prompt_template(normalized, self.prompts)
+            if expanded != normalized:
+                return expanded, f"prompt:{matched_tpl.name}"
         return text, None
 
     def create_skill_tool(self, *, permission_gate: Any | None = None) -> Any:
@@ -123,6 +222,10 @@ class SkillsPromptsExtension:
             if skill is None:
                 available = ", ".join(s.name for s in ext.skills) or "(none)"
                 raise FileNotFoundError(f"Skill '{name}' not found. Available skills: {available}")
+            if skill.disable_model_invocation:
+                raise PermissionError(
+                    f"Skill '{skill.name}' has disable_model_invocation=true; only the user may invoke /skill:{skill.name}."
+                )
             return skill_block(skill)
 
         setattr(read_skill, "permission_tier", "read-only")
@@ -134,7 +237,8 @@ class SkillsPromptsExtension:
         self.reload()
 
     def health_check(self) -> ExtensionHealth:
-        detail = f"skills={len(self.skills)}, prompts={len(self.prompts)}"
+        trust_tag = "trusted" if self.is_workspace_trusted else "untrusted-ws"
+        detail = f"skills={len(self.skills)}, prompts={len(self.prompts)}, {trust_tag}"
         if self.diagnostics:
             detail += f", warnings={len(self.diagnostics)}"
         return ExtensionHealth(self.name, self.kind, True, detail)

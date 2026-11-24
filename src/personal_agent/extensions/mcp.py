@@ -1,10 +1,11 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
-from collections.abc import AsyncIterator, Callable, Mapping
-from contextlib import AsyncExitStack, AbstractAsyncContextManager
+from collections.abc import Callable
+from contextlib import AbstractAsyncContextManager, AsyncExitStack
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal
@@ -46,6 +47,20 @@ class MCPServerStatus:
 
 
 MCPConnector = Callable[[MCPServerConfig], AbstractAsyncContextManager[list[Tool]]]
+
+
+def _parse_bool(raw: Any, *, default: bool = True) -> bool:
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, str):
+        lowered = raw.strip().lower()
+        if lowered in {"false", "0", "no", "off", ""}:
+            return False
+        if lowered in {"true", "1", "yes", "on"}:
+            return True
+    if isinstance(raw, (int, float)):
+        return bool(raw)
+    return default
 
 
 def load_mcp_configs(config_path: Path) -> tuple[list[MCPServerConfig], list[str]]:
@@ -100,7 +115,7 @@ def load_mcp_configs(config_path: Path) -> tuple[list[MCPServerConfig], list[str
         )
         prefix_val = entry.get("prefix")
         prefix = str(prefix_val).strip() if isinstance(prefix_val, str) and prefix_val.strip() else clean_name
-        enabled = bool(entry.get("enabled", True))
+        enabled = _parse_bool(entry.get("enabled", True), default=True)
         try:
             init_timeout = max(1.0, float(entry.get("init_timeout", 15.0)))
         except (TypeError, ValueError):
@@ -168,7 +183,7 @@ def _wrap_mcp_tool(raw_tool: Tool, *, server_name: str, permission_gate: Any | N
 
 
 class MCPManagerExtension:
-    """Manages local/remote MCP server lifecycles, tool allowlisting, and PermissionGate wrapping."""
+    """Manages local/remote MCP server lifecycles on a single dedicated owner task (anyio cancel-scope safe)."""
 
     name: str = "mcp_manager"
     kind: str = "tools"
@@ -183,67 +198,113 @@ class MCPManagerExtension:
         self.config_path = config_path
         self.permission_gate = permission_gate
         self._connector: MCPConnector = connector or _default_connector
-        self._stack: AsyncExitStack | None = None
+        self._owner_task: asyncio.Task[None] | None = None
+        self._cmd_queue: asyncio.Queue[tuple[str, asyncio.Future[Any]]] | None = None
         self.configs: list[MCPServerConfig] = []
         self.statuses: list[MCPServerStatus] = []
         self.tools: list[Tool] = []
         self.diagnostics: list[str] = []
 
+    def _ensure_owner(self) -> asyncio.Queue[tuple[str, asyncio.Future[Any]]]:
+        if self._owner_task is None or self._owner_task.done() or self._cmd_queue is None:
+            queue: asyncio.Queue[tuple[str, asyncio.Future[Any]]] = asyncio.Queue()
+            self._cmd_queue = queue
+            self._owner_task = asyncio.create_task(self._owner_loop(queue))
+        return self._cmd_queue
+
+    async def _owner_loop(
+        self, queue: asyncio.Queue[tuple[str, asyncio.Future[Any]]]
+    ) -> None:
+        """All AsyncExitStack enter/exit calls happen exclusively inside this task."""
+        stack: AsyncExitStack | None = None
+        try:
+            while True:
+                cmd, fut = await queue.get()
+                if cmd == "reload":
+                    try:
+                        if stack is not None:
+                            await stack.aclose()
+                            stack = None
+                        self.tools = []
+                        configs, diagnostics = load_mcp_configs(self.config_path)
+                        self.configs = configs
+                        self.diagnostics = list(diagnostics)
+                        self.statuses = []
+                        if configs:
+                            stack = AsyncExitStack()
+                            seen_tool_names: set[str] = set()
+                            for cfg in configs:
+                                if not cfg.enabled:
+                                    self.statuses.append(
+                                        MCPServerStatus(
+                                            cfg.name, cfg.transport, "disabled", detail="disabled in mcp.json"
+                                        )
+                                    )
+                                    continue
+                                try:
+                                    raw_tools = await stack.enter_async_context(self._connector(cfg))
+                                    exposed: list[str] = []
+                                    for raw_tool in raw_tools:
+                                        if raw_tool.name in seen_tool_names:
+                                            self.diagnostics.append(
+                                                f"MCP server '{cfg.name}': duplicate tool name '{raw_tool.name}' skipped"
+                                            )
+                                            continue
+                                        seen_tool_names.add(raw_tool.name)
+                                        wrapped = _wrap_mcp_tool(
+                                            raw_tool,
+                                            server_name=cfg.name,
+                                            permission_gate=self.permission_gate,
+                                        )
+                                        self.tools.append(wrapped)
+                                        exposed.append(wrapped.name)
+                                    self.statuses.append(
+                                        MCPServerStatus(
+                                            cfg.name,
+                                            cfg.transport,
+                                            "connected",
+                                            tool_names=tuple(exposed),
+                                            detail=f"{len(exposed)} tool(s)",
+                                        )
+                                    )
+                                except Exception as exc:
+                                    msg = f"{type(exc).__name__}: {exc}"
+                                    logger.warning("Failed to connect MCP server '%s': %s", cfg.name, msg)
+                                    self.diagnostics.append(f"MCP '{cfg.name}': {msg}")
+                                    self.statuses.append(
+                                        MCPServerStatus(cfg.name, cfg.transport, "error", detail=msg)
+                                    )
+                        if not fut.done():
+                            fut.set_result(list(self.statuses))
+                    except Exception as exc:
+                        if not fut.done():
+                            fut.set_exception(exc)
+                elif cmd == "close":
+                    try:
+                        if stack is not None:
+                            await stack.aclose()
+                            stack = None
+                        self.tools = []
+                        if not fut.done():
+                            fut.set_result(None)
+                    except Exception as exc:
+                        if not fut.done():
+                            fut.set_exception(exc)
+                    break
+        finally:
+            if stack is not None:
+                try:
+                    await stack.aclose()
+                except Exception:
+                    pass
+            self.tools = []
+
     async def reload(self) -> list[MCPServerStatus]:
-        """Close any active MCP sessions, re-read mcp.json, and connect all enabled servers."""
-        await self.aclose()
-        configs, diagnostics = load_mcp_configs(self.config_path)
-        self.configs = configs
-        self.diagnostics = list(diagnostics)
-        self.statuses = []
-        self.tools = []
-        if not configs:
-            return self.statuses
-
-        stack = AsyncExitStack()
-        self._stack = stack
-        seen_tool_names: set[str] = set()
-
-        for cfg in configs:
-            if not cfg.enabled:
-                self.statuses.append(
-                    MCPServerStatus(cfg.name, cfg.transport, "disabled", detail="disabled in mcp.json")
-                )
-                continue
-            try:
-                raw_tools = await stack.enter_async_context(self._connector(cfg))
-                exposed: list[str] = []
-                for raw_tool in raw_tools:
-                    if raw_tool.name in seen_tool_names:
-                        self.diagnostics.append(
-                            f"MCP server '{cfg.name}': duplicate tool name '{raw_tool.name}' skipped"
-                        )
-                        continue
-                    seen_tool_names.add(raw_tool.name)
-                    wrapped = _wrap_mcp_tool(
-                        raw_tool,
-                        server_name=cfg.name,
-                        permission_gate=self.permission_gate,
-                    )
-                    self.tools.append(wrapped)
-                    exposed.append(wrapped.name)
-                self.statuses.append(
-                    MCPServerStatus(
-                        cfg.name,
-                        cfg.transport,
-                        "connected",
-                        tool_names=tuple(exposed),
-                        detail=f"{len(exposed)} tool(s)",
-                    )
-                )
-            except Exception as exc:
-                msg = f"{type(exc).__name__}: {exc}"
-                logger.warning("Failed to connect MCP server '%s': %s", cfg.name, msg)
-                self.diagnostics.append(f"MCP '{cfg.name}': {msg}")
-                self.statuses.append(
-                    MCPServerStatus(cfg.name, cfg.transport, "error", detail=msg)
-                )
-        return self.statuses
+        """Serialize reload onto the single owner task so enter/exit always share the same cancel scope."""
+        queue = self._ensure_owner()
+        fut: asyncio.Future[list[MCPServerStatus]] = asyncio.get_running_loop().create_future()
+        await queue.put(("reload", fut))
+        return await fut
 
     # --- RuntimeExtension protocol ---
 
@@ -259,8 +320,13 @@ class MCPManagerExtension:
         return ExtensionHealth(self.name, self.kind, errors == 0, detail)
 
     async def aclose(self) -> None:
-        if self._stack is not None:
-            stack = self._stack
-            self._stack = None
-            await stack.aclose()
+        task = self._owner_task
+        queue = self._cmd_queue
+        if task is not None and not task.done() and queue is not None:
+            fut: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+            await queue.put(("close", fut))
+            await fut
+            await task
+        self._owner_task = None
+        self._cmd_queue = None
         self.tools = []
