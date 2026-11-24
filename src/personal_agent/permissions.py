@@ -3,7 +3,9 @@ from __future__ import annotations
 import asyncio
 import fnmatch
 import json
+import posixpath
 import re
+import sys
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -58,9 +60,55 @@ _CONTROL_PLANE_WRITE_EXACT: frozenset[str] = frozenset({
 })
 
 
-def _is_protected_control_plane_path(raw_path: str) -> bool:
-    import posixpath
+_SENSITIVE_FILENAMES_EXACT: frozenset[str] = frozenset({
+    ".env",
+    "credentials.json",
+    ".netrc",
+    ".npmrc",
+    ".pypirc",
+    "id_rsa",
+    "id_ed25519",
+    "id_ecdsa",
+    "id_dsa",
+})
+_SENSITIVE_ENV_ALLOWLIST: frozenset[str] = frozenset({
+    ".env.example",
+    ".env.sample",
+    ".env.template",
+    ".env.dist",
+})
+_SENSITIVE_SUFFIXES: tuple[str, ...] = (".pem", ".key", ".p12", ".pfx", ".jks")
+_SENSITIVE_PATH_SEGMENTS: frozenset[str] = frozenset({
+    ".ssh",
+    ".aws",
+    ".gnupg",
+})
 
+
+def is_sensitive_workspace_path(raw_path: str) -> bool:
+    """L3 hard-deny classifier for secret/credential files inside or outside a workspace."""
+    norm = posixpath.normpath(raw_path.strip().replace("\\", "/")).lower()
+    while norm.startswith("./"):
+        norm = norm[2:]
+    norm = norm.lstrip("/")
+    if not norm or norm == ".":
+        return False
+    parts = [p for p in norm.split("/") if p]
+    if any(part in _SENSITIVE_PATH_SEGMENTS for part in parts):
+        return True
+    name = parts[-1]
+    if name in _SENSITIVE_ENV_ALLOWLIST:
+        return False
+    if name in _SENSITIVE_FILENAMES_EXACT:
+        return True
+    if name.startswith(".env."):
+        return True
+    if name.startswith(("id_rsa.", "id_ed25519.", "id_ecdsa.", "id_dsa.")):
+        return True
+    return name.endswith(_SENSITIVE_SUFFIXES)
+
+
+def _is_protected_control_plane_path(raw_path: str) -> bool:
     norm = posixpath.normpath(raw_path.strip().replace("\\", "/")).lower()
     while norm.startswith("./"):
         norm = norm[2:]
@@ -174,9 +222,34 @@ def _split_shell_segments(command: str) -> list[str]:
     return segments
 
 
+_HARD_DENY_PRIVILEGE_RE = re.compile(r"^(?:sudo|doas|runas|su)(?:\s|$)", re.IGNORECASE)
+_HARD_DENY_GIT_FORCE_PUSH_RE = re.compile(
+    r"^git\s+push\b[^\n]*(?:\s-f(?:\s|$)|\s--force(?:-with-lease)?(?:\s|=|$))",
+    re.IGNORECASE,
+)
+_HARD_DENY_SENSITIVE_SHELL_RE = re.compile(
+    r"(?:~[/\\]|[/\\])(?:\.ssh|\.aws|\.gnupg|\.personal-agent)(?:[/\\\s\"']|$)|"
+    r"(?:login\s+data|cookies\.sqlite)",
+    re.IGNORECASE,
+)
+
+
 def _is_hard_denied_shell(command: str) -> str | None:
     if _HARD_DENY_SEGMENT_PATTERNS[-1].search(command):
         return "fork bomb pattern"
+    if _HARD_DENY_SENSITIVE_SHELL_RE.search(command):
+        return "hard-denied sensitive credential or agent state path"
+    sys_prefix = str(Path(sys.prefix).resolve()).replace("\\", "/").lower()
+    if sys_prefix and len(sys_prefix) > 6 and sys_prefix in command.replace("\\", "/").lower():
+        return "hard-denied agent runtime environment path (sys.prefix)"
+    for raw_seg in _COMPOUND_SPLIT_RE.split(command):
+        seg_raw = raw_seg.strip()
+        if not seg_raw:
+            continue
+        if _HARD_DENY_PRIVILEGE_RE.search(seg_raw):
+            return f"privilege escalation denied: {seg_raw[:60]}"
+        if _HARD_DENY_GIT_FORCE_PUSH_RE.search(seg_raw):
+            return f"force push denied: {seg_raw[:60]}"
     for seg in _split_shell_segments(command):
         for pat in _HARD_DENY_SEGMENT_PATTERNS:
             if pat.search(seg):
@@ -262,7 +335,7 @@ def _extract_subject(tool_name: str, args: dict[str, Any]) -> str:
     name = _canonical_tool_label(tool_name)
     if name == "bash":
         return str(args.get("command", "")).strip()
-    if name in {"read", "write", "edit"}:
+    if name in {"read", "write", "edit", "glob", "grep"}:
         return str(args.get("path", "")).strip()
     if name == "read_attached_file":
         return str(args.get("ref", "")).strip()
@@ -323,10 +396,13 @@ class PermissionGate:
 
     def evaluate(self, tool_name: str, tier: str, args: dict[str, Any]) -> tuple[PermissionDecision, str]:
         subject = _extract_subject(tool_name, args)
-        if _canonical_tool_label(tool_name) == "bash":
+        canonical_tool = _canonical_tool_label(tool_name)
+        if canonical_tool == "bash":
             hard_reason = _is_hard_denied_shell(subject)
             if hard_reason is not None:
                 return "deny", hard_reason
+        if canonical_tool in {"read", "write", "edit", "glob", "grep"} and is_sensitive_workspace_path(subject):
+            return "deny", f"hard-denied sensitive secret path: {subject}"
         for rule in self.rules.deny:
             if _match_rule(rule, tool_name, subject, per_segment=True):
                 return "deny", f"denied by rule: {rule}"

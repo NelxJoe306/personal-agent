@@ -273,7 +273,7 @@ def test_claude_style_basic_readonly_bash_permissions() -> None:
     assert gate.evaluate("bash", "shell-exec", {"command": "git branch --show-current"})[0] == "allow"
     assert gate.evaluate("bash", "shell-exec", {"command": "git branch new-feature"})[0] == "ask"
     assert gate.evaluate("bash", "shell-exec", {"command": "git diff --no-index /etc/passwd /etc/hosts"})[0] == "ask"
-    assert gate.evaluate("bash", "shell-exec", {"command": "ls ../../.ssh"})[0] == "ask"
+    assert gate.evaluate("bash", "shell-exec", {"command": "ls ../../.ssh"})[0] == "deny"
 
     # Control-plane paths (skills/, prompts/, .personal-agent/, SKILL.md) require explicit approval on write/edit
     dec, reason = gate.evaluate("write", "workspace-write", {"path": "skills/demo/SKILL.md"})
