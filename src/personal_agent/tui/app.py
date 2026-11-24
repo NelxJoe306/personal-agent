@@ -351,10 +351,14 @@ class PersonalAgentApp(App[None]):
     async def _dispatch_slash(self, raw: str) -> None:
         parts = raw.strip()[1:].split(maxsplit=1)
         cmd_token = parts[0].lower() if parts else ""
+        cmd_args = parts[1].strip() if len(parts) > 1 else ""
         resolved_cmd = self.commands.resolve(cmd_token)
         canonical = resolved_cmd.name if resolved_cmd is not None else cmd_token
-        busy_allowed = {"help", "session", "tools", "system", "health", "quit"}
-        if self._busy and canonical not in busy_allowed:
+        busy_allowed = {"help", "session", "tools", "system", "health", "files", "search", "quit"}
+        is_readonly_busy = canonical in busy_allowed or (
+            canonical in {"memory", "checkpoint"} and not cmd_args
+        )
+        if self._busy and not is_readonly_busy:
             self._append_system("当前正在生成中，请稍候或按 Esc 中断后再执行该命令。", classes="msg-error")
             return
 

@@ -7,6 +7,7 @@ from .extensions import (
     VerificationResult,
     hash_extension_tree,
 )
+from .harness import BudgetDecision, ContextHarness, MemoryPreferencesStore
 from .paths import AgentPaths
 from .provider_router import FailoverProvider, ProviderTarget, TargetHealth
 from .runtime import AgentRuntime, SessionStats
@@ -18,22 +19,41 @@ from .runtime_ext import (
     RuntimeExtension,
     RuntimeTimeouts,
 )
-from .storage import LedgerMessageRecord, SQLiteSessionStore, SessionRecord
+from .storage import (
+    CheckpointItem,
+    CompactionRecord,
+    FileBindingRecord,
+    FtsHit,
+    LedgerMessageRecord,
+    LocalBlobStore,
+    SQLiteSessionStore,
+    SessionRecord,
+    StoredBlob,
+    TaskCheckpointRecord,
+)
 
 __all__ = [
     "AgentPaths",
     "AgentRuntime",
     "AppConfig",
     "BoundedWorkQueue",
+    "BudgetDecision",
+    "CheckpointItem",
     "CommandRegistry",
     "CommandResult",
+    "CompactionRecord",
+    "ContextHarness",
     "ExtensionHealth",
     "ExtensionInstallError",
     "ExtensionLockEntry",
     "ExtensionLockStore",
     "ExtensionRegistry",
     "FailoverProvider",
+    "FileBindingRecord",
+    "FtsHit",
     "LedgerMessageRecord",
+    "LocalBlobStore",
+    "MemoryPreferencesStore",
     "ModelProfile",
     "ProviderTarget",
     "QueueFullError",
@@ -43,7 +63,9 @@ __all__ = [
     "SessionRecord",
     "SessionStats",
     "SlashCommand",
+    "StoredBlob",
     "TargetHealth",
+    "TaskCheckpointRecord",
     "VerificationResult",
     "create_default_command_registry",
     "hash_extension_tree",

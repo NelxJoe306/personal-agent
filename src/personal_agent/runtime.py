@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -32,10 +32,19 @@ from .config import (
     validate_thinking_level,
 )
 from .extensions import ExtensionLockStore
+from .harness import ContextHarness
 from .paths import AgentPaths
 from .provider_router import FailoverProvider
 from .runtime_ext import BoundedWorkQueue, ExtensionRegistry, RuntimeTimeouts
-from .storage import SQLiteSessionStore, SessionRecord
+from .storage import (
+    CheckpointItem,
+    FileBindingRecord,
+    FtsHit,
+    LocalBlobStore,
+    SQLiteSessionStore,
+    SessionRecord,
+    TaskCheckpointRecord,
+)
 from .tools import create_coding_tools
 
 DEFAULT_SYSTEM_PROMPT = (
@@ -104,10 +113,17 @@ class AgentRuntime:
         self.config: AppConfig = load_config(self.paths)
         self.timeouts: RuntimeTimeouts = self.config.timeouts
         self.store = SQLiteSessionStore(self.paths.database_path)
+        self.blobs = LocalBlobStore(self.paths.blobs_dir)
+        self.harness = ContextHarness(
+            store=self.store,
+            blobs=self.blobs,
+            memory_md_path=self.paths.memory_md_path,
+        )
         self.extensions = ExtensionRegistry()
+        self.extensions.register(self.harness)
         self.extension_lock = ExtensionLockStore(self.paths.extensions_dir)
         self.background_queue: BoundedWorkQueue[dict[str, Any]] = BoundedWorkQueue()
-        self._tools = create_coding_tools(self.cwd)
+        self._tools = [*create_coding_tools(self.cwd), *self.harness.create_harness_tools()]
 
         self._injected_provider: Any | None = provider
         self._provider: Any | None = provider
@@ -121,6 +137,8 @@ class AgentRuntime:
         self._model_calls = 0
         self._total_duration_ms = 0
         self._session_persisted = False
+        self.active_task_id: str = ""
+        self._window_message_ids: list[str] = []
 
         if self._provider is None and self.config.active is not None:
             self._activate_from_profile(self.config.active)
@@ -131,9 +149,13 @@ class AgentRuntime:
             self._session_persisted = True
             self._restore_model_for_session(existing)
             initial_messages = self.store.load_messages(existing.id)
+            self._window_message_ids = [
+                r.id for r in self.store.list_ledger_records(existing.id, limit=100_000)
+            ]
         else:
             self.session = self._make_ephemeral_session(session_id=session_id)
             initial_messages = []
+        self.harness.active_session_id = self.session.id
 
         if self._provider is not None:
             self._build_agent(
@@ -341,17 +363,13 @@ class AgentRuntime:
         return []
 
     def _transform_context(self, messages: list[Message], *_args: Any) -> list[Message]:
-        updated: list[Message] = []
-        replaced_system = False
-        for msg in messages:
-            if isinstance(msg, SystemMessage) and not replaced_system:
-                updated.append(SystemMessage(self.effective_system_prompt()))
-                replaced_system = True
-            else:
-                updated.append(msg)
-        if not replaced_system:
-            updated.insert(0, SystemMessage(self.effective_system_prompt()))
-        return updated
+        return self.harness.build_context(
+            messages,
+            base_system_prompt=self.effective_system_prompt(),
+            session_id=self.session.id,
+            task_id=self.active_task_id,
+            history_message_ids=self._window_message_ids,
+        )
 
     def _build_agent(
         self,
@@ -462,6 +480,8 @@ class AgentRuntime:
 
         self._model_calls = 0
         self._total_duration_ms = 0
+        self._window_message_ids = []
+        self.harness.active_session_id = self.session.id
         if self._provider is not None:
             if self._agent is not None:
                 await self._agent.aclose()
@@ -482,6 +502,10 @@ class AgentRuntime:
         self._session_persisted = True
         self._model_calls = 0
         self._total_duration_ms = 0
+        self._window_message_ids = [
+            r.id for r in self.store.list_ledger_records(record.id, limit=100_000)
+        ]
+        self.harness.active_session_id = record.id
         await self._close_agent_and_provider()
         self._restore_model_for_session(record)
         if self._provider is not None:
@@ -546,11 +570,92 @@ class AgentRuntime:
         new_messages = list(getattr(result, "messages", None) or [])
         self._sync_resolved_model_from_messages(new_messages)
         if new_messages:
-            self.store.append_messages(self.session.id, new_messages)
+            persisted = self.store.append_messages(self.session.id, new_messages)
+            self._window_message_ids.extend(r.id for r in persisted)
             refreshed = self.store.get_session(self.session.id)
             if refreshed is not None:
                 self.session = refreshed
         return result
+
+    # --- M2-A Context Harness, Memory, Files & Checkpoints ---
+
+    def attach_file(self, path: str | Path) -> FileBindingRecord:
+        candidate = Path(path).expanduser()
+        resolved = candidate.resolve() if candidate.is_absolute() else (self.cwd / candidate).resolve()
+        self._ensure_session_persisted()
+        return self.harness.attach_file(
+            resolved,
+            session_id=self.session.id,
+            task_id=self.active_task_id,
+        )
+
+    def revoke_files(self, ref: str) -> list[FileBindingRecord]:
+        revoked = self.harness.revoke_files(
+            ref,
+            session_id=self.session.id,
+            task_id=self.active_task_id,
+        )
+        # Reload redacted ledger history into the live agent window so in-memory tool outputs are purged too
+        if self._agent is not None and self._session_persisted and self._provider is not None:
+            refreshed_msgs = self.store.load_messages(self.session.id)
+            self._build_agent(
+                self._provider,
+                self._model or "mock",
+                thinking_level=self._thinking_level,
+                messages=refreshed_msgs,
+            )
+        return revoked
+
+    def revoke_file(self, ref: str) -> FileBindingRecord:
+        return self.revoke_files(ref)[0]
+
+    def list_attached_files(self, *, active_only: bool = True) -> list[FileBindingRecord]:
+        if active_only:
+            return self.harness.list_active_files(
+                session_id=self.session.id, task_id=self.active_task_id
+            )
+        return self.store.list_file_bindings(session_id=self.session.id, active_only=False)
+
+    def add_memory_preference(self, text: str) -> str:
+        return self.harness.memory.add_preference(text)
+
+    def read_memory_preferences(self) -> str:
+        return self.harness.memory.load_text()
+
+    def set_active_task(self, task_id: str) -> str:
+        clean = task_id.strip()
+        self.active_task_id = clean
+        self.harness.active_task_id = clean
+        return clean
+
+    def save_task_checkpoint(
+        self,
+        *,
+        task_id: str,
+        goal: str,
+        confirmed_progress: Sequence[CheckpointItem] = (),
+        blockers: Sequence[CheckpointItem] = (),
+        next_steps: Sequence[CheckpointItem] = (),
+    ) -> TaskCheckpointRecord:
+        self._ensure_session_persisted()
+        self.set_active_task(task_id)
+        return self.store.save_task_checkpoint(
+            task_id=task_id,
+            session_id=self.session.id,
+            goal=goal,
+            confirmed_progress=confirmed_progress,
+            blockers=blockers,
+            next_steps=next_steps,
+        )
+
+    def get_active_checkpoint(self, task_id: str | None = None) -> TaskCheckpointRecord | None:
+        target = (task_id if task_id is not None else self.active_task_id).strip()
+        if not target:
+            return None
+        return self.store.get_latest_checkpoint(target, filter_revoked=True)
+
+    def search_ledger(self, query: str, *, limit: int = 8) -> list[FtsHit]:
+        return self.store.search_ledger_fts(query, limit=limit)
 
     def _sync_resolved_model_from_messages(self, messages: list[Message]) -> None:
         for msg in reversed(messages):
