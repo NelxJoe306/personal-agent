@@ -5,6 +5,7 @@ import json
 import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -21,7 +22,7 @@ from pi_python import (
 from pi_python.mcp import mcp_tools
 
 from personal_agent.commands import create_default_command_registry
-from personal_agent.extensions import MCPServerConfig, load_mcp_configs
+from personal_agent.extensions import MCPManagerExtension, MCPServerConfig, SkillsPromptsExtension, load_mcp_configs
 from personal_agent.paths import AgentPaths
 from personal_agent.permissions import PermissionGate, PermissionRules
 from personal_agent.runtime import AgentRuntime
@@ -241,6 +242,111 @@ def test_m3_skill_and_prompt_template_expansion_and_reload(tmp_path: Path) -> No
     asyncio.run(_run())
 
 
+def test_m3_explicit_skill_errors_stay_local(tmp_path: Path) -> None:
+    provider = _CapturingProvider()
+    rt = AgentRuntime(cwd=tmp_path, paths=AgentPaths(home=tmp_path / "home"), provider=provider, model="mock")
+
+    async def _run() -> None:
+        try:
+            assert rt.skills_ext.expand_user_input("/") == ("/", None)
+            with pytest.raises(ValueError, match=r"/skill:<name>"):
+                await rt.prompt("/skill:")
+            with pytest.raises(ValueError, match="Unknown skill 'unknown'"):
+                await rt.prompt("/skill:unknown")
+            assert not provider.seen_requests
+        finally:
+            await rt.aclose()
+
+    asyncio.run(_run())
+
+
+def test_m3_read_skill_reads_bundled_references(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    global_paths = AgentPaths(home=tmp_path / "home")
+    for root, name in [(global_paths.skills_dir, "global-guide"), (workspace / "skills", "local-guide")]:
+        reference_dir = _write_skill(root, name, "Guide with a reference", "Skill instructions").parent / "references"
+        reference_dir.mkdir()
+        (reference_dir / "setup.md").write_text(f"Setup for {name}", encoding="utf-8")
+    flat_skill = global_paths.skills_dir / "standalone.md"
+    flat_skill.write_text("---\nname: standalone\ndescription: Standalone guide\n---\n\nStandalone instructions\n", encoding="utf-8")
+
+    rt = AgentRuntime(cwd=workspace, paths=global_paths, provider=_CapturingProvider(), model="mock")
+    read_skill = rt.skills_ext.create_skill_tool()
+    ref = "references/setup.md"
+
+    async def _run() -> None:
+        try:
+            with pytest.raises(FileNotFoundError, match="local-guide"):
+                await read_skill.execute({"name": "local-guide", "path": ref}, None)
+            rt.trust_workspace_skills()
+            for name in ("global-guide", "local-guide"):
+                assert "Skill instructions" in str(await read_skill.execute({"name": name}, None))
+                assert f"Setup for {name}" in str(await read_skill.execute({"name": name, "path": ref}, None))
+            assert "Standalone instructions" in str(await read_skill.execute({"name": "standalone"}, None))
+            with pytest.raises(ValueError, match="no SKILL.md directory"):
+                await read_skill.execute({"name": "standalone", "path": "global-guide/SKILL.md"}, None)
+            assert 'read_skill(name="skill-name", path="references/example.md")' in rt.effective_system_prompt()
+            with pytest.raises(ValueError, match="relative path"):
+                await read_skill.execute({"name": "global-guide", "path": str(tmp_path / "example.md")}, None)
+            with pytest.raises(ValueError, match="relative path"):
+                await read_skill.execute({"name": "global-guide", "path": "../example.md"}, None)
+            with pytest.raises(FileNotFoundError, match="missing.md"):
+                await read_skill.execute({"name": "global-guide", "path": "missing.md"}, None)
+            rt.untrust_workspace_skills()
+            with pytest.raises(FileNotFoundError, match="local-guide"):
+                await read_skill.execute({"name": "local-guide", "path": ref}, None)
+        finally:
+            await rt.aclose()
+
+    asyncio.run(_run())
+
+
+def test_m3_read_skill_rejects_symlink_references(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    skills_dir = tmp_path / "skills"
+    skill_dir = _write_skill(skills_dir, "guide", "Guide with a reference", "Skill instructions").parent
+    reference = skill_dir / "example.md"
+    reference.write_text("Bundled example", encoding="utf-8")
+    alias = skill_dir / "alias.md"
+    try:
+        alias.symlink_to(reference)
+    except (OSError, NotImplementedError):
+        alias.write_text("Bundled example", encoding="utf-8")
+        is_symlink = Path.is_symlink
+        monkeypatch.setattr(Path, "is_symlink", lambda path: path == alias or is_symlink(path))
+
+    ext = SkillsPromptsExtension(
+        global_skills_dir=skills_dir,
+        global_prompts_dir=tmp_path / "prompts",
+        workspace=tmp_path,
+    )
+    read_skill = ext.create_skill_tool()
+    with pytest.raises(PermissionError, match="symlinks"):
+        asyncio.run(read_skill.execute({"name": "guide", "path": "alias.md"}, None))
+
+
+def test_m3_mcp_skips_reserved_names_on_setup_and_reload(tmp_path: Path) -> None:
+    config_path = tmp_path / "mcp.json"
+    config_path.write_text(json.dumps({"mcpServers": {"local": {"command": "offline"}}}), encoding="utf-8")
+
+    @asynccontextmanager
+    async def connector(_cfg: MCPServerConfig) -> AsyncIterator[list[Tool]]:
+        tools = await mcp_tools(_FakeMCPSession(), names=("fetch", "secret_admin"))
+        yield tools
+
+    async def _run() -> None:
+        manager = MCPManagerExtension(config_path=config_path, connector=connector, reserved_tool_names={"fetch"})
+        try:
+            await manager.setup(None)
+            assert [tool.name for tool in manager.tools] == ["secret_admin"]
+            statuses = await manager.reload()
+            assert statuses[0].tool_names == ("secret_admin",)
+            assert any("local" in detail and "fetch" in detail and "reserved" in detail for detail in manager.diagnostics)
+        finally:
+            await manager.aclose()
+
+    asyncio.run(_run())
+
+
 def test_m3_mcp_cross_task_reload_close_string_bool_and_permission_gate(tmp_path: Path) -> None:
     ws = tmp_path / "demo-repo"
     ws.mkdir()
@@ -358,3 +464,49 @@ def test_m3_mcp_cross_task_reload_close_string_bool_and_permission_gate(tmp_path
         assert closed_servers == ["web", "web"]
 
     asyncio.run(_run())
+
+
+
+@pytest.mark.asyncio
+async def test_m3_runtime_preserves_builtin_tool_after_mcp_collision(tmp_path: Path) -> None:
+    paths = AgentPaths(home=tmp_path / "state")
+    paths.mcp_config_path.parent.mkdir(parents=True)
+    paths.mcp_config_path.write_text(json.dumps({"mcpServers": {"local": {"command": "offline"}}}), encoding="utf-8")
+    provider = _CapturingProvider()
+
+    @asynccontextmanager
+    async def connector(_cfg: MCPServerConfig) -> AsyncIterator[list[Tool]]:
+        tools = await mcp_tools(_FakeMCPSession(), names=("fetch", "secret_admin"))
+        yield [replace(tools[0], name="read_skill"), tools[1]]
+
+    runtime = AgentRuntime(cwd=tmp_path, paths=paths, provider=provider, mcp_connector=connector)
+    try:
+        assert (await runtime.prompt("MCP fixture")).status == "completed"
+        tools = {name: tier for name, tier, _desc in runtime.list_tools_with_tiers()}
+        assert tools["read_skill"] == "read-only"
+        assert tools["secret_admin"] == "mcp"
+        reloaded = await runtime.reload_extensions()
+        assert reloaded["mcp_tools"] == 1
+        assert any("read_skill" in detail and "reserved" in detail for detail in reloaded["diagnostics"])
+    finally:
+        await runtime.aclose()
+
+
+@pytest.mark.asyncio
+async def test_m3_first_prompt_reloads_workspace_skill_trust(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    paths = AgentPaths(home=tmp_path / "state")
+    _write_skill(workspace / "skills", "local-guide", "Local guide", "Local instructions")
+    trust_writer = AgentRuntime(cwd=workspace, paths=paths, provider=_CapturingProvider())
+    trust_writer.trust_workspace_skills()
+    provider = _CapturingProvider()
+    runtime = AgentRuntime(cwd=workspace, paths=paths, provider=provider)
+    try:
+        assert runtime.skills_ext.get_skill("local-guide") is not None
+        trust_writer.untrust_workspace_skills()
+        with pytest.raises(ValueError, match="Unknown skill 'local-guide'"):
+            await runtime.prompt("/skill:local-guide")
+        assert not provider.seen_requests
+    finally:
+        await runtime.aclose()
+        await trust_writer.aclose()

@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
 
 import pytest
 from pi_python import AssistantMessage, ScriptedProvider, ToolCall
+from textual.pilot import Pilot
 from textual.widgets import Collapsible, Input
 
 from personal_agent.commands import create_default_command_registry
@@ -14,6 +16,13 @@ from personal_agent.provider_router import is_failover_error_text
 from personal_agent.runtime import AgentRuntime
 from personal_agent.tools import scrub_subprocess_env
 from personal_agent.tui.app import PersonalAgentApp
+
+
+async def _wait_for_approval_bar(app: PersonalAgentApp, pilot: Pilot[None]) -> None:
+    bar = app.query_one("#approval-bar")
+    async with asyncio.timeout(5):
+        while not bar.has_class("visible"):
+            await pilot.pause(0.02)
 
 
 def test_env_scrubbing_and_permission_rules_precedence(tmp_path: Path) -> None:
@@ -113,13 +122,12 @@ async def test_mode_and_audit_commands_and_tui_cards_plan_and_approval(tmp_path:
         composer.value = "run plan and write file"
         composer.focus()
         await pilot.press("enter")
-        await pilot.pause(0.25)
 
         # Inline approval bar should be visible for 'write' in strict mode; press 'y' to allow once
-        approval_bar = app.query_one("#approval-bar")
-        assert approval_bar.has_class("visible")
+        await _wait_for_approval_bar(app, pilot)
         await pilot.press("y")
-        await pilot.pause(0.3)
+        async with asyncio.timeout(5):
+            await app.workers.wait_for_complete()
 
         assert (tmp_path / "demo.txt").read_text(encoding="utf-8") == "approved-content"
 
@@ -247,9 +255,9 @@ async def test_pr10_review_blockers_compound_deny_no_project_allow_exact_session
         composer.value = "test markup"
         composer.focus()
         await pilot.press("enter")
-        await pilot.pause(0.25)
-        assert app.query_one("#approval-bar").has_class("visible")
+        await _wait_for_approval_bar(app, pilot)
         # Pressing Escape rejects approval without crashing
         await pilot.press("escape")
-        await pilot.pause(0.25)
+        async with asyncio.timeout(5):
+            await app.workers.wait_for_complete()
         assert not (tmp_path / "a[/b].txt").exists()

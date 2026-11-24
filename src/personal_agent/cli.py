@@ -7,6 +7,7 @@ from typing import Annotated
 import typer
 from pi_python import AssistantMessage, TextContent
 
+from .extensions.skills import SkillCommandError
 from .paths import AgentPaths
 from .runtime import AgentRuntime
 from .tui import PersonalAgentApp
@@ -42,6 +43,9 @@ async def _run_print(prompt_text: str, cwd: Path, session_id: str | None, *, all
             typer.echo(f"status={result.status}: {result.errors}", err=True)
             return 1
         return 0
+    except SkillCommandError as exc:
+        typer.echo(f"错误：{exc}", err=True)
+        return 1
     finally:
         await runtime.aclose()
 

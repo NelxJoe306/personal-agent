@@ -298,7 +298,7 @@ async def test_prompt_locks_target_session_and_persists_even_if_config_save_fail
         runtime.session = sess_b
         proceed.set()
 
-        with patch("personal_agent.runtime.save_config", side_effect=OSError("disk full")):
+        with patch("personal_agent.config._save_config", side_effect=OSError("disk full")):
             await task
 
         # Messages MUST land in Session A, NOT Session B, even when save_config raised OSError!

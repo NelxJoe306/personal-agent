@@ -734,8 +734,14 @@ class SQLiteSessionStore:
     # --- Immutable Ledger Messages + FTS5 ---
 
     def append_messages(
-        self, session_id: str, messages: Sequence[Message], *, source_binding_ids: Sequence[str] = ()
+        self,
+        session_id: str,
+        messages: Sequence[Message],
+        *,
+        source_binding_ids: Sequence[str] = (),
+        enqueue_memory_distill: bool = False,
     ) -> list[LedgerMessageRecord]:
+        """Append ledger records and, when requested, queue their distillation in the same transaction."""
         filtered = [m for m in messages if not isinstance(m, SystemMessage)]
         if not filtered:
             return []
@@ -810,6 +816,8 @@ class SQLiteSessionStore:
                     "UPDATE sessions SET updated_at = ? WHERE id = ?;",
                     (now, session_id),
                 )
+                if enqueue_memory_distill:
+                    self._insert_memory_job(conn, session_id, [record.id for record in inserted], now)
                 conn.execute("COMMIT;")
             except Exception:
                 conn.execute("ROLLBACK;")
@@ -1832,24 +1840,19 @@ class SQLiteSessionStore:
                 break
         return hits
 
-    def enqueue_memory_job(self, session_id: str, message_ids: Sequence[str]) -> MemoryJobRecord:
+    @staticmethod
+    def _insert_memory_job(
+        conn: sqlite3.Connection, session_id: str, message_ids: Sequence[str], now: str
+    ) -> MemoryJobRecord:
         jid = f"mjob_{uuid4().hex[:12]}"
-        now = _utc_now()
         clean_ids = tuple(dict.fromkeys(mid.strip() for mid in message_ids if mid and mid.strip()))
-        with self._connect() as conn:
-            conn.execute("BEGIN IMMEDIATE;")
-            try:
-                conn.execute(
-                    """
-                    INSERT INTO memory_jobs(id, session_id, message_ids_json, status, attempts, error, created_at, updated_at)
-                    VALUES (?, ?, ?, 'pending', 0, '', ?, ?);
-                    """,
-                    (jid, session_id, json.dumps(list(clean_ids)), now, now),
-                )
-                conn.execute("COMMIT;")
-            except Exception:
-                conn.execute("ROLLBACK;")
-                raise
+        conn.execute(
+            """
+            INSERT INTO memory_jobs(id, session_id, message_ids_json, status, attempts, error, created_at, updated_at)
+            VALUES (?, ?, ?, 'pending', 0, '', ?, ?);
+            """,
+            (jid, session_id, json.dumps(list(clean_ids)), now, now),
+        )
         return MemoryJobRecord(
             id=jid,
             session_id=session_id,
@@ -1859,6 +1862,17 @@ class SQLiteSessionStore:
             error="",
             created_at=now,
         )
+
+    def enqueue_memory_job(self, session_id: str, message_ids: Sequence[str]) -> MemoryJobRecord:
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE;")
+            try:
+                job = self._insert_memory_job(conn, session_id, message_ids, _utc_now())
+                conn.execute("COMMIT;")
+                return job
+            except Exception:
+                conn.execute("ROLLBACK;")
+                raise
 
     def list_pending_memory_jobs(self, *, limit: int = 32) -> list[MemoryJobRecord]:
         ws_sql, ws_params = self._workspace_filter("session_id")

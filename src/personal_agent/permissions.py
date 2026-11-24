@@ -77,8 +77,36 @@ _SECRET_REDACT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
 )
 
 
+_SECRET_FIELD_RE = re.compile(
+    r"(?:^|_)(?:api_?key|auth(?:orization)?|token|secret|password|passwd|passphrase|pat)(?:_|$)"
+)
+
+
+def _redact_structured_fields(value: Any) -> Any:
+    if isinstance(value, dict):
+        sanitized = {}
+        for key, item in value.items():
+            normalized = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", key)
+            normalized = re.sub(r"[^a-z0-9]+", "_", normalized.lower())
+            if _SECRET_FIELD_RE.search(normalized):
+                sanitized[key] = "[REDACTED]"
+            else:
+                sanitized[key] = _redact_structured_fields(item)
+        return sanitized
+    if isinstance(value, list):
+        return [_redact_structured_fields(item) for item in value]
+    return value
+
+
 def redact_audit_text(text: str) -> str:
     cleaned = text
+    if text.lstrip().startswith(("{", "[")):
+        try:
+            cleaned = json.dumps(_redact_structured_fields(json.loads(text)), ensure_ascii=False)
+        except json.JSONDecodeError:
+            pass
+        except RecursionError:
+            return "[REDACTED]"
     for pattern, repl in _SECRET_REDACT_PATTERNS:
         cleaned = pattern.sub(repl, cleaned)
     return cleaned[:240]
@@ -242,6 +270,7 @@ class PermissionGate:
     audit_callback: AuditCallback | None = None
     headless_allow_shell: bool = False
     session_allows: set[str] = field(default_factory=set)
+    _approval_lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False, repr=False)
 
     def evaluate(self, tool_name: str, tier: str, args: dict[str, Any]) -> tuple[PermissionDecision, str]:
         subject = _extract_subject(tool_name, args)
@@ -280,6 +309,13 @@ class PermissionGate:
         return "ask", f"approval required ({tier})"
 
     async def authorize(self, tool_name: str, tier: str, args: dict[str, Any]) -> None:
+        if self.approval_handler is not None and self.evaluate(tool_name, tier, args)[0] == "ask":
+            async with self._approval_lock:
+                await self._authorize(tool_name, tier, args)
+        else:
+            await self._authorize(tool_name, tier, args)
+
+    async def _authorize(self, tool_name: str, tier: str, args: dict[str, Any]) -> None:
         subject = _extract_subject(tool_name, args)
         decision, reason = self.evaluate(tool_name, tier, args)
         if decision == "allow":
@@ -306,7 +342,7 @@ class PermissionGate:
                 f"Approval required for {tool_name} ({subject[:80]}), but no interactive approver is attached."
             )
 
-        sess_key = _session_allow_key(tool_name, subject)
+        sess_key = "" if reason.startswith("ask rule:") else _session_allow_key(tool_name, subject)
         req = ApprovalRequest(
             tool_name=tool_name,
             tier=tier,
@@ -317,7 +353,7 @@ class PermissionGate:
         outcome = await self.approval_handler(req)
         if outcome == "allow_session" and sess_key:
             self.session_allows.add(sess_key)
-            await self._audit(tool_name, subject, f"allow_session ({sess_key})")
+            await self._audit(tool_name, subject, "allow_session")
             return
         if outcome in {"allow_once", "allow_session"}:
             await self._audit(tool_name, subject, "allow_once")

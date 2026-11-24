@@ -27,6 +27,7 @@ class CommandResult:
     action: CommandAction = "none"
     payload: Any = None
     is_error: bool = False
+    output_markup: bool = True
 
 
 CommandHandler = Callable[[AgentRuntime, str], Awaitable[CommandResult]]
@@ -61,6 +62,14 @@ class CommandRegistry:
         key = name.lower().lstrip("/")
         target = self._aliases.get(key, key)
         return self._commands.get(target)
+
+    def prompt_name_conflict(self, name: str) -> str | None:
+        command = self.resolve(name)
+        if command is not None:
+            return f"/{command.name}"
+        if name.lower().lstrip("/").startswith("skill:"):
+            return "/skill:<name>"
+        return None
 
     def suggest(self, raw_input: str, *, limit: int = 8) -> list[SlashCommand]:
         text = raw_input.strip()
@@ -130,11 +139,12 @@ def create_default_command_registry() -> CommandRegistry:
         try:
             record, messages = await runtime.resume_session(args)
         except Exception as exc:
-            return CommandResult(output=str(exc), is_error=True)
+            return CommandResult(output=str(exc), is_error=True, output_markup=False)
         return CommandResult(
             output=f"已恢复会话 {record.id}（{record.title or '未命名'}，共 {len(messages)} 条消息）",
             action="reload_transcript",
             payload=messages,
+            output_markup=False,
         )
 
     async def _name(runtime: AgentRuntime, args: str) -> CommandResult:
@@ -438,6 +448,12 @@ def create_default_command_registry() -> CommandRegistry:
         return CommandResult(output="\n".join(lines))
 
     async def _prompts(runtime: AgentRuntime, args: str) -> CommandResult:
+        def _collision_note(name: str) -> str:
+            conflict = registry.prompt_name_conflict(name)
+            if conflict is None:
+                return ""
+            return f"[#f59e0b]名称由内置命令 {escape_markup(conflict)} 占用，请重命名模板后调用。[/]"
+
         clean = args.strip().lstrip("/")
         if clean:
             tpl = runtime.skills_ext.get_prompt(clean)
@@ -451,6 +467,9 @@ def create_default_command_registry() -> CommandRegistry:
                 f"  [#667085]desc[/]  {escape_markup(tpl.description)}",
                 f"  [#aab4c2]{escape_markup(preview)}[/]",
             ]
+            note = _collision_note(tpl.name)
+            if note:
+                lines.append(f"  {note}")
             return CommandResult(output="\n".join(lines))
         prompts = runtime.skills_ext.prompts
         if not prompts:
@@ -463,10 +482,13 @@ def create_default_command_registry() -> CommandRegistry:
             )
         lines = [f"[bold #a7f3f0]已加载 Prompt 模板（{len(prompts)} 个 · 直接输入 /模板名 [参数] 调用）[/]"]
         for p in prompts:
-            hint = f" {p.argument_hint}" if p.argument_hint else ""
+            note = _collision_note(p.name)
+            hint = f" {p.argument_hint}" if p.argument_hint and not note else ""
+            suffix = f"  {note}" if note else ""
             lines.append(
                 f"  [#9cffb1]/{escape_markup(p.name)}{escape_markup(hint)}[/]  "
-                f"[#667085][{escape_markup(p.plugin or 'local')}][/]  [#aab4c2]{escape_markup(p.description)}[/]"
+                f"[#667085]({escape_markup(p.plugin or 'local')})[/]  [#aab4c2]{escape_markup(p.description)}[/]"
+                f"{suffix}"
             )
         return CommandResult(output="\n".join(lines))
 

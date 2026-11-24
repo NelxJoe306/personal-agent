@@ -6,8 +6,9 @@ import os
 import shutil
 import sqlite3
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
+from copy import deepcopy
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -418,6 +419,26 @@ def save_config(config: AppConfig, paths: AgentPaths | None = None) -> Path:
         finally:
             _prune_credentials(resolved)
     return resolved.config_path
+
+
+def update_config(
+    paths: AgentPaths,
+    change: Callable[[AppConfig], bool],
+    *,
+    initial: AppConfig | None = None,
+) -> AppConfig:
+    """Read, modify and publish the latest configuration under one lock."""
+    with _config_lock(paths):
+        if paths.config_path.exists():
+            config = _load_or_recover_config(paths)
+        else:
+            config = deepcopy(initial) if initial is not None else AppConfig()
+        try:
+            if change(config):
+                _save_config(config, paths)
+        finally:
+            _prune_credentials(paths)
+        return config
 
 
 def _save_config(config: AppConfig, resolved: AgentPaths) -> None:

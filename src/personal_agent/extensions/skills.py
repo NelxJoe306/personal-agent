@@ -20,25 +20,26 @@ from pi_python.plugins import (
 from ..runtime_ext import ExtensionHealth
 
 
+class SkillCommandError(ValueError):
+    """An explicit skill command could not be resolved."""
+
+
 def _is_safe_contained_file(path: Path | None, root: Path) -> bool:
-    """Reject symlinks and any path that resolves outside its declared root directory."""
+    """Reject symlinks, junctions, and paths outside the declared root."""
     if path is None:
         return False
     try:
-        if path.is_symlink():
-            return False
         resolved_root = root.resolve()
-        # Reject any symlink component between root and file
         cur = path
         while True:
-            if cur.is_symlink():
+            if cur.is_symlink() or cur.is_junction():
                 return False
             if cur == root or cur.parent == cur:
                 break
             cur = cur.parent
         resolved_path = path.resolve()
         return resolved_path.is_relative_to(resolved_root)
-    except OSError:
+    except (OSError, RuntimeError, ValueError):
         return False
 
 
@@ -180,27 +181,34 @@ class SkillsPromptsExtension:
 
     def skills_index_prompt(self) -> str:
         """Compact <available_skills> index only (names + descriptions); full bodies load on demand via read_skill."""
-        if not self.skills:
+        _, tag, entries = format_skills_for_prompt(self.skills, read_tool="read_skill").partition("<available_skills>")
+        if not tag:
             return ""
-        return format_skills_for_prompt(self.skills, read_tool="read_skill").strip()
+        return (
+            'Use read_skill(name="skill-name") to load instructions when a skill matches the task. '
+            'For a bundled text reference, use read_skill(name="skill-name", path="references/example.md") '
+            'with the actual skill name and the path relative to its SKILL.md directory.\n\n'
+            f"{tag}{entries}"
+        )
 
     def expand_user_input(self, text: str) -> tuple[str, str | None]:
         """Expand `/skill:<name> args` or `/<prompt_name> args` into full prompt text."""
         stripped = text.strip()
         if not stripped.startswith("/"):
             return text, None
-        if stripped.startswith("/skill:"):
-            cmd_token = stripped[len("/skill:") :].split(maxsplit=1)[0]
-            matched = self.get_skill(cmd_token)
-            if matched is not None:
-                # Normalize case so expand_skill_command matches regardless of user casing
-                rest = stripped[len("/skill:") + len(cmd_token) :]
-                normalized = f"/skill:{matched.name}{rest}"
-                expanded = expand_skill_command(normalized, self.skills)
-                if expanded != normalized:
-                    return expanded, f"skill:{matched.name}"
+        parts = stripped[1:].split(maxsplit=1)
+        if not parts:
             return text, None
-        token = stripped[1:].split(maxsplit=1)[0]
+        token = parts[0]
+        if stripped.startswith("/skill:"):
+            name = token.removeprefix("skill:")
+            if not name:
+                raise SkillCommandError("Usage: /skill:<name> [arguments]. Use /skills to list available skills.")
+            matched = self.get_skill(name)
+            if matched is None:
+                raise SkillCommandError(f"Unknown skill '{name}'. Use /skills to list available skills.")
+            normalized = " ".join([f"/skill:{matched.name}", *parts[1:]])
+            return expand_skill_command(normalized, self.skills), f"skill:{matched.name}"
         matched_tpl = self.get_prompt(token)
         if matched_tpl is not None:
             rest = stripped[1 + len(token) :]
@@ -214,10 +222,18 @@ class SkillsPromptsExtension:
         ext = self
 
         @tool
-        async def read_skill(name: str) -> str:
-            """Load the full instructions of an available skill by name on demand."""
+        async def read_skill(name: str, path: str | None = None) -> str:
+            """Load a skill's instructions or a UTF-8 text file bundled beside its SKILL.md.
+
+            Args:
+                name: Name of the available skill.
+                path: Optional file path relative to the skill's SKILL.md directory.
+            """
             if permission_gate is not None:
-                await permission_gate.authorize("read_skill", "read-only", {"name": name})
+                args = {"name": name}
+                if path is not None:
+                    args["path"] = path
+                await permission_gate.authorize("read_skill", "read-only", args)
             skill = ext.get_skill(name)
             if skill is None:
                 available = ", ".join(s.name for s in ext.skills) or "(none)"
@@ -226,7 +242,22 @@ class SkillsPromptsExtension:
                 raise PermissionError(
                     f"Skill '{skill.name}' has disable_model_invocation=true; only the user may invoke /skill:{skill.name}."
                 )
-            return skill_block(skill)
+            root = dict(ext.skill_roots).get(skill.plugin)
+            if root is None or not _is_safe_contained_file(skill.path, root):
+                raise PermissionError(f"Skill '{skill.name}' is outside its allowed directory.")
+            if path is None:
+                return skill_block(skill)
+            if skill.path.name != "SKILL.md":
+                raise ValueError(f"Skill '{skill.name}' has no SKILL.md directory for bundled references.")
+            relative = Path(path)
+            if relative.anchor or not relative.parts or ".." in relative.parts:
+                raise ValueError("Use a relative path to a file inside the skill directory.")
+            reference = skill.base_dir / relative
+            if not _is_safe_contained_file(reference, skill.base_dir):
+                raise PermissionError("Skill references must stay inside the skill directory and avoid symlinks or junctions.")
+            if not reference.is_file():
+                raise FileNotFoundError(f"Skill '{skill.name}' reference '{path}' was not found.")
+            return reference.read_text(encoding="utf-8")
 
         setattr(read_skill, "permission_tier", "read-only")
         return read_skill

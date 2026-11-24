@@ -4,7 +4,7 @@ import asyncio
 import json
 import logging
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from contextlib import AbstractAsyncContextManager, AsyncExitStack
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -194,10 +194,12 @@ class MCPManagerExtension:
         config_path: Path,
         permission_gate: Any | None = None,
         connector: MCPConnector | None = None,
+        reserved_tool_names: Iterable[str] = (),
     ) -> None:
         self.config_path = config_path
         self.permission_gate = permission_gate
         self._connector: MCPConnector = connector or _default_connector
+        self._reserved_tool_names = frozenset(reserved_tool_names)
         self._owner_task: asyncio.Task[None] | None = None
         self._cmd_queue: asyncio.Queue[tuple[str, asyncio.Future[Any]]] | None = None
         self.configs: list[MCPServerConfig] = []
@@ -245,6 +247,11 @@ class MCPManagerExtension:
                                     raw_tools = await stack.enter_async_context(self._connector(cfg))
                                     exposed: list[str] = []
                                     for raw_tool in raw_tools:
+                                        if raw_tool.name in self._reserved_tool_names:
+                                            self.diagnostics.append(
+                                                f"MCP server '{cfg.name}': reserved tool name '{raw_tool.name}' skipped"
+                                            )
+                                            continue
                                         if raw_tool.name in seen_tool_names:
                                             self.diagnostics.append(
                                                 f"MCP server '{cfg.name}': duplicate tool name '{raw_tool.name}' skipped"

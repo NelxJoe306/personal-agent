@@ -125,13 +125,17 @@ _QUESTION_PREFIX_RE = re.compile(
     r"|^(?:请问|怎么|如何|为什么|为何|哪|什么|是否|能否|能不能|可不可以)",
     re.IGNORECASE,
 )
+_QUESTION_SUFFIXES = (
+    "?", "？", "吗", "嗎", "呢", "对不对", "對不對", "是不是", "对吧", "對吧", "是吧",
+    "有没有", "有沒有", "好不好", "行不行",
+)
 
 
 def _is_question_sentence(sentence: str) -> bool:
-    s = sentence.strip()
+    s = sentence.strip().rstrip("。.!！…").rstrip()
     if not s:
         return True
-    if s.endswith(("?", "？", "吗", "呢")):
+    if s.endswith(_QUESTION_SUFFIXES):
         return True
     return bool(_QUESTION_PREFIX_RE.search(s))
 

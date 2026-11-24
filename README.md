@@ -32,6 +32,7 @@ uv run personal-agent
 - **常用斜杠命令**：`/setup`（配置模型）、`/clear`（清空当前对话上下文）、`/status`（查看当前模型与目录）、`/help`（帮助）、`/quit`（退出）。
 - **Shell 执行**：默认关闭。只在信任本次会话输入时用 `--allow-shell` 启动，命令会以当前用户权限运行。自定义 Provider 地址需单独配置该端点的 API Key。
 - **单次非交互执行**：`uv run personal-agent --print "概括当前目录结构"`
+- 用 `/skills` 查看可用技能，用 `/skill:<name> [参数]` 调用技能。模型用 `read_skill(name=...)` 读取技能正文。全局技能和受信任工作区技能可将 UTF-8 参考文件放在自身 `SKILL.md` 所在目录下，再用 `read_skill(name=..., path="references/example.md")` 按相对路径读取。
 
 ## 目录结构
 

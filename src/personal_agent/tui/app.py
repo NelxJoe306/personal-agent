@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from itertools import islice, zip_longest
 from typing import Any
 
 from pi_python import AssistantMessage, Event, Message, TextContent, ToolResultMessage, UserMessage
@@ -334,10 +335,14 @@ class PersonalAgentApp(App[None]):
         dot_color = "#a7f3f0" if state != "ready" else "#9cffb1"
         raw_title = (self.runtime.session.title or "").strip()
         short_title = (raw_title[:18] + "…") if len(raw_title) > 18 else raw_title
-        title_part = f" · {escape_markup(short_title)}" if short_title else ""
+        title_part = f" · {short_title}" if short_title else ""
         safe_label = escape_markup(self.runtime.active_label)
         top_model.update(
-            f"[#a7f3f0]{safe_label}[/]  [#526070]|[/]  [#667085]{escape_markup(self.runtime.cwd.name)}{title_part}[/]"
+            Text.assemble(
+                (self.runtime.active_label, "#a7f3f0"),
+                ("  |  ", "#526070"),
+                (f"{self.runtime.cwd.name}{title_part}", "#667085"),
+            )
         )
         status_left.update(
             f"[{dot_color}]●[/] [#aab4c2]{escape_markup(state)}[/]  [#526070]|[/]  "
@@ -351,8 +356,8 @@ class PersonalAgentApp(App[None]):
     def _scroll_bottom(self) -> None:
         self._transcript().scroll_end(animate=False)
 
-    def _append_system(self, text: str, *, classes: str = "msg-system") -> None:
-        self._transcript().mount(Static(text, classes=classes))
+    def _append_system(self, text: str, *, classes: str = "msg-system", markup: bool = True) -> None:
+        self._transcript().mount(Static(text, classes=classes, markup=markup))
         self._scroll_bottom()
 
     def _append_user(self, text: str) -> None:
@@ -503,13 +508,13 @@ class PersonalAgentApp(App[None]):
             safe_tool = escape_markup(req.tool_name)
             safe_summary = escape_markup(req.summary)
             session_opt = (
-                f"   [#a7f3f0][A] 本会话允许 ({escape_markup(req.session_key)})[/]"
+                rf"   [#a7f3f0]\[A] 本会话允许 ({escape_markup(req.session_key)})[/]"
                 if req.session_key
                 else ""
             )
             bar.update(
                 f"[bold #f59e0b]⚠ 权限确认[/]  [#e5e7eb]{safe_tool}[/]: [#fde68a]{safe_summary}[/]\n"
-                f"  [#9cffb1][Y] 允许一次[/]{session_opt}   [#ff4f4f][N / Esc] 拒绝[/]"
+                rf"  [#9cffb1]\[Y] 允许一次[/]{session_opt}   [#ff4f4f]\[N / Esc] 拒绝[/]"
             )
             bar.add_class("visible")
             self._refresh_chrome(f"approve {req.tool_name}?")
@@ -561,37 +566,42 @@ class PersonalAgentApp(App[None]):
         if not text.startswith("/"):
             return []
         token = text[1:].split(maxsplit=1)[0].lower() if len(text) > 1 else ""
-        items: list[tuple[str, str, str]] = []
-        seen: set[str] = set()
-
-        for cmd in self.commands.suggest(text, limit=limit):
-            key = f"/{cmd.name}"
-            if key not in seen:
-                seen.add(key)
-                items.append((f"/{cmd.name} ", cmd.usage, cmd.description))
-
-        # Include loaded /skill:<name> entries when user types /skill:... or matches a skill name
-        if token.startswith("skill:") or token.startswith("sk") or token == "":
-            skill_query = token[len("skill:") :] if token.startswith("skill:") else ""
-            for s in self.runtime.skills_ext.skills:
-                if skill_query and skill_query not in s.name.lower():
-                    continue
-                key = f"/skill:{s.name}"
-                if key not in seen:
-                    seen.add(key)
-                    items.append((f"{key} ", key, f"[skill] {s.description}"))
-
-        # Include loaded prompt templates /<name>
+        commands = [(f"/{c.name} ", c.usage, c.description) for c in self.commands.all_commands()]
+        skills = [
+            (f"/skill:{s.name} ", f"/skill:{s.name}", f"[skill] {s.description}")
+            for s in self.runtime.skills_ext.skills
+        ]
+        prompts: list[tuple[str, str, str]] = []
         for p in self.runtime.skills_ext.prompts:
-            if token and token not in p.name.lower():
+            if self.commands.prompt_name_conflict(p.name) is not None:
                 continue
             key = f"/{p.name}"
-            if key not in seen:
-                seen.add(key)
-                hint = f" {p.argument_hint}" if p.argument_hint else ""
-                items.append((f"{key} ", f"{key}{hint}", f"[prompt] {p.description}"))
+            hint = f" {p.argument_hint}" if p.argument_hint else ""
+            prompts.append((f"{key} ", f"{key}{hint}", f"[prompt] {p.description}"))
 
-        return items[:limit]
+        if not token:
+            items = (item for group in zip_longest(commands, skills, prompts) for item in group if item is not None)
+            return list(islice(items, limit))
+
+        resolved = self.commands.resolve(token)
+        canonical = resolved.name.lower() if resolved is not None else ""
+        skill_query = token.removeprefix("skill:")
+
+        def rank(item: tuple[str, str, str]) -> int:
+            name = item[0][1:].strip().lower()
+            skill_name = name[len("skill:") :] if name.startswith("skill:") else ""
+            if name == token or name == canonical:
+                return 0
+            if token == "skill" and skill_name:
+                return 1
+            if name.startswith(token) or (skill_name and skill_name.startswith(skill_query)):
+                return 2
+            if token in name or (skill_name and skill_query in skill_name):
+                return 3
+            return 4
+
+        items = [item for item in commands + skills + prompts if rank(item) < 4]
+        return sorted(items, key=rank)[:limit]
 
     def on_input_changed(self, event: Input.Changed) -> None:
         if event.input.id != "composer":
@@ -726,7 +736,7 @@ class PersonalAgentApp(App[None]):
             is_skill_cmd = text.startswith("/skill:")
             is_prompt_tpl = (
                 bool(cmd_token)
-                and self.commands.resolve(cmd_token) is None
+                and self.commands.prompt_name_conflict(cmd_token) is None
                 and self.runtime.skills_ext.get_prompt(cmd_token) is not None
             )
             if not is_skill_cmd and not is_prompt_tpl:
@@ -776,7 +786,9 @@ class PersonalAgentApp(App[None]):
             if isinstance(res.payload, list):
                 self._render_messages(res.payload)
         if res.output:
-            self._append_system(res.output, classes="msg-error" if res.is_error else "msg-system")
+            self._append_system(
+                res.output, classes="msg-error" if res.is_error else "msg-system", markup=res.output_markup
+            )
         self._refresh_chrome("ready")
 
     @work(exclusive=True)
