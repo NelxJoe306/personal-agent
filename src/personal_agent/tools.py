@@ -4,7 +4,8 @@ import asyncio
 import os
 import re
 import signal
-import subprocess
+import sys
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -36,42 +37,67 @@ def _guard_shell_command(command: str) -> None:
             )
 
 
-async def _kill_process_tree(proc: asyncio.subprocess.Process) -> None:
-    """Terminate the shell process and all descendant processes on POSIX and Windows."""
-    if proc.returncode is not None:
-        return
-    if os.name == "nt":
+# The wrapper waits until the parent has assigned it to a job before launching the shell.
+_WINDOWS_SHELL_GATE = (
+    "import subprocess, sys; "
+    "raise SystemExit(subprocess.call(sys.argv[1], shell=True, stdin=subprocess.DEVNULL) "
+    "if sys.stdin.buffer.read(1) == b'1' else 1)"
+)
+
+
+def _windows_job(pid: int) -> Callable[[], None]:
+    import ctypes
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
+    kernel.CreateJobObjectW.restype = wintypes.HANDLE
+    kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    kernel.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    kernel.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+
+    job = kernel.CreateJobObjectW(None, None)
+    if not job:
+        raise ctypes.WinError(ctypes.get_last_error())
+    process_set_quota_and_terminate = 0x0100 | 0x0001
+    try:
+        process = kernel.OpenProcess(process_set_quota_and_terminate, False, pid)
+        if not process:
+            raise ctypes.WinError(ctypes.get_last_error())
         try:
-            await asyncio.to_thread(
-                subprocess.run,
-                ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=5,
-                check=False,
-            )
-        except Exception:
-            try:
-                proc.kill()
-            except ProcessLookupError:
-                pass
-    else:
+            if not kernel.AssignProcessToJobObject(job, process):
+                raise ctypes.WinError(ctypes.get_last_error())
+        finally:
+            kernel.CloseHandle(process)
+    except OSError:
+        kernel.CloseHandle(job)
+        raise
+
+    def stop() -> None:
         try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        except Exception:
-            try:
-                proc.kill()
-            except ProcessLookupError:
-                pass
+            if not kernel.TerminateJobObject(job, 1):
+                raise ctypes.WinError(ctypes.get_last_error())
+        finally:
+            kernel.CloseHandle(job)
+
+    return stop
+
+
+async def _stop_posix_group(proc: asyncio.subprocess.Process) -> None:
+    # The process group can still exist after its shell exits.
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
     try:
         await asyncio.wait_for(proc.wait(), timeout=2.0)
-    except (asyncio.TimeoutError, ProcessLookupError):
+    except TimeoutError:
         pass
 
 
-def _resolve_in_workspace(cwd: Path, raw_path: str) -> Path:
+def _resolve_in_workspace(cwd: Path, raw_path: str, private_dir: Path | None) -> Path:
     base = cwd.resolve()
     candidate = Path(raw_path).expanduser()
     resolved = candidate.resolve() if candidate.is_absolute() else (base / candidate).resolve()
@@ -79,6 +105,8 @@ def _resolve_in_workspace(cwd: Path, raw_path: str) -> Path:
         resolved.relative_to(base)
     except ValueError as exc:
         raise ValueError(f"Path escapes workspace root ({base}): {raw_path}") from exc
+    if private_dir is not None and resolved.is_relative_to(private_dir):
+        raise PermissionError("Agent state is unavailable to workspace tools")
     return resolved
 
 
@@ -91,13 +119,14 @@ def _truncate(text: str, limit: int, *, tail: bool = False) -> str:
     return f"{text[:limit]}\n... [truncated {omitted} trailing chars] ..."
 
 
-def create_coding_tools(cwd: Path) -> list[Any]:
+def create_coding_tools(cwd: Path, *, private_dir: Path | None = None) -> list[Any]:
     workspace = cwd.resolve()
+    private = private_dir.resolve() if private_dir is not None else None
 
     @tool
     def read(path: str, offset: int = 1, limit: int = 400) -> str:
         """Read a UTF-8 text file inside the current workspace with 1-based line offset and line limit."""
-        target = _resolve_in_workspace(workspace, path)
+        target = _resolve_in_workspace(workspace, path, private)
         if not target.exists():
             raise FileNotFoundError(f"File not found: {path}")
         if target.is_dir():
@@ -113,7 +142,7 @@ def create_coding_tools(cwd: Path) -> list[Any]:
     @tool
     def write(path: str, content: str) -> str:
         """Create or overwrite a UTF-8 text file inside the current workspace."""
-        target = _resolve_in_workspace(workspace, path)
+        target = _resolve_in_workspace(workspace, path, private)
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(content, encoding="utf-8")
         return f"Wrote {len(content)} chars to {target.relative_to(workspace)}"
@@ -121,7 +150,7 @@ def create_coding_tools(cwd: Path) -> list[Any]:
     @tool
     def edit(path: str, old_text: str, new_text: str) -> str:
         """Replace a single unique occurrence of old_text with new_text in a workspace file."""
-        target = _resolve_in_workspace(workspace, path)
+        target = _resolve_in_workspace(workspace, path, private)
         if not target.is_file():
             raise FileNotFoundError(f"File not found: {path}")
         source = target.read_text(encoding="utf-8")
@@ -138,25 +167,46 @@ def create_coding_tools(cwd: Path) -> list[Any]:
     async def bash(command: str, timeout_seconds: int = 60) -> str:
         """Run a shell command in the workspace root (best-effort destructive guard only; confirm risky commands with user)."""
         _guard_shell_command(command)
-        popen_kwargs: dict[str, Any] = {}
-        if os.name != "nt":
-            popen_kwargs["start_new_session"] = True
-        proc = await asyncio.create_subprocess_shell(
-            command,
-            cwd=str(workspace),
-            stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.STDOUT,
-            **popen_kwargs,
-        )
+        options = {
+            "cwd": str(workspace),
+            "stdout": asyncio.subprocess.PIPE,
+            "stderr": asyncio.subprocess.STDOUT,
+        }
+        stop_job = None
+        if os.name == "nt":
+            proc = await asyncio.create_subprocess_exec(
+                getattr(sys, "_base_executable", sys.executable), "-I", "-c", _WINDOWS_SHELL_GATE, command,
+                stdin=asyncio.subprocess.PIPE, **options,
+            )
+            try:
+                stop_job = _windows_job(proc.pid)
+            except OSError:
+                if proc.stdin is not None:
+                    proc.stdin.close()
+                await proc.communicate()
+                raise
+        else:
+            proc = await asyncio.create_subprocess_shell(
+                command, start_new_session=True, stdin=asyncio.subprocess.DEVNULL, **options,
+            )
         try:
-            raw_out, _ = await asyncio.wait_for(proc.communicate(), timeout=max(1, timeout_seconds))
-        except asyncio.TimeoutError:
-            await _kill_process_tree(proc)
+            raw_out, _ = await asyncio.wait_for(
+                proc.communicate(b"1" if stop_job is not None else None),
+                timeout=max(1, timeout_seconds),
+            )
+        except (TimeoutError, asyncio.CancelledError) as exc:
+            if stop_job is None:
+                await _stop_posix_group(proc)
+            if isinstance(exc, asyncio.CancelledError):
+                raise
             return f"exit_code=timeout ({timeout_seconds}s)"
-        except asyncio.CancelledError:
-            await _kill_process_tree(proc)
-            raise
+        finally:
+            if stop_job is not None:
+                stop_job()
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=2.0)
+                except TimeoutError:
+                    pass
         output = raw_out.decode("utf-8", errors="replace").strip()
         body = _truncate(output, MAX_BASH_CHARS, tail=True) if output else "(no output)"
         return f"exit_code={proc.returncode}\n{body}"

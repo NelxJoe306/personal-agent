@@ -82,7 +82,10 @@ def test_multi_profile_config_roundtrip_and_v1_migration(tmp_path: Path) -> None
     assert reloaded.profiles["default"].api_key == "sk-v1"
     # Ensure plaintext API keys are moved to credentials.json and not left in config.json
     assert "sk-v1" not in paths.config_path.read_text(encoding="utf-8")
-    assert paths.credentials_path.exists()
+    saved = json.loads(paths.config_path.read_text(encoding="utf-8"))
+    snapshot = paths.credentials_path.with_suffix("") / f"{saved['credential_snapshot']}.json"
+    assert snapshot.is_file()
+    assert "sk-v1" not in paths.config_backup_path.read_text(encoding="utf-8")
 
 
 def test_magpie_env_detection_and_provider_build(monkeypatch: pytest.MonkeyPatch) -> None:

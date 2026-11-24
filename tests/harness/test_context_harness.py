@@ -218,15 +218,18 @@ async def test_m2a_e2e_cross_session_recall_and_active_revocation(tmp_path: Path
         sys_before_revoke = provider.captured_calls[-1][0]
         assert isinstance(sys_before_revoke, SystemMessage)
         sys_text_before = str(sys_before_revoke.content)
+        ref_before = str(provider.captured_calls[-1][1].content)
+        assert isinstance(provider.captured_calls[-1][1], UserMessage)
+        assert "SERVICE_PORT=8080" not in sys_text_before
 
         # Verify Session B sees preference, checkpoint progress, next step, active deploy.md, and FTS5 recall hit
         assert "uv" in sys_text_before
-        assert "服务部署已完成" in sys_text_before
-        assert "服务端口配置为 8080" in sys_text_before
-        assert "执行 /health 端到端健康检查" in sys_text_before
-        assert "deploy.md" in sys_text_before
-        assert "SERVICE_PORT=8080" in sys_text_before
-        assert evidence_msg_id in sys_text_before
+        assert "服务部署已完成" in ref_before
+        assert "服务端口配置为 8080" in ref_before
+        assert "执行 /health 端到端健康检查" in ref_before
+        assert "deploy.md" in ref_before
+        assert "SERVICE_PORT=8080" in ref_before
+        assert evidence_msg_id in ref_before
         # Strict deduplication by message_id in recall
         assert len(runtime.harness.last_recalled_ids) == len(set(runtime.harness.last_recalled_ids))
 
@@ -242,16 +245,17 @@ async def test_m2a_e2e_cross_session_recall_and_active_revocation(tmp_path: Path
         sys_after_revoke = provider.captured_calls[-1][0]
         assert isinstance(sys_after_revoke, SystemMessage)
         sys_text_after = str(sys_after_revoke.content)
+        ref_after = str(provider.captured_calls[-1][1].content)
 
         # Must KEEP permanent preference and tool/message-evidenced deploy progress
         assert "uv" in sys_text_after
-        assert "服务部署已完成" in sys_text_after
-        assert "执行 /health 端到端健康检查" in sys_text_after
+        assert "服务部署已完成" in ref_after
+        assert "执行 /health 端到端健康检查" in ref_after
 
         # Must REMOVE deploy.md and checkpoint item supported ONLY by revoked deploy.md
-        assert "deploy.md" not in sys_text_after
-        assert "SERVICE_PORT=8080" not in sys_text_after
-        assert "服务端口配置为 8080" not in sys_text_after
+        assert "deploy.md" not in ref_after
+        assert "SERVICE_PORT=8080" not in ref_after
+        assert "服务端口配置为 8080" not in ref_after
 
         # Tool read_attached_file MUST reject revoked file
         with pytest.raises(PermissionError, match="revoked"):
@@ -354,6 +358,7 @@ async def test_revocation_redacts_ledger_and_purges_fts(tmp_path: Path) -> None:
                     name="read_attached_file",
                     content=[TextContent(text=file_output)],
                 ),
+                AssistantMessage.text("Legacy paraphrase for the artifact."),
             ],
         )
         tool_msg_id = persisted[1].id
@@ -364,16 +369,16 @@ async def test_revocation_redacts_ledger_and_purges_fts(tmp_path: Path) -> None:
         # Revoke -> FTS row deleted and ledger payload redacted
         runtime.revoke_files("secrets.md")
         assert runtime.search_ledger("TOP_SECRET_TOKEN_XYZ_999") == []
+        assert runtime.search_ledger("paraphrase") == []
 
         fetched = runtime.store.get_messages_by_ids([tool_msg_id])
         assert len(fetched) == 1
         assert "TOP_SECRET_TOKEN_XYZ_999" not in fetched[0].full_text()
         assert "[REDACTED:" in fetched[0].full_text()
-        assert binding.id in fetched[0].full_text()
 
         # Ledger messages still decode cleanly via pi_python
         decoded = runtime.store.load_messages(runtime.session.id)
-        assert len(decoded) == 2
+        assert len(decoded) == 3
     finally:
         await runtime.aclose()
 
@@ -483,7 +488,10 @@ def test_fts5_sql_exclusion_and_trimmed_messages_remain_recallable(tmp_path: Pat
     assert harness.last_budget_decision is not None
     assert harness.last_budget_decision.omitted_count >= 1
     assert persisted[0].id in harness.last_recalled_ids
-    assert persisted[0].id in str(assembled[0].content)
+    assert persisted[0].id in str(assembled[1].content)
+    compaction = store.latest_compaction(s_trim.id)
+    assert compaction is not None
+    assert persisted[0].id in compaction.covered_message_ids
 
 
 def test_minor_hardening_size_limit_binary_preview_suffix_id_and_system_cap(tmp_path: Path) -> None:
@@ -559,9 +567,9 @@ async def test_context_harness_preserves_tool_declarations_and_syncs_response_mo
 
     try:
         await runtime.prompt("列出目录")
-        # All 7 tools must reach ModelRequest.tools (never wiped by transform_context!)
+        # All default tools must reach ModelRequest.tools.
         assert provider.seen_tool_names
-        assert {"read", "write", "edit", "bash", "search_ledger", "fetch_messages", "read_attached_file"}.issubset(
+        assert {"read", "write", "edit", "search_ledger", "fetch_messages", "read_attached_file", "save_checkpoint"}.issubset(
             set(provider.seen_tool_names[0])
         )
         # response_model must override requested model in resolved_model_name and active_label

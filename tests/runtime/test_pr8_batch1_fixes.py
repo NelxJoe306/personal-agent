@@ -336,7 +336,7 @@ async def test_reasoning_enabled_bash_guard_cancel_and_memory_tools(tmp_path: Pa
         assert res_block.tool_outcomes[0].execution_status == "failed"
         assert "Blocked high-risk" in str(res_block.tool_outcomes[0].result.content[0].text)
 
-    # 3. Runtime exposes remember_preference & save_checkpoint tools and permission manifest in System Prompt
+    # 3. Shell and permanent preferences require a user action.
     paths = AgentPaths(home=tmp_path / "pa-home")
     runtime = AgentRuntime(
         cwd=tmp_path, paths=paths, provider=ScriptedProvider([AssistantMessage.text("ok")]), model="mock"
@@ -344,30 +344,20 @@ async def test_reasoning_enabled_bash_guard_cancel_and_memory_tools(tmp_path: Pa
     try:
         prompt_text = runtime.effective_system_prompt()
         assert "Available Tools & Permission Tiers:" in prompt_text
-        assert "remember_preference [memory-write]" in prompt_text
+        assert "remember_preference" not in prompt_text
         assert "save_checkpoint [memory-write]" in prompt_text
-        assert "bash [shell-exec]" in prompt_text
+        assert "bash [shell-exec]" not in prompt_text
 
         assert runtime._agent is not None
-        # Without explicit user confirmation, remember_preference must be rejected
-        res_mem_deny = await runtime._agent.execute_tools(
-            [ToolInvocation("remember_preference", {"preference": "总是使用 uv 运行测试"})],
+        service_result = await runtime._agent.execute_tools(
+            [ToolInvocation("remember_preference", {"preference": "example", "user_explicitly_requested": True})],
             source="test",
         )
-        assert res_mem_deny.tool_outcomes[0].execution_status == "failed"
-
-        res_mem = await runtime._agent.execute_tools(
-            [
-                ToolInvocation(
-                    "remember_preference",
-                    {"preference": "总是使用 uv 运行测试", "user_explicitly_requested": True},
-                )
-            ],
-            source="test",
-        )
-        assert res_mem.tool_outcomes[0].execution_status == "succeeded"
-        assert "MEMORY.md" in str(res_mem.tool_outcomes[0].result.content[0].text)
+        assert service_result.tool_outcomes[0].execution_status == "not_started"
+        assert not runtime.read_memory_preferences()
+        runtime.add_memory_preference("总是使用 uv 运行测试")
         assert "总是使用 uv 运行测试" in runtime.read_memory_preferences()
+        runtime.rename_session("Checkpoint fixture")
 
         res_cp = await runtime._agent.execute_tools(
             [
@@ -384,7 +374,7 @@ async def test_reasoning_enabled_bash_guard_cancel_and_memory_tools(tmp_path: Pa
             source="test",
         )
         assert res_cp.tool_outcomes[0].execution_status == "succeeded"
-        cp = runtime.get_active_checkpoint("t-pr8")
+        cp = runtime.get_active_checkpoint()
         assert cp is not None and cp.goal == "完成第一批 P1 修复"
 
         # Attempting to hijack active_task_id to a different task_id from a tool call must fail

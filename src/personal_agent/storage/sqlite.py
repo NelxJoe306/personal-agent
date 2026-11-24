@@ -16,6 +16,9 @@ from pi_python import Message, SystemMessage, TextContent, decode_messages, enco
 SCHEMA_VERSION = 3
 
 
+REVOKED_FILE_NOTICE = "[REDACTED: attached file source was revoked]"
+
+
 def _utc_now() -> str:
     return datetime.now(UTC).isoformat(timespec="seconds")
 
@@ -124,6 +127,7 @@ class CheckpointItem:
     text: str
     evidence_msg_id: str = ""
     artifact_id: str = ""
+    source_binding_ids: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -138,6 +142,7 @@ class TaskCheckpointRecord:
     next_steps: tuple[CheckpointItem, ...] = field(default_factory=tuple)
     status: Literal["active", "superseded"] = "active"
     created_at: str = ""
+    source_binding_ids: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -173,10 +178,16 @@ class FileBindingRecord:
 class SQLiteSessionStore:
     """SQLite WAL authoritative ledger for sessions, FTS5 search, checkpoints, compaction, and file bindings."""
 
-    def __init__(self, db_path: Path) -> None:
+    def __init__(self, db_path: Path, *, workspace: Path | None = None) -> None:
         self.db_path = db_path
+        self.workspace = str(workspace.resolve()) if workspace is not None else None
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._init_schema()
+
+    def _workspace_filter(self, session_column: str = "session_id") -> tuple[str, tuple[str, ...]]:
+        if self.workspace is None:
+            return "", ()
+        return f" AND {session_column} IN (SELECT id FROM sessions WHERE cwd = ?)", (self.workspace,)
 
     @contextlib.contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
@@ -365,6 +376,22 @@ class SQLiteSessionStore:
                 )
 
                 conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS ledger_file_sources (
+                        message_id TEXT NOT NULL REFERENCES ledger_messages(id) ON DELETE CASCADE,
+                        binding_id TEXT NOT NULL REFERENCES file_bindings(id),
+                        PRIMARY KEY (message_id, binding_id)
+                    );
+                    """
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_ledger_file_sources_binding ON ledger_file_sources(binding_id);"
+                )
+                checkpoint_columns = {row["name"] for row in conn.execute("PRAGMA table_info(task_checkpoints);")}
+                if "goal_sources_json" not in checkpoint_columns:
+                    conn.execute("ALTER TABLE task_checkpoints ADD COLUMN goal_sources_json TEXT NOT NULL DEFAULT '[]';")
+
+                conn.execute(
                     "INSERT OR REPLACE INTO schema_meta(key, value) VALUES ('schema_version', ?);",
                     (str(SCHEMA_VERSION),),
                 )
@@ -426,17 +453,18 @@ class SQLiteSessionStore:
         )
 
     def get_session(self, session_id: str) -> SessionRecord | None:
+        scope, params = self._workspace_filter("s.id")
         with self._connect() as conn:
             row = conn.execute(
-                """
+                f"""
                 SELECT s.id, s.title, s.cwd, s.profile_name, s.provider, s.model, s.resolved_model,
                        s.created_at, s.updated_at, COUNT(m.id) AS message_count
                 FROM sessions s
                 LEFT JOIN ledger_messages m ON m.session_id = s.id
-                WHERE s.id = ?
+                WHERE s.id = ?{scope}
                 GROUP BY s.id;
                 """,
-                (session_id,),
+                (session_id, *params),
             ).fetchone()
             return self._row_to_session(row) if row is not None else None
 
@@ -546,7 +574,7 @@ class SQLiteSessionStore:
     # --- Immutable Ledger Messages + FTS5 ---
 
     def append_messages(
-        self, session_id: str, messages: Sequence[Message]
+        self, session_id: str, messages: Sequence[Message], *, source_binding_ids: Sequence[str] = ()
     ) -> list[LedgerMessageRecord]:
         filtered = [m for m in messages if not isinstance(m, SystemMessage)]
         if not filtered:
@@ -555,6 +583,7 @@ class SQLiteSessionStore:
         schema_ver = envelope.get("schema_version")
         serialized_items: list[dict[str, Any]] = list(envelope["messages"])
 
+        sources = tuple(dict.fromkeys(source_binding_ids))
         now = _utc_now()
         inserted: list[LedgerMessageRecord] = []
         with self._connect() as conn:
@@ -565,16 +594,20 @@ class SQLiteSessionStore:
                     (session_id,),
                 ).fetchone()
                 next_seq = int(row["max_seq"]) + 1 if row is not None else 1
+                source_revoked = self._has_revoked_source(conn, sources)
 
                 for msg, item_dict in zip(filtered, serialized_items, strict=True):
                     mid = f"msg_{uuid4().hex[:14]}"
                     role = str(getattr(msg, "role", type(msg).__name__.lower()))
                     full_text = _extract_full_text(msg)
                     preview = _extract_preview(msg)
-                    payload = json.dumps(
-                        {"schema_version": schema_ver, "message": item_dict},
-                        ensure_ascii=False,
-                    )
+                    generated = role in {"assistant", "tool_result"}
+                    item = {"schema_version": schema_ver, "message": item_dict}
+                    if generated and source_revoked:
+                        preview = REVOKED_FILE_NOTICE
+                        full_text = ""
+                        self._redact_payload(item)
+                    payload = json.dumps(item, ensure_ascii=False)
                     conn.execute(
                         """
                         INSERT INTO ledger_messages(id, session_id, seq, role, text_preview, payload_json, created_at)
@@ -582,6 +615,11 @@ class SQLiteSessionStore:
                         """,
                         (mid, session_id, next_seq, role, preview, payload, now),
                     )
+                    if generated and sources:
+                        conn.executemany(
+                            "INSERT INTO ledger_file_sources(message_id, binding_id) VALUES (?, ?);",
+                            ((mid, binding_id) for binding_id in sources),
+                        )
                     if full_text:
                         conn.execute(
                             "INSERT INTO ledger_fts(message_id, session_id, role, body) VALUES (?, ?, ?, ?);",
@@ -637,16 +675,17 @@ class SQLiteSessionStore:
     def list_ledger_records(
         self, session_id: str, *, limit: int = 100, offset: int = 0
     ) -> list[LedgerMessageRecord]:
+        scope, params = self._workspace_filter()
         with self._connect() as conn:
             rows = conn.execute(
-                """
+                f"""
                 SELECT id, session_id, seq, role, text_preview, payload_json, created_at
                 FROM ledger_messages
-                WHERE session_id = ?
+                WHERE session_id = ?{scope}
                 ORDER BY seq ASC
                 LIMIT ? OFFSET ?;
                 """,
-                (session_id, limit, offset),
+                (session_id, *params, limit, offset),
             ).fetchall()
             return [self._row_to_ledger(r) for r in rows]
 
@@ -655,15 +694,16 @@ class SQLiteSessionStore:
         if not clean_ids:
             return []
         placeholders = ",".join("?" for _ in clean_ids)
+        scope, params = self._workspace_filter()
         with self._connect() as conn:
             rows = conn.execute(
                 f"""
                 SELECT id, session_id, seq, role, text_preview, payload_json, created_at
                 FROM ledger_messages
-                WHERE id IN ({placeholders})
+                WHERE id IN ({placeholders}){scope}
                 ORDER BY created_at ASC, seq ASC;
                 """,
-                tuple(clean_ids),
+                (*clean_ids, *params),
             ).fetchall()
             return [self._row_to_ledger(r) for r in rows]
 
@@ -688,6 +728,9 @@ class SQLiteSessionStore:
 
         sess_sql = " AND f.session_id = ?" if session_id is not None else ""
         sess_params: list[Any] = [session_id] if session_id is not None else []
+        workspace_sql, workspace_params = self._workspace_filter("f.session_id")
+        sess_sql += workspace_sql
+        sess_params.extend(workspace_params)
 
         match_expr = _fts_trigram_expr(terms)
         short_terms = [t for t in terms if len(t) < 3]
@@ -778,6 +821,41 @@ class SQLiteSessionStore:
                 break
         return hits
 
+    def file_sources(self, message_ids: Sequence[str]) -> set[str]:
+        if not message_ids:
+            return set()
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT DISTINCT source.binding_id FROM ledger_file_sources source
+                JOIN file_bindings binding ON binding.id = source.binding_id
+                WHERE binding.status = 'active'
+                  AND source.message_id IN (SELECT value FROM json_each(?));
+                """,
+                (json.dumps(list(message_ids)),),
+            ).fetchall()
+        return {str(row["binding_id"]) for row in rows}
+
+    def revocation_revision(self) -> int:
+        scope, params = self._workspace_filter()
+        with self._connect() as conn:
+            return int(conn.execute(
+                f"SELECT COUNT(*) FROM file_bindings WHERE status = 'revoked'{scope};", params
+            ).fetchone()[0])
+
+    @staticmethod
+    def _has_revoked_source(conn: sqlite3.Connection, sources: Sequence[str]) -> bool:
+        if not sources:
+            return False
+        return conn.execute(
+            """
+            SELECT 1 FROM file_bindings
+            WHERE status = 'revoked' AND id IN (SELECT value FROM json_each(?))
+            LIMIT 1;
+            """,
+            (json.dumps(list(sources)),),
+        ).fetchone() is not None
+
     # --- Task Checkpoints ---
 
     def save_task_checkpoint(
@@ -786,35 +864,46 @@ class SQLiteSessionStore:
         task_id: str,
         session_id: str,
         goal: str,
-        confirmed_progress: Sequence[CheckpointItem] = (),
-        blockers: Sequence[CheckpointItem] = (),
-        next_steps: Sequence[CheckpointItem] = (),
+        confirmed_progress: Sequence[CheckpointItem] | None = (),
+        blockers: Sequence[CheckpointItem] | None = (),
+        next_steps: Sequence[CheckpointItem] | None = (),
+        source_binding_ids: Sequence[str] = (),
+        allow_cross_session: bool = True,
     ) -> TaskCheckpointRecord:
         clean_task = task_id.strip()
         if not clean_task:
             raise ValueError("task_id cannot be empty")
         now = _utc_now()
         cid = f"chk_{uuid4().hex[:12]}"
+        scope, params = self._workspace_filter()
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE;")
             try:
+                if not allow_cross_session and self.task_used_by_other_session(
+                    clean_task, session_id=session_id, conn=conn
+                ):
+                    raise PermissionError(f"Cannot bind to existing cross-session task_id '{clean_task}'; use /checkpoint.")
+                latest = self._get_latest_checkpoint(conn, clean_task, filter_revoked=False)
+                progress = confirmed_progress if confirmed_progress is not None else (latest.confirmed_progress if latest else ())
+                current_blockers = blockers if blockers is not None else (latest.blockers if latest else ())
+                steps = next_steps if next_steps is not None else (latest.next_steps if latest else ())
                 row = conn.execute(
                     "SELECT COALESCE(MAX(version), 0) AS max_ver FROM task_checkpoints WHERE task_id = ?;",
                     (clean_task,),
                 ).fetchone()
                 next_ver = int(row["max_ver"]) + 1 if row is not None else 1
                 conn.execute(
-                    "UPDATE task_checkpoints SET status = 'superseded' WHERE task_id = ? AND status = 'active';",
-                    (clean_task,),
+                    f"UPDATE task_checkpoints SET status = 'superseded' WHERE task_id = ? AND status = 'active'{scope};",
+                    (clean_task, *params),
                 )
                 conn.execute(
                     """
                     INSERT INTO task_checkpoints(
                         id, task_id, session_id, version, goal,
                         confirmed_progress_json, blockers_json, next_steps_json,
-                        status, created_at
+                        status, created_at, goal_sources_json
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?);
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?);
                     """,
                     (
                         cid,
@@ -822,10 +911,11 @@ class SQLiteSessionStore:
                         session_id,
                         next_ver,
                         goal.strip(),
-                        json.dumps([asdict(i) for i in confirmed_progress], ensure_ascii=False),
-                        json.dumps([asdict(i) for i in blockers], ensure_ascii=False),
-                        json.dumps([asdict(i) for i in next_steps], ensure_ascii=False),
+                        json.dumps([asdict(i) for i in progress], ensure_ascii=False),
+                        json.dumps([asdict(i) for i in current_blockers], ensure_ascii=False),
+                        json.dumps([asdict(i) for i in steps], ensure_ascii=False),
                         now,
+                        json.dumps(list(source_binding_ids)),
                     ),
                 )
                 conn.execute("COMMIT;")
@@ -838,78 +928,110 @@ class SQLiteSessionStore:
             session_id=session_id,
             version=next_ver,
             goal=goal.strip(),
-            confirmed_progress=tuple(confirmed_progress),
-            blockers=tuple(blockers),
-            next_steps=tuple(next_steps),
+            confirmed_progress=tuple(progress),
+            blockers=tuple(current_blockers),
+            next_steps=tuple(steps),
             status="active",
             created_at=now,
+            source_binding_ids=tuple(source_binding_ids),
         )
 
-    def task_used_by_other_session(self, task_id: str, *, session_id: str) -> bool:
-        """Return True if task_id already has checkpoints or file bindings in a different session."""
-        clean = task_id.strip()
-        if not clean:
-            return False
-        with self._connect() as conn:
-            row = conn.execute(
-                """
-                SELECT 1 FROM task_checkpoints WHERE task_id = ? AND session_id != ?
-                UNION ALL
-                SELECT 1 FROM file_bindings WHERE task_id = ? AND session_id != ?
-                LIMIT 1;
-                """,
-                (clean, session_id, clean, session_id),
-            ).fetchone()
-            return row is not None
+    def task_used_by_other_session(
+        self, task_id: str, *, session_id: str, conn: sqlite3.Connection | None = None
+    ) -> bool:
+        """Check task ownership on the same connection used for a guarded write."""
+        if conn is None:
+            with self._connect() as connection:
+                return self.task_used_by_other_session(task_id, session_id=session_id, conn=connection)
+        scope, params = self._workspace_filter()
+        return conn.execute(
+            f"""
+            SELECT 1 FROM task_checkpoints WHERE task_id = ? AND session_id != ?{scope}
+            UNION ALL
+            SELECT 1 FROM file_bindings WHERE task_id = ? AND session_id != ?{scope}
+            LIMIT 1;
+            """,
+            (task_id.strip(), session_id, *params, task_id.strip(), session_id, *params),
+        ).fetchone() is not None
 
     def get_latest_checkpoint(
         self, task_id: str, *, filter_revoked: bool = True
     ) -> TaskCheckpointRecord | None:
         with self._connect() as conn:
-            row = conn.execute(
-                """
-                SELECT * FROM task_checkpoints
-                WHERE task_id = ? AND status = 'active'
-                ORDER BY version DESC
-                LIMIT 1;
-                """,
-                (task_id.strip(),),
-            ).fetchone()
-            if row is None:
-                return None
-            revoked_artifacts = self.revoked_artifact_ids() if filter_revoked else set()
+            return self._get_latest_checkpoint(conn, task_id, filter_revoked=filter_revoked)
 
-        def _parse_items(raw_json: str) -> tuple[CheckpointItem, ...]:
-            raw_list = json.loads(raw_json)
+    def _get_latest_checkpoint(
+        self, conn: sqlite3.Connection, task_id: str, *, filter_revoked: bool
+    ) -> TaskCheckpointRecord | None:
+        scope, params = self._workspace_filter()
+        row = conn.execute(
+            f"""
+            SELECT * FROM task_checkpoints WHERE task_id = ? AND status = 'active'{scope}
+            ORDER BY version DESC LIMIT 1;
+            """,
+            (task_id.strip(), *params),
+        ).fetchone()
+        if row is None:
+            return None
+
+        def parse_items(raw_json: str) -> tuple[CheckpointItem, ...]:
             items: list[CheckpointItem] = []
-            for entry in raw_list:
+            for entry in json.loads(raw_json):
                 item = CheckpointItem(
                     text=str(entry.get("text", "")),
                     evidence_msg_id=str(entry.get("evidence_msg_id", "")),
                     artifact_id=str(entry.get("artifact_id", "")),
+                    source_binding_ids=tuple(entry.get("source_binding_ids", ())),
                 )
-                # Invalidate items supported ONLY by a revoked artifact (no independent message evidence)
-                if (
-                    filter_revoked
-                    and item.artifact_id
-                    and item.artifact_id in revoked_artifacts
-                    and not item.evidence_msg_id
-                ):
+                if filter_revoked and self._has_revoked_source(conn, item.source_binding_ids):
                     continue
+                if filter_revoked and item.artifact_id:
+                    revoked = conn.execute(
+                        f"SELECT 1 FROM file_bindings WHERE artifact_id = ? AND status = 'revoked'{scope} LIMIT 1;",
+                        (item.artifact_id, *params),
+                    ).fetchone()
+                    if revoked and not conn.execute(
+                        f"SELECT 1 FROM ledger_messages WHERE id = ? AND text_preview NOT LIKE '[REDACTED:%'{scope};",
+                        (item.evidence_msg_id, *params),
+                    ).fetchone():
+                        continue
                 items.append(item)
             return tuple(items)
 
+        goal_sources = tuple(json.loads(str(row["goal_sources_json"])))
+        if filter_revoked and self._has_revoked_source(conn, goal_sources):
+            goal_sources = ()
+            goal = ""
+        else:
+            goal = str(row["goal"])
+        progress = parse_items(str(row["confirmed_progress_json"]))
+        blockers = parse_items(str(row["blockers_json"]))
+        steps = parse_items(str(row["next_steps_json"]))
+        sources = set(goal_sources)
+        for item in (*progress, *blockers, *steps):
+            sources.update(item.source_binding_ids)
+            if filter_revoked and item.artifact_id:
+                bindings = conn.execute(
+                    f"""
+                    SELECT id FROM file_bindings
+                    WHERE artifact_id = ? AND status = 'active'
+                      AND (session_id = ? OR task_id = ?){scope};
+                    """,
+                    (item.artifact_id, row["session_id"], row["task_id"], *params),
+                )
+                sources.update(str(binding["id"]) for binding in bindings)
         return TaskCheckpointRecord(
             id=str(row["id"]),
             task_id=str(row["task_id"]),
             session_id=str(row["session_id"]),
             version=int(row["version"]),
-            goal=str(row["goal"]),
-            confirmed_progress=_parse_items(str(row["confirmed_progress_json"])),
-            blockers=_parse_items(str(row["blockers_json"])),
-            next_steps=_parse_items(str(row["next_steps_json"])),
+            goal=goal,
+            confirmed_progress=progress,
+            blockers=blockers,
+            next_steps=steps,
             status="active",
             created_at=str(row["created_at"]),
+            source_binding_ids=tuple(sorted(sources)),
         )
 
     # --- Compaction Records ---
@@ -1093,14 +1215,15 @@ class SQLiteSessionStore:
                     scope_sql = ""
                     scope_params = []
 
+                workspace_sql, workspace_params = self._workspace_filter()
                 rows = conn.execute(
                     f"""
                     SELECT * FROM file_bindings
                     WHERE (id = ? OR artifact_id = ? OR filename = ?)
-                      AND status = 'active'{scope_sql}
+                      AND status = 'active'{scope_sql}{workspace_sql}
                     ORDER BY version DESC, created_at DESC;
                     """,
-                    (clean, clean, clean, *scope_params),
+                    (clean, clean, clean, *scope_params, *workspace_params),
                 ).fetchall()
                 if not rows:
                     raise KeyError(f"Active file binding not found in current scope: {ref}")
@@ -1136,70 +1259,58 @@ class SQLiteSessionStore:
         revoked = self.revoke_files(ref, session_id=session_id, task_id=task_id)
         return revoked[0]
 
+    @staticmethod
+    def _redact_payload(payload: dict[str, Any]) -> None:
+        message = payload["message"]
+        content = message.get("content")
+        if message.get("role") == "assistant" and isinstance(content, list):
+            calls = [
+                {**block, "arguments": {}}
+                for block in content
+                if isinstance(block, dict) and block.get("type") == "tool_call"
+            ]
+            message["content"] = [{"type": "text", "text": REVOKED_FILE_NOTICE}, *calls]
+        else:
+            message["content"] = [{"type": "text", "text": REVOKED_FILE_NOTICE}]
+
     def _redact_revoked_ledger_entries(
         self, conn: sqlite3.Connection, bindings: Sequence[FileBindingRecord]
-    ) -> int:
-        """Delete FTS5 rows and redact tool_result ledger payloads in scope without corrupting ToolCall blocks."""
-        redacted_count = 0
+    ) -> None:
         for binding in bindings:
-            notice = (
-                f"[REDACTED: attached file '{binding.filename}' "
-                f"({binding.id} / {binding.artifact_id}) was revoked]"
-            )
-            # Restrict redaction to the binding's session (and any sessions sharing its non-empty task_id)
-            if binding.task_id:
-                scoped_sessions = [
-                    str(r["session_id"])
-                    for r in conn.execute(
-                        "SELECT DISTINCT session_id FROM file_bindings WHERE task_id = ? UNION SELECT ?;",
-                        (binding.task_id, binding.session_id),
-                    ).fetchall()
-                ]
-            else:
-                scoped_sessions = [binding.session_id]
-            sess_placeholders = ",".join("?" for _ in scoped_sessions)
-
-            matching = conn.execute(
-                f"""
-                SELECT id, role, payload_json
-                FROM ledger_messages
-                WHERE session_id IN ({sess_placeholders})
-                  AND role IN ('tool_result', 'assistant')
-                  AND (payload_json LIKE ? OR payload_json LIKE ?);
+            # Legacy read results identify a binding in their output. Include later tool
+            # and assistant messages from that turn even when they do not repeat the ID.
+            rows = conn.execute(
+                """
+                WITH legacy_reads AS (
+                    SELECT session_id, seq,
+                           (SELECT MIN(seq) FROM ledger_messages next_message
+                            WHERE next_message.session_id = result.session_id
+                              AND next_message.seq > result.seq AND next_message.role = 'user') AS next_turn
+                    FROM ledger_messages result
+                    WHERE result.role = 'tool_result' AND instr(result.payload_json, ?) > 0
+                )
+                SELECT message.id, message.payload_json FROM ledger_messages message
+                WHERE message.role IN ('tool_result', 'assistant')
+                  AND (message.id IN (SELECT message_id FROM ledger_file_sources WHERE binding_id = ?)
+                       OR instr(message.payload_json, ?) > 0
+                       OR EXISTS (
+                           SELECT 1 FROM legacy_reads
+                           WHERE legacy_reads.session_id = message.session_id AND message.seq >= legacy_reads.seq
+                             AND (legacy_reads.next_turn IS NULL OR message.seq < legacy_reads.next_turn)
+                       ));
                 """,
-                (*scoped_sessions, f"%{binding.id}%", f"%{binding.artifact_id}%"),
+                (binding.id, binding.id, binding.id),
             ).fetchall()
-            for row in matching:
-                mid = str(row["id"])
-                role = str(row["role"])
-                conn.execute("DELETE FROM ledger_fts WHERE message_id = ?;", (mid,))
-                parsed = json.loads(str(row["payload_json"]))
-                msg_dict = parsed.get("message")
-                if isinstance(msg_dict, dict):
-                    content = msg_dict.get("content")
-                    if role == "assistant" and isinstance(content, list):
-                        # Preserve ToolCall blocks so history validation never breaks; redact text/thinking blocks only
-                        new_blocks: list[Any] = []
-                        replaced_any_text = False
-                        for blk in content:
-                            if isinstance(blk, dict) and blk.get("type") in ("text", "thinking"):
-                                if not replaced_any_text:
-                                    new_blocks.append({"type": "text", "text": notice})
-                                    replaced_any_text = True
-                            else:
-                                new_blocks.append(blk)
-                        msg_dict["content"] = new_blocks
-                    elif isinstance(content, list):
-                        msg_dict["content"] = [{"type": "text", "text": notice}]
-                    else:
-                        msg_dict["content"] = notice
-                    parsed["message"] = msg_dict
+            for row in rows:
+                payload = json.loads(str(row["payload_json"]))
+                if "message" not in payload:
+                    continue
+                self._redact_payload(payload)
+                conn.execute("DELETE FROM ledger_fts WHERE message_id = ?;", (row["id"],))
                 conn.execute(
                     "UPDATE ledger_messages SET text_preview = ?, payload_json = ? WHERE id = ?;",
-                    (notice, json.dumps(parsed, ensure_ascii=False), mid),
+                    (REVOKED_FILE_NOTICE, json.dumps(payload, ensure_ascii=False), row["id"]),
                 )
-                redacted_count += 1
-        return redacted_count
 
     def get_file_binding(
         self,
@@ -1226,15 +1337,16 @@ class SQLiteSessionStore:
             scope_sql = ""
             scope_params = []
 
+        workspace_sql, workspace_params = self._workspace_filter()
         with self._connect() as conn:
             row = conn.execute(
                 f"""
                 SELECT * FROM file_bindings
-                WHERE (id = ? OR artifact_id = ? OR filename = ?){scope_sql}
+                WHERE (id = ? OR artifact_id = ? OR filename = ?){scope_sql}{workspace_sql}
                 ORDER BY version DESC, created_at DESC
                 LIMIT 1;
                 """,
-                (clean, clean, clean, *scope_params),
+                (clean, clean, clean, *scope_params, *workspace_params),
             ).fetchone()
             return self._row_to_file_binding(row) if row is not None else None
 
@@ -1255,11 +1367,12 @@ class SQLiteSessionStore:
             params.append(task_id)
         if active_only:
             clauses.append("status = 'active'")
-        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else "WHERE 1"
+        scope, workspace_params = self._workspace_filter()
         with self._connect() as conn:
             rows = conn.execute(
-                f"SELECT * FROM file_bindings {where} ORDER BY created_at DESC, version DESC;",
-                tuple(params),
+                f"SELECT * FROM file_bindings {where}{scope} ORDER BY created_at DESC, version DESC;",
+                (*params, *workspace_params),
             ).fetchall()
             return [self._row_to_file_binding(r) for r in rows]
 

@@ -1,0 +1,227 @@
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+
+import httpx
+import pytest
+from pi_python import AssistantMessage, CancelToken, ModelRequest, ScriptedProvider, TextContent, ToolCall, ToolResultMessage, UserMessage
+from pi_python.providers import OpenAICompletionsProvider
+from pi_python.providers.transport import HTTPTransport
+
+from personal_agent.config import AppConfig, ModelProfile, fetch_api_models, load_config, save_config
+from personal_agent.paths import AgentPaths
+from personal_agent.provider_router import FailoverProvider, ProviderTarget
+from personal_agent.runtime import AgentRuntime
+from personal_agent.storage import CheckpointItem
+
+
+@pytest.mark.asyncio
+async def test_workspace_recall_and_live_attachment_revocation(tmp_path: Path) -> None:
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    other = tmp_path / "other"
+    other.mkdir()
+    paths = AgentPaths(home=tmp_path / "state")
+    owner = AgentRuntime(cwd=workspace, paths=paths, provider=ScriptedProvider([]))
+    reader = AgentRuntime(cwd=workspace, paths=paths, provider=ScriptedProvider([
+        AssistantMessage(content=[ToolCall("read-file", "read_attached_file", {"ref": "fixture.md"})]),
+        AssistantMessage.text("Fixture alias violet."),
+    ]))
+    outsider = AgentRuntime(cwd=other, paths=paths, provider=ScriptedProvider([]))
+    try:
+        fixture = workspace / "fixture.md"
+        fixture.write_text("Fixture source marigold.", encoding="utf-8")
+        owner.set_active_task("same-task")
+        owner.attach_file(fixture)
+        reader.set_active_task("same-task")
+        result = await reader.prompt("Read the fixture.")
+        assert result.status == "completed"
+        assert not reader.store.list_file_bindings(session_id=reader.session.id)
+        assert reader.search_ledger("violet")
+        quoted = reader.search_ledger("violet")[0]
+        assert not outsider.search_ledger("violet")
+        assert not outsider.store.get_messages_by_ids([quoted.message_id])
+        with pytest.raises(KeyError):
+            await outsider.resume_session(reader.session.id)
+
+        class Capture:
+            messages: list
+            async def stream(self, request, cancel):
+                self.messages = request.messages
+                async for event in ScriptedProvider([AssistantMessage.text("OK")]).stream(request, cancel):
+                    yield event
+
+        capture = Capture()
+        cached = AgentRuntime(
+            cwd=workspace, paths=paths, provider=capture, session_id=reader.session.id,
+        )
+        try:
+            owner.revoke_file("fixture.md")
+            assert not reader.search_ledger("violet")
+            await cached.prompt("What can you still see?")
+            assert "marigold" not in str(capture.messages)
+            assert "violet" not in str(capture.messages)
+        finally:
+            await cached.aclose()
+    finally:
+        await owner.aclose()
+        await reader.aclose()
+        await outsider.aclose()
+
+
+@pytest.mark.asyncio
+async def test_profile_catalog_abort_and_budget_switch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    paths = AgentPaths(home=tmp_path / "state")
+    config = AppConfig(active_profile="a", profiles={
+        "a": ModelProfile(model="a", context_window=16_000, max_tokens=2000),
+        "b": ModelProfile(model="b", context_window=8000, max_tokens=1000),
+    })
+    save_config(config, paths)
+    calls: list[str] = []
+
+    class Provider:
+        async def stream(self, request, cancel):
+            calls.append(request.model)
+            async for event in ScriptedProvider([AssistantMessage.text("ok")]).stream(request, cancel):
+                yield event
+
+    monkeypatch.setattr(
+        "personal_agent.runtime.build_routed_provider",
+        lambda config, name, profile_override=None: (Provider(), name),
+    )
+    entered = asyncio.Event()
+
+    async def slow_catalog(*args, **kwargs):
+        entered.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr("personal_agent.runtime.fetch_api_model_catalog", slow_catalog)
+    runtime = AgentRuntime(cwd=tmp_path, paths=paths)
+    try:
+        prompt_task = asyncio.create_task(runtime.prompt("Cancelled fixture."))
+        await entered.wait()
+        runtime.abort()
+        with pytest.raises(RuntimeError, match="中止"):
+            await prompt_task
+        assert calls == []
+        assert not runtime.list_sessions()
+
+        async def catalog(*args, **kwargs):
+            return {"a": "Alpha"}
+
+        monkeypatch.setattr("personal_agent.runtime.fetch_api_model_catalog", catalog)
+        await runtime.prompt("Show label.")
+        assert "Alpha" in runtime.active_label
+        await runtime.select_profile("b")
+        assert "Alpha" not in runtime.active_label
+        assert runtime.harness.context_window == 8000
+        assert runtime.harness.output_reserve == 1000
+    finally:
+        await runtime.aclose()
+
+
+@pytest.mark.parametrize("failure", ["timeout", "first_event"])
+@pytest.mark.asyncio
+async def test_failover_before_first_model_content(failure: str) -> None:
+    calls: list[str] = []
+
+    async def primary(_request):
+        calls.append("primary")
+        if failure == "timeout":
+            await asyncio.Event().wait()
+        return httpx.Response(200, headers={"content-type": "text/event-stream"},
+                              text='data: {"error":{"message":"Rate limit exceeded"}}\n\n')
+
+    def backup(_request):
+        calls.append("backup")
+        return httpx.Response(200, headers={"content-type": "text/event-stream"},
+                              text='data: {"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n')
+
+    providers = [
+        OpenAICompletionsProvider(
+            base_url=f"https://{name}.example.invalid/v1", name=name, api_key="fixture",
+            transport=HTTPTransport(client=httpx.AsyncClient(transport=httpx.MockTransport(handler)), max_retries=0),
+        )
+        for name, handler in [("primary", primary), ("backup", backup)]
+    ]
+    targets = [ProviderTarget(provider.name, provider, provider.model("fixture")) for provider in providers]
+    router = FailoverProvider(targets, request_timeout=0.05)
+    try:
+        request = ModelRequest([UserMessage("Fixture")], [], "fixture", {})
+        events = [event async for event in router.stream(request, CancelToken())]
+        assert calls == ["primary", "backup"]
+        assert [event.type for event in events].count("start") == 1
+        assert events[-1].type == "done"
+        assert router.failover_count == 1
+    finally:
+        await router.aclose()
+
+
+@pytest.mark.asyncio
+async def test_custom_catalog_never_inherits_official_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "fake-environment-key")
+    base = "https://fixture.example.invalid/v1"
+    observed: list[str | None] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        observed.append(request.headers.get("authorization"))
+        return httpx.Response(200, json={"data": []})
+
+    assert ModelProfile(provider="openai-compatible", base_url=base).effective_api_key() == ""
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        await fetch_api_models("openai-compatible", base, client=client)
+        await fetch_api_models("openai-compatible", base, "fixture-endpoint-key", client=client)
+    assert observed == [None, "Bearer fixture-endpoint-key"]
+
+
+def test_config_recovery_keeps_credential_generation(tmp_path: Path) -> None:
+    paths = AgentPaths(home=tmp_path)
+    config = AppConfig(active_profile="endpoint", profiles={
+        "endpoint": ModelProfile(base_url="https://old.example.invalid", api_key="first-fixture-key"),
+    })
+    save_config(config, paths)
+    config.profiles["endpoint"] = ModelProfile(base_url="https://new.example.invalid", api_key="second-fixture-key")
+    save_config(config, paths)
+    paths.config_path.write_text("{", encoding="utf-8")
+
+    recovered = load_config(paths)
+    assert recovered.active is not None
+    assert recovered.active.base_url == "https://old.example.invalid"
+    assert recovered.active.api_key == "first-fixture-key"
+    assert "recovered" in recovered.recovery_notice
+    assert "first-fixture-key" not in paths.config_path.read_text(encoding="utf-8")
+
+
+@pytest.mark.asyncio
+async def test_active_turn_budget_and_checkpoint_update(tmp_path: Path) -> None:
+    def model_tool(step: str) -> AssistantMessage:
+        return AssistantMessage(content=[ToolCall(step, "read", {"path": "fixture"})])
+
+    runtime = AgentRuntime(cwd=tmp_path, paths=AgentPaths(home=tmp_path / "state"),
+                           provider=ScriptedProvider([
+                               AssistantMessage(content=[ToolCall("save", "save_checkpoint", {
+                                   "task_id": "fixture", "goal": "New goal",
+                               })]),
+                               AssistantMessage.text("Saved"),
+                           ]))
+    try:
+        runtime.save_task_checkpoint(task_id="fixture", goal="Old goal", blockers=[CheckpointItem("Keep this blocker")])
+        runtime.set_active_task("")
+        await runtime.prompt("Update the fixture goal.")
+        checkpoint = runtime.get_active_checkpoint()
+        assert checkpoint is not None
+        assert checkpoint.goal == "New goal"
+        assert [entry.text for entry in checkpoint.blockers] == ["Keep this blocker"]
+
+        harness = runtime.harness
+        harness.context_window, harness.output_reserve, harness.safety_margin = 3000, 500, 450
+        history = [UserMessage("Keep the current request")]
+        for step in ("first", "second"):
+            history.extend([model_tool(step), ToolResultMessage(step, "read", [TextContent("x" * 9000)])])
+        messages = harness.build_context(history, base_system_prompt="Fixture", session_id=runtime.session.id)
+        assert sum(isinstance(message, ToolResultMessage) for message in messages) == 2
+        assert any(isinstance(message, UserMessage) and message.content == "Keep the current request" for message in messages)
+        assert harness.last_budget_decision.estimated_tokens <= harness.last_budget_decision.hard_limit
+    finally:
+        await runtime.aclose()

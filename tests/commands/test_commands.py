@@ -41,7 +41,7 @@ async def test_command_registry_suggestions_and_execution(tmp_path: Path) -> Non
 
         r_tools = await registry.execute(runtime, "/tools")
         assert not r_tools.is_error
-        assert "read" in r_tools.output and "bash" in r_tools.output
+        assert "read" in r_tools.output and "bash" not in r_tools.output
 
         r_sys = await registry.execute(runtime, "/system")
         assert "Workspace:" in r_sys.output

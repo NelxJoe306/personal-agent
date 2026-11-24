@@ -56,15 +56,14 @@ def is_failover_error(exc: BaseException) -> bool:
         ),
     ):
         return True
-    status_code = getattr(exc, "status_code", None)
+    status_code = getattr(exc, "status_code", getattr(exc, "status", None))
     if isinstance(status_code, int) and status_code in RETRYABLE_STATUS_CODES:
         return True
     response = getattr(exc, "response", None)
     resp_status = getattr(response, "status_code", None)
     if isinstance(resp_status, int) and resp_status in RETRYABLE_STATUS_CODES:
         return True
-    msg = str(exc).lower()
-    return any(phrase in msg for phrase in _RETRYABLE_ERROR_PHRASES)
+    return is_failover_error_text(str(exc))
 
 
 @dataclass(slots=True)
@@ -145,6 +144,7 @@ class FailoverProvider:
         last_exc: Exception | None = None
 
         for idx, target in enumerate(candidates):
+            cancel.raise_if_cancelled()
             model_info = target.model if isinstance(target.model, ModelInfo) else None
             target_req = replace(
                 request,
@@ -152,17 +152,27 @@ class FailoverProvider:
                 model_info=model_info,
             )
             emitted_any = False
+            start_event: ModelEvent | None = None
             failed_over_event = False
             stream_iter = target.provider.stream(target_req, cancel).__aiter__()
             try:
                 while True:
                     # Time ONLY awaiting the next provider event; never wrap `yield`
                     # so slow consumers or long healthy streams are not timed out.
+                    timeout = asyncio.timeout(self.request_timeout)
                     try:
-                        async with asyncio.timeout(self.request_timeout):
+                        async with timeout:
                             event = await anext(stream_iter)
                     except StopAsyncIteration:
+                        if timeout.expired():
+                            raise TimeoutError("Provider stream timed out") from None
                         break
+                    # Some providers catch cancellation and return an aborted event instead.
+                    if timeout.expired() and not cancel.cancelled:
+                        raise TimeoutError("Provider stream timed out")
+                    if event.type == "start":
+                        start_event = event
+                        continue
                     if event.type == "error":
                         reason = str(getattr(event, "reason", "") or "")
                         err_msg = str(
@@ -179,8 +189,13 @@ class FailoverProvider:
                             self.failover_count += 1
                             failed_over_event = True
                             break
+                        if start_event is not None:
+                            yield start_event
                         yield event
                         return
+                    if start_event is not None:
+                        yield start_event
+                        start_event = None
                     emitted_any = True
                     yield event
                 if failed_over_event:
