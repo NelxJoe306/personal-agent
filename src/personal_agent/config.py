@@ -5,6 +5,7 @@ import os
 import shutil
 import tempfile
 from dataclasses import asdict, dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
@@ -262,6 +263,15 @@ def _load_config_file(path: Path, secrets: dict[str, str]) -> AppConfig:
     return AppConfig(timeouts=timeouts, schema_version=CONFIG_SCHEMA_VERSION)
 
 
+def _quarantine_corrupt_file(path: Path) -> Path | None:
+    if not path.exists():
+        return None
+    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+    corrupt_copy = path.parent / f"{path.name}.corrupt.{stamp}"
+    shutil.copy2(path, corrupt_copy)
+    return corrupt_copy
+
+
 def load_config(paths: AgentPaths | None = None) -> AppConfig:
     resolved = paths or AgentPaths()
     if not resolved.config_path.exists():
@@ -270,19 +280,24 @@ def load_config(paths: AgentPaths | None = None) -> AppConfig:
     try:
         return _load_config_file(resolved.config_path, secrets)
     except Exception as exc:
+        quarantined = _quarantine_corrupt_file(resolved.config_path)
+        saved_note = f" (corrupt copy: {quarantined.name})" if quarantined else ""
         if resolved.config_backup_path.exists():
             try:
                 recovered = _load_config_file(resolved.config_backup_path, secrets)
                 shutil.copy2(resolved.config_backup_path, resolved.config_path)
                 recovered.recovery_notice = (
                     f"config.json damaged ({type(exc).__name__}); "
-                    f"auto-recovered from last_known_good backup."
+                    f"auto-recovered from last_known_good backup{saved_note}."
                 )
                 return recovered
             except Exception:
                 pass
         return AppConfig(
-            recovery_notice=f"config.json unreadable ({type(exc).__name__}); started with empty defaults."
+            recovery_notice=(
+                f"config.json unreadable ({type(exc).__name__}); "
+                f"started with empty defaults{saved_note}."
+            )
         )
 
 
@@ -394,22 +409,28 @@ def build_routed_provider(
         return prov, mdl
 
     targets = [ProviderTarget(name=profile_name, provider=prov, model=mdl)]
+    skipped: list[tuple[str, str]] = []
     seen = {profile_name}
     for fb_name in primary.fallback_profiles:
-        if fb_name in seen or fb_name not in config.profiles:
+        if fb_name in seen:
             continue
         seen.add(fb_name)
+        if fb_name not in config.profiles:
+            skipped.append((fb_name, "profile not found"))
+            continue
         try:
             fb_prov, fb_mdl = build_provider_and_model(config.profiles[fb_name])
             targets.append(ProviderTarget(name=fb_name, provider=fb_prov, model=fb_mdl))
-        except Exception:
+        except Exception as exc:
+            skipped.append((fb_name, f"{type(exc).__name__}: {exc}"))
             continue
-    if len(targets) == 1:
+    if len(targets) == 1 and not skipped:
         return prov, mdl
     router = FailoverProvider(
         targets,
         cooldown_seconds=primary.cooldown_seconds,
         request_timeout=config.timeouts.model_request_timeout,
+        skipped_fallbacks=skipped,
     )
     return router, mdl
 

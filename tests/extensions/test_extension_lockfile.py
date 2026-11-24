@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from personal_agent.extensions import ExtensionInstallError, ExtensionLockStore
+from personal_agent.extensions import ExtensionInstallError, ExtensionLockStore, hash_extension_tree
 
 
 def test_extension_install_verify_and_tamper_detection(tmp_path: Path) -> None:
@@ -65,8 +65,22 @@ def test_extension_lockfile_recovers_from_backup(tmp_path: Path) -> None:
     store.install_local("ext2", ext2, version="1.0.0")
     assert store.backup_lock_path.exists()
 
-    # Corrupt lock.json and ensure automatic recovery from lock.json.bak
+    # Corrupt lock.json and ensure automatic recovery from lock.json.bak + quarantine copy
     store.lock_path.write_text("not-valid-json", encoding="utf-8")
     recovered = store.load_entries()
     assert "ext1" in recovered
     assert "recovered" in store.last_recovery_notice
+    assert len(list(store.extensions_dir.glob("lock.json.corrupt.*"))) == 1
+
+
+def test_hash_extension_tree_prevents_split_merge_collision(tmp_path: Path) -> None:
+    single = tmp_path / "single"
+    single.mkdir()
+    (single / "a").write_bytes(b"x\x00b\x00y")
+
+    split = tmp_path / "split"
+    split.mkdir()
+    (split / "a").write_bytes(b"x")
+    (split / "b").write_bytes(b"y")
+
+    assert hash_extension_tree(single) != hash_extension_tree(split)

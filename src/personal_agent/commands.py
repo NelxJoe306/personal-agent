@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any, Literal
@@ -188,7 +189,7 @@ def create_default_command_registry() -> CommandRegistry:
         )
 
     async def _health(runtime: AgentRuntime, _args: str) -> CommandResult:
-        diag = runtime.runtime_diagnostics()
+        diag = await asyncio.to_thread(runtime.runtime_diagnostics)
         t = diag["timeouts"]
         q = diag["queue"]
         lines = [
@@ -202,15 +203,23 @@ def create_default_command_registry() -> CommandRegistry:
             for th in diag["provider_health"]:
                 state = f"cooldown {th.cooldown_remaining_s}s" if th.in_cooldown else "healthy"
                 lines.append(f"  [#667085]provider[/]    {th.name} ({th.model}) -> {state}, failures={th.failure_count}")
-        lock_checks = diag["extension_lock_checks"]
-        if lock_checks:
-            ok_count = sum(1 for c in lock_checks if c.ok)
-            lines.append(f"  [#667085]ext-locks[/]   {ok_count}/{len(lock_checks)} verified")
-            for c in lock_checks:
-                if not c.ok:
-                    lines.append(f"    [#ff4f4f]✖[/] {c.name}: {c.detail}")
+        if diag["skipped_fallbacks"]:
+            for fb_name, reason in diag["skipped_fallbacks"]:
+                lines.append(f"  [#ff4f4f]fallback[/]    {fb_name} skipped: {reason}")
+        if diag["extension_lock_recovery"]:
+            lines.append(f"  [#ff4f4f]ext-lock[/]    {diag['extension_lock_recovery']}")
+        if diag["extension_lock_error"]:
+            lines.append(f"  [#ff4f4f]ext-locks[/]   error: {diag['extension_lock_error']}")
         else:
-            lines.append("  [#667085]ext-locks[/]   0 local extensions locked")
+            lock_checks = diag["extension_lock_checks"]
+            if lock_checks:
+                ok_count = sum(1 for c in lock_checks if c.ok)
+                lines.append(f"  [#667085]ext-locks[/]   {ok_count}/{len(lock_checks)} verified")
+                for c in lock_checks:
+                    if not c.ok:
+                        lines.append(f"    [#ff4f4f]✖[/] {c.name}: {c.detail}")
+            else:
+                lines.append("  [#667085]ext-locks[/]   0 local extensions locked")
         return CommandResult(output="\n".join(lines))
 
     async def _clear(runtime: AgentRuntime, _args: str) -> CommandResult:

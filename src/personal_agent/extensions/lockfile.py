@@ -42,15 +42,21 @@ def _utc_now() -> str:
 
 
 def hash_extension_tree(root: Path) -> str:
-    """Compute a deterministic SHA-256 digest over a file or directory tree."""
+    """Compute a collision-resistant SHA-256 digest over a file or directory tree.
+
+    Each file is hashed independently and combined using explicit path byte-length
+    prefixes so splitting/merging files or embedding NUL bytes cannot collide.
+    """
     target = root.resolve()
     if not target.exists():
         raise FileNotFoundError(f"Extension path does not exist: {target}")
     digest = hashlib.sha256()
     if target.is_file():
-        digest.update(target.name.encode("utf-8"))
-        digest.update(b"\x00")
-        digest.update(target.read_bytes())
+        name_bytes = target.name.encode("utf-8")
+        file_sha = hashlib.sha256(target.read_bytes()).hexdigest()
+        digest.update(f"S:{len(name_bytes)}:".encode("utf-8"))
+        digest.update(name_bytes)
+        digest.update(f":{file_sha}\n".encode("utf-8"))
         return digest.hexdigest()
 
     files: list[Path] = []
@@ -64,11 +70,11 @@ def hash_extension_tree(root: Path) -> str:
     files.sort(key=lambda p: p.relative_to(target).as_posix())
 
     for path in files:
-        rel = path.relative_to(target).as_posix()
-        digest.update(rel.encode("utf-8"))
-        digest.update(b"\x00")
-        digest.update(path.read_bytes())
-        digest.update(b"\x00")
+        rel_bytes = path.relative_to(target).as_posix().encode("utf-8")
+        file_sha = hashlib.sha256(path.read_bytes()).hexdigest()
+        digest.update(f"F:{len(rel_bytes)}:".encode("utf-8"))
+        digest.update(rel_bytes)
+        digest.update(f":{file_sha}\n".encode("utf-8"))
     return digest.hexdigest()
 
 
@@ -85,6 +91,14 @@ class ExtensionLockStore:
         self.backup_lock_path = self.extensions_dir / "lock.json.bak"
         self.last_recovery_notice: str = ""
 
+    def _quarantine_corrupt_lock(self) -> Path | None:
+        if not self.lock_path.exists():
+            return None
+        stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+        dest = self.extensions_dir / f"lock.json.corrupt.{stamp}"
+        shutil.copy2(self.lock_path, dest)
+        return dest
+
     def load_entries(self) -> dict[str, ExtensionLockEntry]:
         self.last_recovery_notice = ""
         if not self.lock_path.exists():
@@ -92,13 +106,15 @@ class ExtensionLockStore:
         try:
             return self._parse_lock_file(self.lock_path)
         except Exception as exc:
+            quarantined = self._quarantine_corrupt_lock()
             if self.backup_lock_path.exists():
                 try:
                     entries = self._parse_lock_file(self.backup_lock_path)
                     shutil.copy2(self.backup_lock_path, self.lock_path)
+                    saved_note = f" (corrupt copy: {quarantined.name})" if quarantined else ""
                     self.last_recovery_notice = (
                         f"extensions/lock.json corrupted ({type(exc).__name__}); "
-                        f"recovered from last_known_good backup."
+                        f"recovered from last_known_good backup{saved_note}."
                     )
                     return entries
                 except Exception:

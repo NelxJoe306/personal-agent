@@ -6,14 +6,34 @@ from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, replace
 from typing import Any
 
+import httpx
 from pi_python import CancelToken, ModelEvent, ModelInfo, ModelRequest
 
 RETRYABLE_STATUS_CODES = {408, 429, 500, 502, 503, 504}
+_RETRYABLE_ERROR_PHRASES = (
+    "rate limit",
+    "rate_limit",
+    "too many requests",
+    "insufficient_quota",
+    "quota exceeded",
+    "service unavailable",
+    "overloaded",
+)
 
 
 def is_failover_error(exc: BaseException) -> bool:
     """Decide whether a provider error should trigger cooldown and failover."""
-    if isinstance(exc, (TimeoutError, asyncio.TimeoutError, ConnectionError, OSError)):
+    if isinstance(
+        exc,
+        (
+            TimeoutError,
+            asyncio.TimeoutError,
+            ConnectionError,
+            httpx.TimeoutException,
+            httpx.NetworkError,
+            httpx.RemoteProtocolError,
+        ),
+    ):
         return True
     status_code = getattr(exc, "status_code", None)
     if isinstance(status_code, int) and status_code in RETRYABLE_STATUS_CODES:
@@ -23,8 +43,7 @@ def is_failover_error(exc: BaseException) -> bool:
     if isinstance(resp_status, int) and resp_status in RETRYABLE_STATUS_CODES:
         return True
     msg = str(exc).lower()
-    keywords = ("429", "rate limit", "rate_limit", "quota", "overloaded", "temporarily unavailable", "502", "503", "504", "timeout")
-    return any(k in msg for k in keywords)
+    return any(phrase in msg for phrase in _RETRYABLE_ERROR_PHRASES)
 
 
 @dataclass(slots=True)
@@ -60,6 +79,7 @@ class FailoverProvider:
         *,
         cooldown_seconds: float = 60.0,
         request_timeout: float = 60.0,
+        skipped_fallbacks: list[tuple[str, str]] | None = None,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         if not targets:
@@ -69,6 +89,7 @@ class FailoverProvider:
         self.targets = list(targets)
         self.cooldown_seconds = cooldown_seconds
         self.request_timeout = request_timeout
+        self.skipped_fallbacks: list[tuple[str, str]] = list(skipped_fallbacks or [])
         self._clock = clock
         self.failover_count = 0
         self.last_served_target: str = targets[0].name
@@ -110,11 +131,18 @@ class FailoverProvider:
                 model_info=model_info,
             )
             emitted_any = False
+            stream_iter = target.provider.stream(target_req, cancel).__aiter__()
             try:
-                async with asyncio.timeout(self.request_timeout):
-                    async for event in target.provider.stream(target_req, cancel):
-                        emitted_any = True
-                        yield event
+                while True:
+                    # Time ONLY awaiting the next provider event; never wrap `yield`
+                    # so slow consumers or long healthy streams are not timed out.
+                    try:
+                        async with asyncio.timeout(self.request_timeout):
+                            event = await anext(stream_iter)
+                    except StopAsyncIteration:
+                        break
+                    emitted_any = True
+                    yield event
                 target.cooldown_until = 0.0
                 target.last_error = ""
                 self.last_served_target = target.name
@@ -123,16 +151,18 @@ class FailoverProvider:
                 raise
             except Exception as exc:
                 last_exc = exc
-                if emitted_any or not is_failover_error(exc) or idx == len(candidates) - 1:
-                    if is_failover_error(exc):
-                        target.failure_count += 1
-                        target.last_error = f"{type(exc).__name__}: {exc}"
-                        target.cooldown_until = self._clock() + self.cooldown_seconds
+                retryable = is_failover_error(exc)
+                if retryable:
+                    target.failure_count += 1
+                    target.last_error = f"{type(exc).__name__}: {exc}"
+                    target.cooldown_until = self._clock() + self.cooldown_seconds
+                if emitted_any or not retryable or idx == len(candidates) - 1:
                     raise
-                target.failure_count += 1
-                target.last_error = f"{type(exc).__name__}: {exc}"
-                target.cooldown_until = self._clock() + self.cooldown_seconds
                 self.failover_count += 1
+            finally:
+                aclose = getattr(stream_iter, "aclose", None)
+                if callable(aclose):
+                    await aclose()
 
         if last_exc is not None:
             raise last_exc

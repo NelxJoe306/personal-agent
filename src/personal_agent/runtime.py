@@ -574,12 +574,26 @@ class AgentRuntime:
             if isinstance(self._provider, FailoverProvider)
             else []
         )
+        skipped_fallbacks = (
+            list(self._provider.skipped_fallbacks)
+            if isinstance(self._provider, FailoverProvider)
+            else []
+        )
+        lock_error = ""
+        try:
+            lock_checks = self.extension_lock.verify_all()
+        except Exception as exc:
+            lock_checks = []
+            lock_error = f"{type(exc).__name__}: {exc}"
         return {
             "recovery_notice": self.config.recovery_notice,
             "timeouts": self.timeouts,
             "provider_health": provider_health,
+            "skipped_fallbacks": skipped_fallbacks,
             "extensions_health": self.extensions.health_report(),
-            "extension_lock_checks": self.extension_lock.verify_all(),
+            "extension_lock_checks": lock_checks,
+            "extension_lock_error": lock_error,
+            "extension_lock_recovery": self.extension_lock.last_recovery_notice,
             "queue": {
                 "pending": self.background_queue.pending_count,
                 "max_pending": self.background_queue.max_pending,

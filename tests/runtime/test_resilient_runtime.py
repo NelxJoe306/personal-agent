@@ -9,9 +9,15 @@ import pytest
 from pi_python import Agent, AssistantMessage, CancelToken, ModelEvent, ModelRequest
 
 from personal_agent.commands import create_default_command_registry
-from personal_agent.config import AppConfig, ModelProfile, load_config, save_config
+from personal_agent.config import (
+    AppConfig,
+    ModelProfile,
+    build_routed_provider,
+    load_config,
+    save_config,
+)
 from personal_agent.paths import AgentPaths
-from personal_agent.provider_router import FailoverProvider, ProviderTarget
+from personal_agent.provider_router import FailoverProvider, ProviderTarget, is_failover_error
 from personal_agent.runtime import AgentRuntime
 from personal_agent.runtime_ext import (
     BoundedWorkQueue,
@@ -217,6 +223,8 @@ async def test_config_last_known_good_recovery_and_health_command(tmp_path: Path
     paths.config_path.write_text("{corrupted-json", encoding="utf-8")
     rt = AgentRuntime(cwd=tmp_path, paths=paths, provider=_OkProvider("ok", "mock"), model="mock")
     try:
+        corrupt_copies = list(paths.home.glob("config.json.corrupt.*"))
+        assert len(corrupt_copies) >= 1
         registry = create_default_command_registry()
         res = await registry.execute(rt, "/health")
         assert not res.is_error
@@ -224,3 +232,119 @@ async def test_config_last_known_good_recovery_and_health_command(tmp_path: Path
         assert "recovery" in res.output
     finally:
         await rt.aclose()
+
+
+@pytest.mark.asyncio
+async def test_failover_mid_stream_timeout_and_slow_consumer() -> None:
+    class _MidStreamStallProvider:
+        async def stream(self, request: ModelRequest, cancel: CancelToken) -> AsyncIterator[ModelEvent]:
+            yield ModelEvent.text("partial ")
+            await asyncio.sleep(0.3)
+            yield ModelEvent.done(AssistantMessage.text("partial done", model="p1"))
+
+    class _MultiChunkProvider:
+        async def stream(self, request: ModelRequest, cancel: CancelToken) -> AsyncIterator[ModelEvent]:
+            for part in ("a", "b", "c", "d"):
+                await asyncio.sleep(0.03)
+                yield ModelEvent.text(part)
+            yield ModelEvent.done(AssistantMessage.text("abcd", model="p1"))
+
+    backup = _OkProvider("backup", "backup-model")
+    # 1. Mid-stream stall times out, records cooldown, and does NOT fail over after partial output
+    stall_router = FailoverProvider(
+        [
+            ProviderTarget("primary", _MidStreamStallProvider(), "p1"),
+            ProviderTarget("backup", backup, "backup-model"),
+        ],
+        cooldown_seconds=30.0,
+        request_timeout=0.08,
+    )
+    seen: list[ModelEvent] = []
+    with pytest.raises(TimeoutError):
+        async for ev in stall_router.stream(ModelRequest(messages=[]), CancelToken()):
+            seen.append(ev)
+    assert len(seen) == 1
+    assert backup.calls == 0
+    assert stall_router.health_snapshot()[0].in_cooldown is True
+    assert stall_router.health_snapshot()[0].failure_count == 1
+
+    # 2. Slow consumer between yields + long healthy stream (> request_timeout total) must NOT timeout
+    healthy_router = FailoverProvider(
+        [ProviderTarget("primary", _MultiChunkProvider(), "p1")],
+        cooldown_seconds=30.0,
+        request_timeout=0.08,
+    )
+    chunks: list[str] = []
+    async for ev in healthy_router.stream(ModelRequest(messages=[]), CancelToken()):
+        if ev.type == "text_delta":
+            chunks.append(ev.delta)
+            # Consumer takes longer than request_timeout between yields!
+            await asyncio.sleep(0.12)
+    assert "".join(chunks) == "abcd"
+    assert healthy_router.health_snapshot()[0].failure_count == 0
+
+
+def test_is_failover_error_rejects_local_oserror_and_arbitrary_numbers() -> None:
+    assert is_failover_error(FileNotFoundError("no such file")) is False
+    assert is_failover_error(PermissionError("access denied")) is False
+    assert is_failover_error(ValueError("line 502 has syntax error")) is False
+    assert is_failover_error(TimeoutError("upstream timed out")) is True
+    assert is_failover_error(_RateLimitedError("429")) is True
+
+
+@pytest.mark.asyncio
+async def test_build_routed_provider_surfaces_skipped_fallbacks_and_corrupt_lock_in_health(
+    tmp_path: Path,
+) -> None:
+    paths = AgentPaths(home=tmp_path / "pa-home")
+    cfg = AppConfig()
+    cfg.upsert_profile(
+        "primary",
+        ModelProfile(
+            provider="magpie",
+            model="group/daily",
+            fallback_profiles=["missing-prof", "broken-anthropic"],
+        ),
+        activate=True,
+    )
+    # Anthropic without API key fails to build and should be recorded in skipped_fallbacks
+    cfg.upsert_profile(
+        "broken-anthropic",
+        ModelProfile(provider="anthropic", model="claude-sonnet-4-5", api_key=""),
+        activate=False,
+    )
+    save_config(cfg, paths)
+
+    router, _ = build_routed_provider(cfg, "primary")
+    assert isinstance(router, FailoverProvider)
+    skipped_names = {name for name, _ in router.skipped_fallbacks}
+    assert skipped_names == {"missing-prof", "broken-anthropic"}
+    await router.aclose()
+
+    # Corrupt extensions/lock.json without backup -> /health must not crash
+    paths.extensions_dir.mkdir(parents=True, exist_ok=True)
+    paths.extensions_lock_path.write_text("{bad-lock", encoding="utf-8")
+
+    rt = AgentRuntime(cwd=tmp_path, paths=paths)
+    try:
+        registry = create_default_command_registry()
+        res = await registry.execute(rt, "/health")
+        assert not res.is_error
+        assert "missing-prof" in res.output
+        assert "broken-anthropic" in res.output
+        assert "ext-locks" in res.output and "error" in res.output
+    finally:
+        await rt.aclose()
+
+
+def test_corrupt_config_without_backup_quarantines_file(tmp_path: Path) -> None:
+    paths = AgentPaths(home=tmp_path / "pa-home")
+    paths.home.mkdir(parents=True, exist_ok=True)
+    paths.config_path.write_text("{broken-without-bak", encoding="utf-8")
+
+    cfg = load_config(paths)
+    assert cfg.active is None
+    assert "corrupt copy" in cfg.recovery_notice
+    copies = list(paths.home.glob("config.json.corrupt.*"))
+    assert len(copies) == 1
+    assert copies[0].read_text(encoding="utf-8") == "{broken-without-bak"
