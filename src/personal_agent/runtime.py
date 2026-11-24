@@ -110,6 +110,7 @@ class AgentRuntime:
         model: Any | None = None,
         system_prompt: str = DEFAULT_SYSTEM_PROMPT,
         session_id: str | None = None,
+        require_existing_session: bool = False,
     ) -> None:
         self.cwd = cwd.resolve()
         self.paths = paths or AgentPaths()
@@ -150,6 +151,8 @@ class AgentRuntime:
             self._activate_from_profile(self.config.active)
 
         existing = self.store.get_session(session_id) if session_id else None
+        if session_id and require_existing_session and existing is None:
+            raise KeyError(f"未找到会话：{session_id}")
         if existing is not None:
             self.session = existing
             self._session_persisted = True
@@ -217,6 +220,8 @@ class AgentRuntime:
             self._resolved_display_name = ""
             self._thinking_level = validate_thinking_level(profile.thinking_level)
             self._owns_provider = True
+            self.harness.context_window = max(4096, profile.context_window)
+            self.harness.output_reserve = max(256, min(profile.max_tokens, profile.context_window // 2))
             return True
         except Exception:
             self._provider = None
@@ -511,6 +516,7 @@ class AgentRuntime:
         self._model_calls = 0
         self._total_duration_ms = 0
         self._window_message_ids = []
+        self.set_active_task("")
         self.harness.active_session_id = self.session.id
         if self._provider is not None:
             if self._agent is not None:
@@ -535,9 +541,18 @@ class AgentRuntime:
         self._window_message_ids = [
             r.id for r in self.store.list_ledger_records(record.id, limit=100_000)
         ]
+        self.set_active_task("")
         self.harness.active_session_id = record.id
-        await self._close_agent_and_provider()
-        self._restore_model_for_session(record)
+        has_restorable_model = bool(
+            record.model
+            or (record.profile_name and record.profile_name in self.config.profiles)
+            or record.provider == "injected"
+        )
+        if has_restorable_model:
+            await self._close_agent_and_provider()
+            self._restore_model_for_session(record)
+        elif self._agent is not None:
+            await self._agent.aclose()
         if self._provider is not None:
             self._build_agent(
                 self._provider,

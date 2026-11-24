@@ -62,7 +62,7 @@ def _estimate_message_tokens(msg: Message) -> int:
 
 
 def _group_atomic_turns(messages: list[Message]) -> list[list[Message]]:
-    """Group messages so Assistant tool_calls and their following ToolResultMessages stay atomic."""
+    """Group user prompt + assistant tool_calls + following ToolResultMessages so tool calls never lose their trigger."""
     groups: list[list[Message]] = []
     idx = 0
     n = len(messages)
@@ -70,6 +70,21 @@ def _group_atomic_turns(messages: list[Message]) -> list[list[Message]]:
         msg = messages[idx]
         group = [msg]
         idx += 1
+        # If a UserMessage is immediately followed by an AssistantMessage with tool calls, bind them together
+        if isinstance(msg, UserMessage) and idx < n and not isinstance(messages[idx], UserMessage):
+            next_msg = messages[idx]
+            has_tool_call = isinstance(getattr(next_msg, "content", None), list) and any(
+                getattr(b, "type", None) == "tool_call" or hasattr(b, "arguments")
+                for b in getattr(next_msg, "content", [])
+            )
+            if has_tool_call:
+                group.append(next_msg)
+                idx += 1
+                while idx < n and isinstance(messages[idx], ToolResultMessage):
+                    group.append(messages[idx])
+                    idx += 1
+                groups.append(group)
+                continue
         while idx < n and isinstance(messages[idx], ToolResultMessage):
             group.append(messages[idx])
             idx += 1
@@ -80,6 +95,16 @@ def _group_atomic_turns(messages: list[Message]) -> list[list[Message]]:
 def _is_probable_text(raw: bytes) -> bool:
     sample = raw[:4096]
     if b"\x00" in sample:
+        return False
+    # Trim up to 3 trailing bytes if slice cut through a multi-byte UTF-8 character
+    if len(raw) > 4096:
+        for trim in range(4):
+            chunk = sample[: len(sample) - trim] if trim else sample
+            try:
+                chunk.decode("utf-8")
+                return True
+            except UnicodeDecodeError:
+                continue
         return False
     try:
         sample.decode("utf-8")
@@ -107,7 +132,9 @@ class MemoryPreferencesStore:
             return ""
         raw = self.path.read_text(encoding="utf-8", errors="replace").strip()
         if len(raw) > self.max_chars:
-            return raw[: self.max_chars] + "\n... [MEMORY.md truncated to budget]"
+            # Keep the most recent preferences (tail) so newly added items always enter context
+            kept = raw[-self.max_chars :].lstrip()
+            return "... [older MEMORY.md entries truncated to budget]\n" + kept
         return raw
 
     def add_preference(self, text: str) -> str:
@@ -346,6 +373,15 @@ class ContextHarness:
             omitted_count += len(dropped)
 
         trimmed_history = [m for g in kept_groups for m in g]
+
+        # Enforce hard_limit even when a single remaining UserMessage alone exceeds the budget
+        remaining_budget = max(128, hard_limit - system_tokens_est)
+        if len(trimmed_history) == 1 and _estimate_message_tokens(trimmed_history[0]) > remaining_budget:
+            only_msg = trimmed_history[0]
+            if isinstance(only_msg, UserMessage):
+                truncated_text = _truncate_to_token_budget(_message_text(only_msg), remaining_budget)
+                trimmed_history = [UserMessage(truncated_text)]
+                kept_tokens = [_estimate_message_tokens(trimmed_history[0])]
 
         # 3. Compute kept window message IDs ONLY (trimmed messages remain eligible for FTS5 recall!)
         if history_message_ids:

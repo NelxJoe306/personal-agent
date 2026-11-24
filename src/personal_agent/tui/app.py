@@ -444,7 +444,7 @@ class PersonalAgentApp(App[None]):
         if event.key != "tab":
             return
         composer = self.query_one("#composer", Input)
-        if not composer.has_focus or not composer.value.startswith("/"):
+        if not composer.has_focus or not composer.value.startswith("/") or " " in composer.value:
             return
         matches = self.commands.suggest(composer.value, limit=1)
         if matches:

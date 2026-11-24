@@ -308,8 +308,14 @@ def create_default_command_registry() -> CommandRegistry:
             if len(rest) < 2:
                 return CommandResult(output="用法：/checkpoint save <task_id> <目标描述>", is_error=True)
             task_id, goal = rest[0], rest[1]
+            existing = await asyncio.to_thread(runtime.get_active_checkpoint, task_id)
             cp = await asyncio.to_thread(
-                runtime.save_task_checkpoint, task_id=task_id, goal=goal
+                runtime.save_task_checkpoint,
+                task_id=task_id,
+                goal=goal,
+                confirmed_progress=existing.confirmed_progress if existing else (),
+                blockers=existing.blockers if existing else (),
+                next_steps=existing.next_steps if existing else (),
             )
             return CommandResult(output=f"已保存任务检查点 {cp.task_id} v{cp.version}：{cp.goal}")
         task_id = args.strip().split()[0]

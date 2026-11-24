@@ -690,9 +690,10 @@ class SQLiteSessionStore:
         sess_params: list[Any] = [session_id] if session_id is not None else []
 
         match_expr = _fts_trigram_expr(terms)
+        short_terms = [t for t in terms if len(t) < 3]
         rows: list[sqlite3.Row] = []
         with self._connect() as conn:
-            if match_expr:
+            if match_expr and not short_terms:
                 sql = (
                     "SELECT f.message_id, f.session_id, m.seq, m.role, m.text_preview, "
                     "       m.created_at, bm25(ledger_fts) AS rank "
@@ -704,6 +705,36 @@ class SQLiteSessionStore:
                 )
                 params = [match_expr, *sess_params, *excl_params, limit]
                 rows = conn.execute(sql, tuple(params)).fetchall()
+            elif match_expr and short_terms:
+                # Mixed query: combine FTS5 trigram hits (long terms) with parameterized LIKE hits (short terms)
+                sql_fts = (
+                    "SELECT f.message_id, f.session_id, m.seq, m.role, m.text_preview, "
+                    "       m.created_at, bm25(ledger_fts) AS rank "
+                    "FROM ledger_fts f "
+                    "JOIN ledger_messages m ON m.id = f.message_id "
+                    f"WHERE ledger_fts MATCH ?{sess_sql}{excl_sql} "
+                    "ORDER BY rank ASC, m.created_at DESC "
+                    "LIMIT ?;"
+                )
+                fts_rows = conn.execute(sql_fts, tuple([match_expr, *sess_params, *excl_params, limit])).fetchall()
+                like_clauses = " OR ".join("LOWER(f.body) LIKE ? ESCAPE '\\'" for _ in short_terms)
+                like_params = [
+                    "%"
+                    + t.lower().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+                    + "%"
+                    for t in short_terms
+                ]
+                sql_like = (
+                    "SELECT f.message_id, f.session_id, m.seq, m.role, m.text_preview, "
+                    "       m.created_at, -0.5 AS rank "
+                    "FROM ledger_fts f "
+                    "JOIN ledger_messages m ON m.id = f.message_id "
+                    f"WHERE ({like_clauses}){sess_sql}{excl_sql} "
+                    "ORDER BY m.created_at DESC, m.seq DESC "
+                    "LIMIT ?;"
+                )
+                like_rows = conn.execute(sql_like, tuple([*like_params, *sess_params, *excl_params, limit])).fetchall()
+                rows = [*fts_rows, *like_rows]
             else:
                 # Short-token fallback (1-2 char terms like "uv" or "端口" cannot use trigram MATCH)
                 like_clauses = " OR ".join("LOWER(f.body) LIKE ? ESCAPE '\\'" for _ in terms)
