@@ -299,3 +299,88 @@ def test_credential_cleanup_keeps_only_recoverable_snapshots(tmp_path: Path) -> 
     recovered = load_config(paths)
     assert recovered.active is not None and recovered.active.api_key == "second-fixture-key"
     assert len(list(snapshot_dir.glob("*.json"))) == 1
+
+
+def test_polish_status_code_regex_memory_lines_assistant_budget_artifact_redact_and_guard(
+    tmp_path: Path,
+) -> None:
+    """Verify PR #9 polish items: status_code=429, line-boundary MEMORY.md, assistant budget shrink, artifact_id & legacy next-turn redaction, shell guard."""
+    from pi_python import ThinkingContent
+    from personal_agent.harness import ContextHarness, MemoryPreferencesStore
+    from personal_agent.provider_router import is_failover_error_text
+    from personal_agent.storage import LocalBlobStore, SQLiteSessionStore
+    from personal_agent.tools import _guard_shell_command
+
+    # 1. status_code=429 recognized; bare 500 tokens rejected
+    assert is_failover_error_text("Request failed with status_code=429") is True
+    assert is_failover_error_text("status_code: 503") is True
+    assert is_failover_error_text("Prompt exceeds 500 tokens") is False
+
+    # 2. MEMORY.md truncation preserves complete lines (never cuts mid-line)
+    mem = MemoryPreferencesStore(tmp_path / "MEMORY.md", max_chars=120)
+    mem.add_preference("line_one_alpha_padding_1111111111")
+    mem.add_preference("line_two_beta_padding_2222222222")
+    mem.add_preference("line_three_gamma_newest")
+    loaded = mem.load_text()
+    data_lines = [ln for ln in loaded.splitlines() if not ln.startswith("... [")]
+    assert all(ln.startswith("- ") for ln in data_lines)
+    assert "- line_three_gamma_newest" in data_lines
+
+    # 3. _fit_latest_turn shrinks oversized AssistantMessage ThinkingContent/TextContent without error
+    store = SQLiteSessionStore(tmp_path / "agent.db", workspace=tmp_path)
+    harness = ContextHarness(
+        store=store,
+        blobs=LocalBlobStore(tmp_path / "blobs"),
+        memory_md_path=tmp_path / "MEMORY.md",
+        context_window=3_000,
+        output_reserve=500,
+        safety_margin=450,
+    )
+    sess = store.create_session(tmp_path, title="budget-assistant")
+    assembled = harness.build_context(
+        [
+            UserMessage("check file"),
+            AssistantMessage(
+                content=[
+                    ThinkingContent(thinking="T" * 12_000),
+                    ToolCall(id="c_a", name="read", arguments={"path": "a.txt"}),
+                ]
+            ),
+            ToolResultMessage(call_id="c_a", name="read", content=[TextContent(text="ok")]),
+        ],
+        base_system_prompt="base",
+        session_id=sess.id,
+    )
+    assert harness.last_budget_decision is not None
+    assert harness.last_budget_decision.estimated_tokens <= harness.last_budget_decision.hard_limit
+    assert any(isinstance(b, ToolCall) for b in assembled[2].content)  # type: ignore[union-attr]
+
+    # 4. Revocation recognizes artifact_id AND redacts legacy next-turn paraphrases in scope
+    doc = tmp_path / "legacy.md"
+    doc.write_text("LEGACY_TOKEN_8833\n", encoding="utf-8")
+    binding = harness.attach_file(doc, session_id=sess.id)
+    # Simulate legacy ledger rows (no ledger_file_sources rows; tool_result mentions artifact_id only; next turn paraphrases)
+    store.append_messages(
+        sess.id,
+        [
+            UserMessage("read legacy"),
+            AssistantMessage(content=[ToolCall(id="c_l", name="read_attached_file", arguments={"ref": binding.artifact_id})]),
+            ToolResultMessage(
+                call_id="c_l",
+                name="read_attached_file",
+                content=[TextContent(text=f"artifact={binding.artifact_id}\nLEGACY_TOKEN_8833")],
+            ),
+            AssistantMessage.text("First turn saw LEGACY_TOKEN_8833"),
+            UserMessage("repeat it"),
+            AssistantMessage.text("Next turn paraphrase: LEGACY_TOKEN_8833"),
+        ],
+    )
+    assert len(store.search_ledger_fts("LEGACY_TOKEN_8833")) >= 2
+    store.revoke_files(binding.artifact_id, session_id=sess.id)
+    assert store.search_ledger_fts("LEGACY_TOKEN_8833") == []
+
+    # 5. Strengthened best-effort shell guard catches bypasses without false positives
+    _guard_shell_command("grep reboot notes.txt")
+    for bad in ("rm -r -f /", "sudo rm -rf /", "find / -delete"):
+        with pytest.raises(PermissionError):
+            _guard_shell_command(bad)

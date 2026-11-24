@@ -14,12 +14,14 @@ from pi_python import tool
 MAX_READ_CHARS = 32_000
 MAX_BASH_CHARS = 24_000
 
-_CMD_START = r"(?:^|[;&|\n]\s*)"
+_CMD_START = r"(?:^|[;&|\n]\s*)(?:sudo\s+)?"
 _DANGEROUS_SHELL_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(
-        _CMD_START + r"rm\s+(?:-[a-z]*(?:r[a-z]*f|f[a-z]*r)[a-z]*|--recursive\s+--force|--force\s+--recursive)\s+(?:/(?:\s|$|\*)|~(?:\s|$))",
+        _CMD_START
+        + r"rm\s+(?:-[a-z]*(?:r[a-z]*f|f[a-z]*r)[a-z]*|(?:-r\s+-f|-f\s+-r)|(?:--recursive\s+--force|--force\s+--recursive))\s+(?:/(?:\s|$|\*)|~(?:/|\s|$))",
         re.IGNORECASE,
     ),
+    re.compile(_CMD_START + r"find\s+/(?:\s|$)[^\n]*-delete\b", re.IGNORECASE),
     re.compile(_CMD_START + r"(?:del|erase|rd|rmdir)\s+/[sqf\s]+(?:[a-z]:\\|/)", re.IGNORECASE),
     re.compile(_CMD_START + r"remove-item\b[^\n]*-recurse[^\n]*-force[^\n]*(?:[a-z]:\\|/)", re.IGNORECASE),
     re.compile(_CMD_START + r"(?:mkfs(?:\.[a-z0-9]+)?|format\s+[a-z]:|diskpart|shutdown\b|reboot\b)", re.IGNORECASE),
@@ -45,7 +47,7 @@ _WINDOWS_SHELL_GATE = (
 )
 
 
-def _windows_job(pid: int) -> Callable[[], None]:
+def _windows_job(pid: int) -> Callable[[bool], None]:
     import ctypes
     from ctypes import wintypes
 
@@ -75,9 +77,9 @@ def _windows_job(pid: int) -> Callable[[], None]:
         kernel.CloseHandle(job)
         raise
 
-    def stop() -> None:
+    def stop(terminate: bool) -> None:
         try:
-            if not kernel.TerminateJobObject(job, 1):
+            if terminate and not kernel.TerminateJobObject(job, 1):
                 raise ctypes.WinError(ctypes.get_last_error())
         finally:
             kernel.CloseHandle(job)
@@ -189,12 +191,14 @@ def create_coding_tools(cwd: Path, *, private_dir: Path | None = None) -> list[A
             proc = await asyncio.create_subprocess_shell(
                 command, start_new_session=True, stdin=asyncio.subprocess.DEVNULL, **options,
             )
+        terminated = False
         try:
             raw_out, _ = await asyncio.wait_for(
                 proc.communicate(b"1" if stop_job is not None else None),
                 timeout=max(1, timeout_seconds),
             )
         except (TimeoutError, asyncio.CancelledError) as exc:
+            terminated = True
             if stop_job is None:
                 await _stop_posix_group(proc)
             if isinstance(exc, asyncio.CancelledError):
@@ -202,11 +206,12 @@ def create_coding_tools(cwd: Path, *, private_dir: Path | None = None) -> list[A
             return f"exit_code=timeout ({timeout_seconds}s)"
         finally:
             if stop_job is not None:
-                stop_job()
-                try:
-                    await asyncio.wait_for(proc.wait(), timeout=2.0)
-                except TimeoutError:
-                    pass
+                stop_job(terminated)
+                if terminated:
+                    try:
+                        await asyncio.wait_for(proc.wait(), timeout=2.0)
+                    except TimeoutError:
+                        pass
         output = raw_out.decode("utf-8", errors="replace").strip()
         body = _truncate(output, MAX_BASH_CHARS, tail=True) if output else "(no output)"
         return f"exit_code={proc.returncode}\n{body}"

@@ -12,7 +12,7 @@ from pi_python import CancelToken, ModelEvent, ModelInfo, ModelRequest
 
 RETRYABLE_STATUS_CODES = {408, 429, 500, 502, 503, 504}
 _RETRYABLE_STATUS_RE = re.compile(
-    r"(?:(?:\bhttp(?:/\d(?:\.\d)?)?\s+|\bstatus(?:\s+code)?\s*[:=]?\s*|\berror\s*[:=]?\s*|\bcode\s*[:=]?\s*|\()|^)"
+    r"(?:(?:\bhttp(?:/\d(?:\.\d)?)?\s+|\bstatus(?:[\s_]+code)?\s*[:=]?\s*|\berror\s*[:=]?\s*|\bcode\s*[:=]?\s*|\()|^)"
     r"(?:408|429|500|502|503|504)\b",
     re.IGNORECASE,
 )

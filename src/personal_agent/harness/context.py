@@ -8,9 +8,11 @@ from pathlib import Path
 from typing import Any
 
 from pi_python import (
+    AssistantMessage,
     Message,
     SystemMessage,
     TextContent,
+    ThinkingContent,
     ToolResultMessage,
     UserMessage,
     tool,
@@ -73,11 +75,11 @@ def _group_atomic_turns(messages: list[Message]) -> list[list[Message]]:
 
 
 def _fit_latest_turn(messages: list[Message], budget: int) -> list[Message]:
-    """Shorten oversized text without changing tool pairing or dropping the user's turn."""
+    """Shorten oversized text/thinking without changing tool pairing or dropping the user's turn."""
     fitted = list(messages)
-    # Shorten tool output before touching the user's request.
+    # Shorten tool outputs first, then assistant text/thinking (preserving ToolCall blocks), then user request.
     candidates = [
-        index for kind in (ToolResultMessage, UserMessage)
+        index for kind in (ToolResultMessage, AssistantMessage, UserMessage)
         for index, msg in enumerate(fitted) if isinstance(msg, kind)
     ]
     excess = sum(_estimate_message_tokens(msg) for msg in fitted) - budget
@@ -94,7 +96,13 @@ def _fit_latest_turn(messages: list[Message], budget: int) -> list[Message]:
             for block_index, block in enumerate(blocks):
                 if excess <= 0:
                     break
-                if isinstance(block, TextContent):
+                if isinstance(block, ThinkingContent):
+                    target = max(0, estimate_message_tokens(UserMessage(block.thinking)) - excess)
+                    blocks[block_index] = replace(block, thinking=_truncate_to_token_budget(block.thinking, target))
+                    shortened = _estimate_message_tokens(replace(msg, content=blocks))
+                    excess += shortened - original
+                    original = shortened
+                elif isinstance(block, TextContent):
                     target = max(0, estimate_message_tokens(UserMessage(block.text)) - excess)
                     blocks[block_index] = replace(block, text=_truncate_to_token_budget(block.text, target))
                     shortened = _estimate_message_tokens(replace(msg, content=blocks))
@@ -151,11 +159,25 @@ class MemoryPreferencesStore:
         if not self.path.is_file():
             return ""
         raw = self.path.read_text(encoding="utf-8", errors="replace").strip()
-        if len(raw) > self.max_chars:
-            # Keep the most recent preferences (tail) so newly added items always enter context
-            kept = raw[-self.max_chars :].lstrip()
-            return "... [older MEMORY.md entries truncated to budget]\n" + kept
-        return raw
+        if len(raw) <= self.max_chars:
+            return raw
+        # Keep complete lines from the bottom up so newly added preferences are never cut mid-line
+        header = "... [older MEMORY.md entries truncated to budget]\n"
+        budget = max(32, self.max_chars - len(header))
+        lines = raw.splitlines()
+        kept_lines: list[str] = []
+        used = 0
+        for line in reversed(lines):
+            addition = len(line) + (1 if kept_lines else 0)
+            if kept_lines and used + addition > budget:
+                break
+            if not kept_lines and len(line) > budget:
+                kept_lines.append(line[-budget:])
+                break
+            kept_lines.append(line)
+            used += addition
+        kept_lines.reverse()
+        return header + "\n".join(kept_lines)
 
     def add_preference(self, text: str) -> str:
         clean = " ".join(text.strip().split())

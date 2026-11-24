@@ -1277,29 +1277,65 @@ class SQLiteSessionStore:
         self, conn: sqlite3.Connection, bindings: Sequence[FileBindingRecord]
     ) -> None:
         for binding in bindings:
-            # Legacy read results identify a binding in their output. Include later tool
-            # and assistant messages from that turn even when they do not repeat the ID.
-            rows = conn.execute(
+            # Scope redaction to candidate sessions via indexed lookups instead of full-table scanning.
+            scoped_sessions: set[str] = {binding.session_id}
+            if binding.task_id:
+                for r in conn.execute(
+                    "SELECT DISTINCT session_id FROM file_bindings WHERE task_id = ? "
+                    "UNION SELECT DISTINCT session_id FROM task_checkpoints WHERE task_id = ?;",
+                    (binding.task_id, binding.task_id),
+                ).fetchall():
+                    scoped_sessions.add(str(r["session_id"]))
+            for r in conn.execute(
                 """
-                WITH legacy_reads AS (
-                    SELECT session_id, seq,
-                           (SELECT MIN(seq) FROM ledger_messages next_message
-                            WHERE next_message.session_id = result.session_id
-                              AND next_message.seq > result.seq AND next_message.role = 'user') AS next_turn
-                    FROM ledger_messages result
-                    WHERE result.role = 'tool_result' AND instr(result.payload_json, ?) > 0
-                )
-                SELECT message.id, message.payload_json FROM ledger_messages message
-                WHERE message.role IN ('tool_result', 'assistant')
-                  AND (message.id IN (SELECT message_id FROM ledger_file_sources WHERE binding_id = ?)
-                       OR instr(message.payload_json, ?) > 0
-                       OR EXISTS (
-                           SELECT 1 FROM legacy_reads
-                           WHERE legacy_reads.session_id = message.session_id AND message.seq >= legacy_reads.seq
-                             AND (legacy_reads.next_turn IS NULL OR message.seq < legacy_reads.next_turn)
-                       ));
+                SELECT DISTINCT m.session_id
+                FROM ledger_file_sources s
+                JOIN ledger_messages m ON m.id = s.message_id
+                WHERE s.binding_id = ?;
                 """,
-                (binding.id, binding.id, binding.id),
+                (binding.id,),
+            ).fetchall():
+                scoped_sessions.add(str(r["session_id"]))
+
+            sess_list = sorted(scoped_sessions)
+            sess_ph = ",".join("?" for _ in sess_list)
+
+            # Match provenance-tracked messages, direct binding_id/artifact_id hits in scope,
+            # and legacy post-read assistant/tool_result messages in sessions that read this binding.
+            rows = conn.execute(
+                f"""
+                WITH legacy_reads AS (
+                    SELECT session_id, MIN(seq) AS first_seq
+                    FROM ledger_messages
+                    WHERE session_id IN ({sess_ph})
+                      AND role = 'tool_result'
+                      AND (instr(payload_json, ?) > 0 OR instr(payload_json, ?) > 0)
+                    GROUP BY session_id
+                )
+                SELECT message.id, message.payload_json
+                FROM ledger_messages message
+                WHERE message.session_id IN ({sess_ph})
+                  AND message.role IN ('tool_result', 'assistant')
+                  AND (
+                      message.id IN (SELECT message_id FROM ledger_file_sources WHERE binding_id = ?)
+                      OR instr(message.payload_json, ?) > 0
+                      OR instr(message.payload_json, ?) > 0
+                      OR EXISTS (
+                          SELECT 1 FROM legacy_reads
+                          WHERE legacy_reads.session_id = message.session_id
+                            AND message.seq >= legacy_reads.first_seq
+                      )
+                  );
+                """,
+                (
+                    *sess_list,
+                    binding.id,
+                    binding.artifact_id,
+                    *sess_list,
+                    binding.id,
+                    binding.id,
+                    binding.artifact_id,
+                ),
             ).fetchall()
             for row in rows:
                 payload = json.loads(str(row["payload_json"]))
