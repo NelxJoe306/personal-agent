@@ -523,3 +523,53 @@ def test_minor_hardening_size_limit_binary_preview_suffix_id_and_system_cap(tmp_
     assert harness.last_budget_decision is not None
     assert harness.last_budget_decision.estimated_tokens <= harness.last_budget_decision.hard_limit
     assert "[binary file:" in harness.read_bound_file("icon.png", session_id=sess.id)
+
+
+@pytest.mark.asyncio
+async def test_context_harness_preserves_tool_declarations_and_syncs_response_model(tmp_path: Path) -> None:
+    """Regression: transform_context must preserve SystemMessage.tools_added and sync msg.response_model."""
+
+    class ToolInspectingProvider:
+        def __init__(self) -> None:
+            self.seen_tool_names: list[list[str]] = []
+            self.seen_systems: list[str] = []
+
+        async def stream(
+            self,
+            request: ModelRequest,
+            cancel: CancelToken,
+        ) -> AsyncIterator[ModelEvent]:
+            self.seen_tool_names.append([t.name for t in request.tools])
+            sys_msg = next((m for m in request.messages if isinstance(m, SystemMessage)), None)
+            self.seen_systems.append(str(sys_msg.content) if sys_msg else "")
+            msg = AssistantMessage(
+                content=[TextContent(text="ok")],
+                stop_reason="stop",
+                provider="magpie",
+                model="deepseek/deepseek-chat",
+                response_model="deepseek/deepseek-flash",
+            )
+            inner = ScriptedProvider([msg])
+            async for ev in inner.stream(request, cancel):
+                yield ev
+
+    paths = AgentPaths(home=tmp_path / "agent_home")
+    provider = ToolInspectingProvider()
+    runtime = AgentRuntime(cwd=tmp_path, paths=paths, provider=provider, model="deepseek/deepseek-chat")
+
+    try:
+        await runtime.prompt("列出目录")
+        # All 7 tools must reach ModelRequest.tools (never wiped by transform_context!)
+        assert provider.seen_tool_names
+        assert {"read", "write", "edit", "bash", "search_ledger", "fetch_messages", "read_attached_file"}.issubset(
+            set(provider.seen_tool_names[0])
+        )
+        # response_model must override requested model in resolved_model_name and active_label
+        assert runtime.resolved_model_name == "deepseek/deepseek-flash"
+        assert "thinking:" in runtime.active_label
+
+        # Next turn's system prompt must carry the resolved API model identity
+        await runtime.prompt("你是哪个模型？")
+        assert "Active Model (API): deepseek/deepseek-flash" in provider.seen_systems[-1]
+    finally:
+        await runtime.aclose()

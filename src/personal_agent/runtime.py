@@ -26,6 +26,7 @@ from .config import (
     ThinkingLevel,
     build_provider_and_model,
     build_routed_provider,
+    fetch_api_model_catalog,
     fetch_api_models,
     load_config,
     save_config,
@@ -301,12 +302,7 @@ class AgentRuntime:
                 if resolved and resolved != self.config.active.model
                 else self.config.active.model
             )
-            think_tag = (
-                f" ({self.config.active.thinking_level})"
-                if self.config.active.thinking_level != "off"
-                else ""
-            )
-            return f"{profile_tag}{self.config.active.provider}/{model_part}{think_tag}"
+            return f"{profile_tag}{self.config.active.provider}/{model_part} · thinking:{self._thinking_level}"
         if self._agent is not None:
             configured = self.active_model_name or "mock"
             resolved = self.resolved_model_name
@@ -315,7 +311,7 @@ class AgentRuntime:
                 if resolved and resolved != configured
                 else configured
             )
-            return f"injected/{model_part}"
+            return f"injected/{model_part} · thinking:{self._thinking_level}"
         return "未配置 (按 F2 或输入 /setup)"
 
     def effective_system_prompt(self) -> str:
@@ -324,7 +320,7 @@ class AgentRuntime:
         resolved = self.resolved_model_name or configured
         return (
             f"{self.system_prompt}\n\n"
-            f"Runtime Identity:\n"
+            f"Runtime Identity (authoritative — when asked which model you are, report Active Model (API) and Configured Model verbatim):\n"
             f"- Workspace: {self.cwd}\n"
             f"- Provider: {provider}\n"
             f"- Configured Model: {configured}\n"
@@ -553,6 +549,7 @@ class AgentRuntime:
     async def prompt(self, text: str) -> Any:
         if self._agent is None:
             raise RuntimeError("尚未配置模型，请按 F2 或输入 /setup 完成配置。")
+        await self._try_resolve_model_from_catalog()
         self._ensure_session_persisted()
         self.store.update_session_model(
             self.session.id,
@@ -657,20 +654,48 @@ class AgentRuntime:
     def search_ledger(self, query: str, *, limit: int = 8) -> list[FtsHit]:
         return self.store.search_ledger_fts(query, limit=limit)
 
+    async def _try_resolve_model_from_catalog(self) -> None:
+        """Best-effort lookup of display_name / exact API ID from /v1/models before the first turn."""
+        active = self.config.active
+        if active is None or not self._owns_provider:
+            return
+        if self._resolved_model and self._resolved_model != active.model:
+            return
+        try:
+            catalog = await fetch_api_model_catalog(
+                active.provider,
+                base_url=active.base_url,
+                api_key=active.api_key,
+                timeout_seconds=2.5,
+            )
+        except Exception:
+            return
+        display = catalog.get(active.model)
+        if display and display != active.model:
+            self._apply_resolved_model(f"{active.model} ({display})")
+
+    def _apply_resolved_model(self, reported: str) -> None:
+        clean = reported.strip()
+        if not clean or clean == "mock" or clean == self._resolved_model:
+            return
+        self._resolved_model = clean
+        if self.config.active is not None:
+            self.config.active.resolved_model = clean
+            save_config(self.config, self.paths)
+        if self._session_persisted:
+            self.store.update_session_resolved_model(self.session.id, clean)
+            refreshed = self.store.get_session(self.session.id)
+            if refreshed is not None:
+                self.session = refreshed
+
     def _sync_resolved_model_from_messages(self, messages: list[Message]) -> None:
         for msg in reversed(messages):
             if isinstance(msg, AssistantMessage):
-                reported = str(getattr(msg, "model", "") or "").strip()
-                if reported and reported != "mock" and reported != self._resolved_model:
-                    self._resolved_model = reported
-                    if self.config.active is not None:
-                        self.config.active.resolved_model = reported
-                        save_config(self.config, self.paths)
-                    if self._session_persisted:
-                        self.store.update_session_resolved_model(self.session.id, reported)
-                        refreshed = self.store.get_session(self.session.id)
-                        if refreshed is not None:
-                            self.session = refreshed
+                reported = str(
+                    getattr(msg, "response_model", "") or getattr(msg, "model", "") or ""
+                ).strip()
+                if reported and reported != "mock":
+                    self._apply_resolved_model(reported)
                 break
 
     def runtime_diagnostics(self) -> dict[str, Any]:

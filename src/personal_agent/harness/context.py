@@ -300,6 +300,7 @@ class ContextHarness:
         current_window_message_ids: set[str] | frozenset[str] = frozenset(),
         history_message_ids: Sequence[str] = (),
     ) -> list[Message]:
+        orig_sys = next((m for m in messages if isinstance(m, SystemMessage)), None)
         history = [m for m in messages if not isinstance(m, SystemMessage)]
         hard_limit = max(2048, self.context_window - self.output_reserve - self.safety_margin)
         soft_limit = min(int(self.context_window * 0.8), hard_limit)
@@ -395,7 +396,13 @@ class ContextHarness:
         )
         self.last_recalled_ids = tuple(h.message_id for h in recalled_hits)
 
-        return [SystemMessage(assembled_system), *trimmed_history]
+        new_system = SystemMessage(
+            assembled_system,
+            tools_added=list(orig_sys.tools_added) if orig_sys is not None else [],
+            tools_removed=list(orig_sys.tools_removed) if orig_sys is not None else [],
+            timestamp=orig_sys.timestamp if orig_sys is not None else 0,
+        )
+        return [new_system, *trimmed_history]
 
     def _format_active_files(
         self, active_files: Sequence[FileBindingRecord], *, include_preview: bool

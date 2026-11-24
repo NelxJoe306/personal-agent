@@ -218,13 +218,16 @@ class PersonalAgentApp(App[None]):
         top_model = self.query_one("#top-model", Static)
         status_left = self.query_one("#status-left", Static)
         dot_color = "#a7f3f0" if state != "ready" else "#9cffb1"
-        title_part = f" · {self.runtime.session.title}" if self.runtime.session.title else ""
+        raw_title = (self.runtime.session.title or "").strip()
+        short_title = (raw_title[:18] + "…") if len(raw_title) > 18 else raw_title
+        title_part = f" · {short_title}" if short_title else ""
         top_model.update(
-            f"[#667085]{self.runtime.cwd.name}{title_part}[/]  ·  [#a7f3f0]{self.runtime.active_label}[/]"
+            f"[#a7f3f0]{self.runtime.active_label}[/]  [#526070]|[/]  [#667085]{self.runtime.cwd.name}{title_part}[/]"
         )
         status_left.update(
             f"[{dot_color}]●[/] [#aab4c2]{state}[/]  [#526070]|[/]  "
-            f"[#667085]{self.runtime.session.id}[/]  [#526070]|[/]  [#667085]{self.runtime.cwd}[/]"
+            f"[#9cffb1]{self.runtime.active_label}[/]  [#526070]|[/]  "
+            f"[#667085]{self.runtime.session.id}[/]"
         )
 
     def _transcript(self) -> VerticalScroll:
