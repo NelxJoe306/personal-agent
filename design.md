@@ -1,6 +1,6 @@
 # Personal Agent 架构设计文档
 
-更新日期：2026-11-23  
+更新日期：2026-11-24  
 适用仓库：`personal-agent`（基于 `pi-python-core` 构建）  
 状态：架构基线 v1（面向本地开发与云端常驻演进）
 
@@ -339,16 +339,45 @@ Akashic 的后台学习分为两条独立链路，分别产出长期知识与可
 
 ---
 
-## 6. 能力扩展层预留（API / MCP / 浏览器与多模态 / Skills / Webhook）
+## 6. 工具权限分级、沙箱隔离与能力扩展层
+
+### 6.1 工具权限分级、沙箱隔离与六项核心约束
+
+权限设计遵循三层原则：**① 最小工具集（按角色裁剪，不该给的工具不暴露 Schema）；② 资源边界（路径、域名、工具白名单）；③ 动作确认（`deny → ask → allow` 第一命中生效）**。隔离不依赖“把代码放 C 盘管理员目录”，而是靠**规范化路径拦截 + 进程/容器沙箱 + 凭证隔离 + 单次审批**。
+
+结合本仓库底座（`pi-python-core`、`LocalBlobStore`、主动撤销、`Magpie (:3425)`、M4 多角色编排），明确以下六项架构约束：
+
+1. **先解析规范路径、再鉴权**：所有文件类工具（`read / write / edit / glob / grep`）必须先经 `_resolve_in_workspace()` 解析并拒绝符号链接/联接逃逸，拿到规范化相对路径 `rel_posix` 后再送入 `PermissionGate`，杜绝 `./sub/../.env` 或反斜杠绕过。
+2. **控制面写保护（兼容自举开发与防自篡改）**：任意工作区下，对控制面与自动化入口（`.personal-agent/**`、`mcp.json` / `.mcp.json`、`skills/**`、`prompts/**`、`mcp/**`、`.git/hooks/**`、`.git/config`、`.github/workflows/**`）强制写保护 `ask`；`bash` 硬拒绝触碰 `~/.personal-agent`、`sys.prefix`、敏感凭证目录与提权命令。
+3. **写操作留痕与一键回滚（复用 `LocalBlobStore`）**：`write / edit` 覆盖文件前自动将旧内容存入 `LocalBlobStore(namespace="undo")`，并在会话内维护有界撤销栈与 `tool_audit_log` 记录，通过 `/undo` 一键回滚。
+4. **按角色裁剪工具集（对齐 M4 多角色执行）**：`_assemble_tools(role=...)` 按角色物理装配工具：
+   - `interactive`（TUI 主 Agent）：全量基础工具 + 记忆工具 + `read_skill` + 已启用 MCP；
+   - `coding_worker`（M4 Worktree 执行器）：仅 `read / glob / grep / write / edit / bash`，物理剥离记忆写入、邮件与无关 MCP；
+   - `verifier`（M4 独立只读验收器 & TUI `plan` 模式）：仅挂载只读工具，物理隐藏 `write / edit`。
+5. **原生多模态与附件主动撤销联动**：`read` 与 `read_attached_file` 遇到图片（`png/jpeg/webp/gif`，≤ 5MB）直接返回 `pi_python.ImageContent` 给原生多模态模型，不自建 OCR 管线；通过 `read_attached_file` 读入的图片自动追踪 `source_binding_ids`，天然继承 `/revoke` 主动撤销语义。
+6. **联网防 SSRF（保护本机 `Magpie :3425` 网关）与预算保护**：`web_fetch` 在每次请求及每次 `30x` 重定向前重新解析目标域名 IP，硬拒绝环回（`127.0.0.0/8`、`::1`）、私网与云元数据地址；抓取正文清洗 HTML 并包裹 `<untrusted_web_data>` 信封防提示词注入，超长正文自动落 `LocalBlobStore` 仅返摘要与引用。
+
+#### 全景工具与权限矩阵
+
+| 工具分层 | 具体工具 | `default` 模式 | `strict` 模式 | `plan` / `verifier` | 核心隔离与留痕机制 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **L0 只读地基** | `read`, `glob`, `grep`, `search_ledger`, `fetch_messages`, `read_attached_file`, `read_skill` | **allow**（敏感路径 **deny**） | **allow** | **allow** | 先规范化路径防穿越/symlink；支持图片转 `ImageContent`；自动跳过敏感文件 |
+| **L0 只读联网** | `web_search`, `web_fetch` | `web_search` **allow**；`web_fetch` 白名单/默认 **allow**（可配 `ask`） | **ask** | **allow**（只读查资料） | 每跳 DNS 解析防 SSRF（封死 `127.0.0.1:3425` 等内网）；包裹 `DATA` 信封；超长落 `BlobStore` |
+| **L1 留痕可撤写** | `write`, `edit`, `save_checkpoint`, `update_plan` | 普通代码 **allow**；控制面/钩子文件强制 **ask** | **ask** | **不挂载 / deny** | 写前旧内容存 `LocalBlobStore(namespace="undo")` + SQLite 审计 + 支持 `/undo` |
+| **L2 受控执行** | `bash` | 单条零副作用只读命令 **allow**；其余一律 **ask** | 一律 **ask** | **deny** | `scrub_subprocess_env` 去凭证 + Windows Job Object + 可选 `--sandbox docker` |
+| **L2 外部扩展** | MCP 工具（高驰 MCP / Playwright 浏览器 MCP 等） | 只读白名单可配 **allow**；默认与写动作一律 **ask** | 一律 **ask** | **deny** | 单 Owner Task 管理生命周期 + `prefix`/`names` 最小暴露 + 浏览器强制 `--isolated` 无登录态 |
+| **L3 绝对禁区** | 读改 `.env`（除 `.env.example`）、`*.pem`/`*.key`/`id_rsa*`；触碰 `~/.ssh`、`~/.aws`、`~/.gnupg`、`~/.personal-agent`、浏览器 Cookie、`sys.prefix`；`sudo`/`runas`；`rm -rf /`；`git push --force` | **硬 deny**（任何 `allow` 与 `--allow-shell` 均不可覆盖） | **硬 deny** | **硬 deny** | 路径层 + 命令分段解析层双重硬拦截，拦截记录脱敏写入 `tool_audit_log` |
+
+### 6.2 能力扩展边界与目录预留（API / MCP / 浏览器与多模态 / Skills / Webhook）
 
 为支撑后续能力平滑接入而不污染核心 Runtime，预先固定以下五个扩展边界与目录预留：
 
 | 扩展方向 | 预留模块 | 接入机制与设计约束 |
 | :--- | :--- | :--- |
 | **对外 API** | `src/personal_agent/server/` | 独立 HTTP + SSE 服务（FastAPI / Starlette），复用 `AgentRuntime` 与存储契约，为 Next.js / Electron / 外部脚本提供统一接口，内置 Bearer Token 鉴权、CORS 与 SSE 防缓冲头 |
-| **MCP 工具生态** | `src/personal_agent/extensions/mcp.py` | 启用 `pi-python-core[mcp]`（及按需 `[mcp-interactive]`），统一管理 `mcp.json` 中 stdio / Streamable HTTP 服务器连接，生命周期绑定到 `AgentRuntime`，支持按角色/任务过滤暴露工具（避免 Schema 撑爆上下文） |
-| **浏览器与多模态** | `src/personal_agent/extensions/multimodal.py` | 网页交互优先通过标准浏览器 MCP Server（如 Playwright MCP）挂载，隔离在独立子进程；视觉理解复用 `pi_python` 原生 `ImageContent`，生图/视频与联网检索可直接复用本机/云端 `magpie mcp image` 与搜索能力 |
-| **Skills 能力体系** | `src/personal_agent/extensions/skills.py` | 直接复用 `pi_python.plugins` 的 `SKILL.md` 与 Prompt 模板加载规范（扫描 `~/.personal-agent/skills/` 与项目目录），默认只注入名称与简介索引，按需展开正文，与底层工具权限边界分离 |
+| **MCP 工具生态** | `src/personal_agent/extensions/mcp.py` | 启用 `pi-python-core[mcp]`（及按需 `[mcp-interactive]`），统一管理 `mcp.json` 中 stdio / Streamable HTTP 服务器连接，生命周期绑定到 `AgentRuntime` 单 Owner Task，支持按角色/任务过滤暴露工具（避免 Schema 撑爆上下文） |
+| **浏览器与多模态** | `src/personal_agent/web_tools.py` & `extensions/multimodal.py` | 网页检索与抓正文走内置 `web_search` / `web_fetch`；网页交互优先通过独立 `--isolated` Playwright MCP 挂载，隔离在独立子进程且不带宿主机登录态；视觉理解复用 `pi_python` 原生 `ImageContent`，生图/视频可直接复用本机/云端 `magpie mcp image` |
+| **Skills 能力体系** | `src/personal_agent/extensions/skills.py` | 直接复用 `pi_python.plugins` 的 `SKILL.md` 与 Prompt 模板加载规范（扫描 `~/.personal-agent/skills/` 与经显式信任的项目 `skills/` 目录），默认只注入名称与简介索引，按需展开正文与同目录参考文件，与底层工具权限边界分离 |
 | **签名 Webhook** | `src/personal_agent/server/webhooks.py` | 统一接入外部事件与内容发布回调：强制 HMAC 签名校验 + 时间戳防重放 → 写入统一 `event` 表按 `idempotency_key` 持久去重 → 驱动确定性状态机执行发布/通知，并记录真实投递回执 |
 
 ---
@@ -365,6 +394,7 @@ Akashic 的后台学习分为两条独立链路，分别产出长期知识与可
 | **M2-A（已完成）** | 第 1 章确定性 Harness：预算门控与压缩记录、`MEMORY.md` 常驻偏好、跨会话任务检查点、SQLite `FTS5` 全文检索、`BlobStore` 附件身份与**主动撤销** | 通过 1.5 节跨会话接续、全文命中与 `deploy.md` 撤销端到端验收 |
 | **M2-B（已完成）** | 第 1 章概率与后台层：向量直查（`dense`）+ 联想补全图（`completion`）三路汇合去重，后台异步提炼 `topics/` 语义事实（带收据原子提交） | 三路召回各自有效且按消息 ID 严格去重，重启可续跑提炼任务 |
 | **M3（已完成）** | 本地扩展生态：复用 `pi_python.plugins` 接入 `/skills` `/prompts` `/reload`（支持项目根目录 `skills/` 与 `prompts/`），启用 `pi_python.mcp` 挂载本地 MCP（按白名单过滤并接入权限门禁） | TUI 内可查看并调用 Skills、Prompts 与 MCP 工具，按需加载不撑爆上下文 |
+| **M3.5（规划已定稿）** | 第 6.1 节工具安全地基、联网与多模态闭环：<br>• **P0**：先规范化路径再鉴权、新增 `glob`/`grep`、L3 敏感路径/提权硬 `deny` 与控制面写保护 `ask`、基于 `LocalBlobStore` 的 `/undo`、按角色裁剪工具集<br>• **P1**：`web_search` + 防 SSRF 的 `web_fetch`（保护 `:3425` 网关与 `DATA` 隔离）、`read`/`read_attached_file` 原生 `ImageContent` 并联动 `/revoke`<br>• **P2**：`bash` 可选 `DockerSandboxRunner`（`--sandbox docker`）与 `--isolated` 无登录态 Playwright MCP 接入 | 离线单测覆盖路径穿越/敏感文件拦截、`/undo` 回滚、重定向 SSRF 拦截、图片撤销联动、Docker 沙箱与角色裁剪 |
 | **M4** | 第 5 章本地 Multi-Agent 编排器：`task / run / event` 状态机、租约心跳、`git worktree` 子进程执行、有限返工与三重硬校验 | 单机单 worker 跑通崩溃恢复、2 次返工转 `needs_human` 与独立 `sha256`/单测验收 |
 | **M5** | 第 4 章小号 Gmail 独立邮箱：本地三层存储（`BlobStore` + SQLite WAL + FTS5）、只读检索、摘要简报与 L1 审批发信闸门 | 通过幂等去重、线程回复头、Prompt Injection 清洗与审批闸门测试 |
 | **远期预留（暂搁置）** | HTTP + SSE 服务端（暴露会话历史 / 模型选择 / 工作区 / MCP / Skills 接口）、Next.js / Electron 客户端、签名 Webhook 与阿里云 ECS / Cloudflare 云端部署 | 待本地 M1–M5 核心闭环跑稳后再独立立项推进 |
