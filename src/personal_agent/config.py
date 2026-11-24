@@ -365,6 +365,7 @@ def build_provider_and_model(profile: ModelProfile) -> tuple[Any, Any]:
             model_id,
             context_window=max(4096, profile.context_window),
             max_tokens=max(256, profile.max_tokens),
+            reasoning=validate_thinking_level(profile.thinking_level) != "off",
         )
         return provider, model
 
@@ -435,15 +436,15 @@ def build_routed_provider(
     return router, mdl
 
 
-async def fetch_api_models(
+async def fetch_api_model_catalog(
     provider: ProviderKind,
     base_url: str = "",
     api_key: str = "",
     *,
     timeout_seconds: float = 10.0,
     client: httpx.AsyncClient | None = None,
-) -> list[str]:
-    """Query the provider's live /models endpoint to retrieve exact model IDs."""
+) -> dict[str, str]:
+    """Query the provider's live /models endpoint and map model ID -> human-readable display name."""
     resolved_base = base_url.strip().rstrip("/")
     if not resolved_base:
         resolved_base = (
@@ -489,13 +490,37 @@ async def fetch_api_models(
 
     items = payload.get("data") if isinstance(payload, dict) else payload
     if not isinstance(items, list):
-        return []
+        return {}
 
-    seen: set[str] = set()
-    models: list[str] = []
+    catalog: dict[str, str] = {}
     for item in items:
-        model_id = str(item.get("id", "")).strip() if isinstance(item, dict) else str(item).strip()
-        if model_id and model_id not in seen:
-            seen.add(model_id)
-            models.append(model_id)
-    return models
+        if isinstance(item, dict):
+            model_id = str(item.get("id", "")).strip()
+            display = str(
+                item.get("display_name") or item.get("magpie_label") or item.get("name") or ""
+            ).strip()
+        else:
+            model_id = str(item).strip()
+            display = ""
+        if model_id and model_id not in catalog:
+            catalog[model_id] = display or model_id
+    return catalog
+
+
+async def fetch_api_models(
+    provider: ProviderKind,
+    base_url: str = "",
+    api_key: str = "",
+    *,
+    timeout_seconds: float = 10.0,
+    client: httpx.AsyncClient | None = None,
+) -> list[str]:
+    """Query the provider's live /models endpoint to retrieve exact model IDs."""
+    catalog = await fetch_api_model_catalog(
+        provider,
+        base_url=base_url,
+        api_key=api_key,
+        timeout_seconds=timeout_seconds,
+        client=client,
+    )
+    return list(catalog.keys())

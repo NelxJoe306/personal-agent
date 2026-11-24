@@ -19,7 +19,16 @@ app = typer.Typer(
 
 
 async def _run_print(prompt_text: str, cwd: Path, session_id: str | None) -> int:
-    runtime = AgentRuntime(cwd=cwd, paths=AgentPaths(), session_id=session_id)
+    try:
+        runtime = AgentRuntime(
+            cwd=cwd,
+            paths=AgentPaths(),
+            session_id=session_id,
+            require_existing_session=session_id is not None,
+        )
+    except KeyError as exc:
+        typer.echo(f"错误：{exc}", err=True)
+        return 1
     try:
         result = await runtime.prompt(prompt_text)
         for msg in reversed(result.messages):
@@ -55,7 +64,16 @@ def main(
     if prompt is not None:
         code = asyncio.run(_run_print(prompt, workspace, resume))
         raise typer.Exit(code=code)
-    runtime = AgentRuntime(cwd=workspace, paths=AgentPaths(), session_id=resume)
+    try:
+        runtime = AgentRuntime(
+            cwd=workspace,
+            paths=AgentPaths(),
+            session_id=resume,
+            require_existing_session=resume is not None,
+        )
+    except KeyError as exc:
+        typer.echo(f"错误：{exc}", err=True)
+        raise typer.Exit(code=1)
     PersonalAgentApp(runtime).run()
 
 

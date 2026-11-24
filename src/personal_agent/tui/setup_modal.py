@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from textual import work
 from textual.app import ComposeResult
-from textual.containers import Horizontal, Vertical
+from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen
 from textual.widgets import Button, Input, Label, Select, Static
 
@@ -38,11 +38,16 @@ class SetupModal(ModalScreen[tuple[str, ModelProfile] | None]):
     #setup-dialog {
         width: 76;
         max-width: 92%;
-        height: auto;
+        height: 92%;
+        max-height: 38;
         padding: 1 2;
         background: #0b0f14;
         border: round #2d3748;
         color: #d8dee9;
+    }
+    #setup-form {
+        height: 1fr;
+        overflow-y: auto;
     }
     #setup-title {
         color: #a7f3f0;
@@ -140,22 +145,23 @@ class SetupModal(ModalScreen[tuple[str, ModelProfile] | None]):
         with Vertical(id="setup-dialog"):
             yield Static("Model & Provider Setup", id="setup-title")
             yield Static("保存至 ~/.personal-agent/config.json（支持多 Profile，与 tau / octo 隔离）", id="setup-subtitle")
-            yield Label("Profile 名称（用于 /model 快速切换）", classes="field-label")
-            yield Input(value=self._profile_name, placeholder="例如 magpie / deepseek / claude", id="name-input")
-            yield Label("Provider 类型", classes="field-label")
-            yield Select(PROVIDER_OPTIONS, value=self._current.provider, id="provider-select", allow_blank=False)
-            yield Label("Model ID（可直接输入，或点击右侧从 API 实时拉取）", classes="field-label")
-            with Horizontal(id="model-row"):
-                yield Input(value=self._current.model, placeholder="deepseek/deepseek-chat", id="model-input")
-                yield Button("拉取 API 模型", id="fetch-models-btn")
-            yield Select([], prompt="选择从 API 拉取到的模型...", id="fetched-models-select", allow_blank=True)
-            yield Label("Base URL（留空使用默认或自动探测 Magpie 网关）", classes="field-label")
-            yield Input(value=self._current.base_url, placeholder="http://127.0.0.1:3425/v1", id="baseurl-input")
-            yield Label("API Key（Magpie 默认可留空；其他 Provider 留空读环境变量）", classes="field-label")
-            yield Input(value=self._current.api_key, placeholder="magpie 或 sk-...", password=True, id="apikey-input")
-            yield Label("推理强度（Thinking Level）", classes="field-label")
-            yield Select(THINKING_OPTIONS, value=self._current.thinking_level, id="thinking-select", allow_blank=False)
-            yield Static("", id="setup-error")
+            with VerticalScroll(id="setup-form"):
+                yield Label("Profile 名称（用于 /model 快速切换）", classes="field-label")
+                yield Input(value=self._profile_name, placeholder="例如 magpie / deepseek / claude", id="name-input")
+                yield Label("Provider 类型", classes="field-label")
+                yield Select(PROVIDER_OPTIONS, value=self._current.provider, id="provider-select", allow_blank=False)
+                yield Label("Model ID（可直接输入，或点击右侧从 API 实时拉取）", classes="field-label")
+                with Horizontal(id="model-row"):
+                    yield Input(value=self._current.model, placeholder="deepseek/deepseek-chat", id="model-input")
+                    yield Button("拉取 API 模型", id="fetch-models-btn")
+                yield Select([], prompt="选择从 API 拉取到的模型...", id="fetched-models-select", allow_blank=True)
+                yield Label("Base URL（留空使用默认或自动探测 Magpie 网关）", classes="field-label")
+                yield Input(value=self._current.base_url, placeholder="http://127.0.0.1:3425/v1", id="baseurl-input")
+                yield Label("API Key（Magpie 默认可留空；其他 Provider 留空读环境变量）", classes="field-label")
+                yield Input(value=self._current.api_key, placeholder="magpie 或 sk-...", password=True, id="apikey-input")
+                yield Label("推理强度（Thinking Level）", classes="field-label")
+                yield Select(THINKING_OPTIONS, value=self._current.thinking_level, id="thinking-select", allow_blank=False)
+                yield Static("", id="setup-error")
             with Horizontal(id="setup-actions"):
                 yield Button("取消", id="cancel-btn")
                 yield Button("保存并启用", id="save-btn")
@@ -186,6 +192,9 @@ class SetupModal(ModalScreen[tuple[str, ModelProfile] | None]):
             base_input.value = detect_magpie_base_url() if kind == "magpie" else str(defaults["base_url"])
         if model_input.value.strip() in known_models:
             model_input.value = str(defaults["model"])
+        # Clear API key when switching to a different provider so secrets never leak to another endpoint
+        if kind != self._current.provider:
+            self.query_one("#apikey-input", Input).value = ""
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         if event.button.id == "cancel-btn":
@@ -224,7 +233,20 @@ class SetupModal(ModalScreen[tuple[str, ModelProfile] | None]):
         select.add_class("visible")
         error_box.update(f"[#9cffb1]✔ 已从 API 获取 {len(models)} 个模型，请在下方下拉框选择。[/]")
 
-    def on_input_submitted(self, _event: Input.Submitted) -> None:
+    def on_input_changed(self, event: Input.Changed) -> None:
+        if event.input.id != "baseurl-input":
+            return
+        # Clear inherited API key if user changes base_url to a different endpoint
+        if (
+            self._current.api_key
+            and event.value.strip() != self._current.base_url.strip()
+        ):
+            api_input = self.query_one("#apikey-input", Input)
+            if api_input.value == self._current.api_key:
+                api_input.value = ""
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        event.stop()
         self._submit()
 
     def action_cancel(self) -> None:
@@ -262,5 +284,7 @@ class SetupModal(ModalScreen[tuple[str, ModelProfile] | None]):
             context_window=self._current.context_window,
             max_tokens=self._current.max_tokens,
             resolved_model=self._current.resolved_model if same_endpoint else "",
+            fallback_profiles=list(self._current.fallback_profiles),
+            cooldown_seconds=self._current.cooldown_seconds,
         )
         self.dismiss((name or provider_val, profile))

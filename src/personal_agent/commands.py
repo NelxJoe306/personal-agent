@@ -174,13 +174,13 @@ def create_default_command_registry() -> CommandRegistry:
         return CommandResult(output="\n".join(lines))
 
     async def _tools(runtime: AgentRuntime, _args: str) -> CommandResult:
-        tools = runtime.list_tools()
+        tools = runtime.list_tools_with_tiers()
         if not tools:
             return CommandResult(output="当前会话未注册任何工具。")
-        lines = ["[bold #a7f3f0]当前已注册工具[/]"]
-        for name, desc in tools:
+        lines = ["[bold #a7f3f0]当前已注册工具（含权限分级）[/]"]
+        for name, tier, desc in tools:
             first_line = desc.splitlines()[0] if desc else ""
-            lines.append(f"  [#9cffb1]{name:<10}[/]  [#aab4c2]{first_line}[/]")
+            lines.append(f"  [#9cffb1]{name:<20}[/] [#667085][{tier:<15}][/]  [#aab4c2]{first_line}[/]")
         return CommandResult(output="\n".join(lines))
 
     async def _system(runtime: AgentRuntime, _args: str) -> CommandResult:
@@ -308,8 +308,14 @@ def create_default_command_registry() -> CommandRegistry:
             if len(rest) < 2:
                 return CommandResult(output="用法：/checkpoint save <task_id> <目标描述>", is_error=True)
             task_id, goal = rest[0], rest[1]
+            existing = await asyncio.to_thread(runtime.get_active_checkpoint, task_id)
             cp = await asyncio.to_thread(
-                runtime.save_task_checkpoint, task_id=task_id, goal=goal
+                runtime.save_task_checkpoint,
+                task_id=task_id,
+                goal=goal,
+                confirmed_progress=existing.confirmed_progress if existing else (),
+                blockers=existing.blockers if existing else (),
+                next_steps=existing.next_steps if existing else (),
             )
             return CommandResult(output=f"已保存任务检查点 {cp.task_id} v{cp.version}：{cp.goal}")
         task_id = args.strip().split()[0]

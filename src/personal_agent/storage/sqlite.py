@@ -690,9 +690,10 @@ class SQLiteSessionStore:
         sess_params: list[Any] = [session_id] if session_id is not None else []
 
         match_expr = _fts_trigram_expr(terms)
+        short_terms = [t for t in terms if len(t) < 3]
         rows: list[sqlite3.Row] = []
         with self._connect() as conn:
-            if match_expr:
+            if match_expr and not short_terms:
                 sql = (
                     "SELECT f.message_id, f.session_id, m.seq, m.role, m.text_preview, "
                     "       m.created_at, bm25(ledger_fts) AS rank "
@@ -704,6 +705,36 @@ class SQLiteSessionStore:
                 )
                 params = [match_expr, *sess_params, *excl_params, limit]
                 rows = conn.execute(sql, tuple(params)).fetchall()
+            elif match_expr and short_terms:
+                # Mixed query: combine FTS5 trigram hits (long terms) with parameterized LIKE hits (short terms)
+                sql_fts = (
+                    "SELECT f.message_id, f.session_id, m.seq, m.role, m.text_preview, "
+                    "       m.created_at, bm25(ledger_fts) AS rank "
+                    "FROM ledger_fts f "
+                    "JOIN ledger_messages m ON m.id = f.message_id "
+                    f"WHERE ledger_fts MATCH ?{sess_sql}{excl_sql} "
+                    "ORDER BY rank ASC, m.created_at DESC "
+                    "LIMIT ?;"
+                )
+                fts_rows = conn.execute(sql_fts, tuple([match_expr, *sess_params, *excl_params, limit])).fetchall()
+                like_clauses = " OR ".join("LOWER(f.body) LIKE ? ESCAPE '\\'" for _ in short_terms)
+                like_params = [
+                    "%"
+                    + t.lower().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+                    + "%"
+                    for t in short_terms
+                ]
+                sql_like = (
+                    "SELECT f.message_id, f.session_id, m.seq, m.role, m.text_preview, "
+                    "       m.created_at, -0.5 AS rank "
+                    "FROM ledger_fts f "
+                    "JOIN ledger_messages m ON m.id = f.message_id "
+                    f"WHERE ({like_clauses}){sess_sql}{excl_sql} "
+                    "ORDER BY m.created_at DESC, m.seq DESC "
+                    "LIMIT ?;"
+                )
+                like_rows = conn.execute(sql_like, tuple([*like_params, *sess_params, *excl_params, limit])).fetchall()
+                rows = [*fts_rows, *like_rows]
             else:
                 # Short-token fallback (1-2 char terms like "uv" or "端口" cannot use trigram MATCH)
                 like_clauses = " OR ".join("LOWER(f.body) LIKE ? ESCAPE '\\'" for _ in terms)
@@ -813,6 +844,23 @@ class SQLiteSessionStore:
             status="active",
             created_at=now,
         )
+
+    def task_used_by_other_session(self, task_id: str, *, session_id: str) -> bool:
+        """Return True if task_id already has checkpoints or file bindings in a different session."""
+        clean = task_id.strip()
+        if not clean:
+            return False
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT 1 FROM task_checkpoints WHERE task_id = ? AND session_id != ?
+                UNION ALL
+                SELECT 1 FROM file_bindings WHERE task_id = ? AND session_id != ?
+                LIMIT 1;
+                """,
+                (clean, session_id, clean, session_id),
+            ).fetchone()
+            return row is not None
 
     def get_latest_checkpoint(
         self, task_id: str, *, filter_revoked: bool = True
@@ -1091,29 +1139,57 @@ class SQLiteSessionStore:
     def _redact_revoked_ledger_entries(
         self, conn: sqlite3.Connection, bindings: Sequence[FileBindingRecord]
     ) -> int:
-        """Delete FTS5 rows and redact ledger message payloads that embed revoked file contents."""
+        """Delete FTS5 rows and redact tool_result ledger payloads in scope without corrupting ToolCall blocks."""
         redacted_count = 0
         for binding in bindings:
             notice = (
                 f"[REDACTED: attached file '{binding.filename}' "
                 f"({binding.id} / {binding.artifact_id}) was revoked]"
             )
+            # Restrict redaction to the binding's session (and any sessions sharing its non-empty task_id)
+            if binding.task_id:
+                scoped_sessions = [
+                    str(r["session_id"])
+                    for r in conn.execute(
+                        "SELECT DISTINCT session_id FROM file_bindings WHERE task_id = ? UNION SELECT ?;",
+                        (binding.task_id, binding.session_id),
+                    ).fetchall()
+                ]
+            else:
+                scoped_sessions = [binding.session_id]
+            sess_placeholders = ",".join("?" for _ in scoped_sessions)
+
             matching = conn.execute(
-                """
-                SELECT id, payload_json
+                f"""
+                SELECT id, role, payload_json
                 FROM ledger_messages
-                WHERE payload_json LIKE ? OR payload_json LIKE ?;
+                WHERE session_id IN ({sess_placeholders})
+                  AND role IN ('tool_result', 'assistant')
+                  AND (payload_json LIKE ? OR payload_json LIKE ?);
                 """,
-                (f"%{binding.id}%", f"%{binding.artifact_id}%"),
+                (*scoped_sessions, f"%{binding.id}%", f"%{binding.artifact_id}%"),
             ).fetchall()
             for row in matching:
                 mid = str(row["id"])
+                role = str(row["role"])
                 conn.execute("DELETE FROM ledger_fts WHERE message_id = ?;", (mid,))
                 parsed = json.loads(str(row["payload_json"]))
                 msg_dict = parsed.get("message")
                 if isinstance(msg_dict, dict):
                     content = msg_dict.get("content")
-                    if isinstance(content, list):
+                    if role == "assistant" and isinstance(content, list):
+                        # Preserve ToolCall blocks so history validation never breaks; redact text/thinking blocks only
+                        new_blocks: list[Any] = []
+                        replaced_any_text = False
+                        for blk in content:
+                            if isinstance(blk, dict) and blk.get("type") in ("text", "thinking"):
+                                if not replaced_any_text:
+                                    new_blocks.append({"type": "text", "text": notice})
+                                    replaced_any_text = True
+                            else:
+                                new_blocks.append(blk)
+                        msg_dict["content"] = new_blocks
+                    elif isinstance(content, list):
                         msg_dict["content"] = [{"type": "text", "text": notice}]
                     else:
                         msg_dict["content"] = notice

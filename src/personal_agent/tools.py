@@ -1,6 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import os
+import re
+import signal
+import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -8,6 +12,63 @@ from pi_python import tool
 
 MAX_READ_CHARS = 32_000
 MAX_BASH_CHARS = 24_000
+
+_CMD_START = r"(?:^|[;&|\n]\s*)"
+_DANGEROUS_SHELL_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        _CMD_START + r"rm\s+(?:-[a-z]*(?:r[a-z]*f|f[a-z]*r)[a-z]*|--recursive\s+--force|--force\s+--recursive)\s+(?:/(?:\s|$|\*)|~(?:\s|$))",
+        re.IGNORECASE,
+    ),
+    re.compile(_CMD_START + r"(?:del|erase|rd|rmdir)\s+/[sqf\s]+(?:[a-z]:\\|/)", re.IGNORECASE),
+    re.compile(_CMD_START + r"remove-item\b[^\n]*-recurse[^\n]*-force[^\n]*(?:[a-z]:\\|/)", re.IGNORECASE),
+    re.compile(_CMD_START + r"(?:mkfs(?:\.[a-z0-9]+)?|format\s+[a-z]:|diskpart|shutdown\b|reboot\b)", re.IGNORECASE),
+    re.compile(_CMD_START + r"dd\b[^\n]*\bof=/dev/", re.IGNORECASE),
+    re.compile(r":\(\)\s*\{\s*:\|:\s*&\s*\}\s*;:"),
+)
+
+
+def _guard_shell_command(command: str) -> None:
+    """Best-effort guardrail for obvious destructive commands (not a full OS sandbox)."""
+    for pattern in _DANGEROUS_SHELL_PATTERNS:
+        if pattern.search(command):
+            raise PermissionError(
+                f"Blocked high-risk destructive shell command: {command!r}"
+            )
+
+
+async def _kill_process_tree(proc: asyncio.subprocess.Process) -> None:
+    """Terminate the shell process and all descendant processes on POSIX and Windows."""
+    if proc.returncode is not None:
+        return
+    if os.name == "nt":
+        try:
+            await asyncio.to_thread(
+                subprocess.run,
+                ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+                check=False,
+            )
+        except Exception:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+    else:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        except Exception:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+    try:
+        await asyncio.wait_for(proc.wait(), timeout=2.0)
+    except (asyncio.TimeoutError, ProcessLookupError):
+        pass
 
 
 def _resolve_in_workspace(cwd: Path, raw_path: str) -> Path:
@@ -75,22 +136,34 @@ def create_coding_tools(cwd: Path) -> list[Any]:
 
     @tool
     async def bash(command: str, timeout_seconds: int = 60) -> str:
-        """Run a shell command in the workspace root and return exit code plus combined output."""
+        """Run a shell command in the workspace root (best-effort destructive guard only; confirm risky commands with user)."""
+        _guard_shell_command(command)
+        popen_kwargs: dict[str, Any] = {}
+        if os.name != "nt":
+            popen_kwargs["start_new_session"] = True
         proc = await asyncio.create_subprocess_shell(
             command,
             cwd=str(workspace),
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
+            **popen_kwargs,
         )
         try:
             raw_out, _ = await asyncio.wait_for(proc.communicate(), timeout=max(1, timeout_seconds))
         except asyncio.TimeoutError:
-            proc.kill()
-            await proc.wait()
+            await _kill_process_tree(proc)
             return f"exit_code=timeout ({timeout_seconds}s)"
+        except asyncio.CancelledError:
+            await _kill_process_tree(proc)
+            raise
         output = raw_out.decode("utf-8", errors="replace").strip()
         body = _truncate(output, MAX_BASH_CHARS, tail=True) if output else "(no output)"
         return f"exit_code={proc.returncode}\n{body}"
+
+    setattr(read, "permission_tier", "read-only")
+    setattr(write, "permission_tier", "workspace-write")
+    setattr(edit, "permission_tier", "workspace-write")
+    setattr(bash, "permission_tier", "shell-exec")
 
     return [read, write, edit, bash]

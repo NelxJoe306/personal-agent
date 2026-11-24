@@ -108,6 +108,11 @@ class ModelPickerModal(ModalScreen[tuple[str, ThinkingLevel] | str | None]):
             ol.highlighted = self._names.index(self._config.active_profile)
         ol.focus()
 
+    def on_option_list_option_highlighted(self, event: OptionList.OptionHighlighted) -> None:
+        if event.option.id and event.option.id in self._config.profiles:
+            target_prof = self._config.profiles[str(event.option.id)]
+            self.query_one("#picker-thinking", Select).value = target_prof.thinking_level
+
     def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
         if event.option.id and event.option.id != "__empty__":
             self._dismiss_with(str(event.option.id))
