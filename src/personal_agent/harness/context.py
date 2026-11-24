@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import mimetypes
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -72,6 +73,24 @@ def _group_atomic_turns(messages: list[Message]) -> list[list[Message]]:
             idx += 1
         groups.append(group)
     return groups
+
+
+def _is_probable_text(raw: bytes) -> bool:
+    sample = raw[:4096]
+    if b"\x00" in sample:
+        return False
+    try:
+        sample.decode("utf-8")
+        return True
+    except UnicodeDecodeError:
+        return False
+
+
+def _truncate_to_token_budget(text: str, max_tokens: int) -> str:
+    if estimate_text_tokens(text) <= max_tokens:
+        return text
+    max_chars = max(64, int(max_tokens * 3.2))
+    return text[:max_chars].rstrip() + "\n... [truncated to fit system token budget]"
 
 
 class MemoryPreferencesStore:
@@ -189,11 +208,28 @@ class ContextHarness:
             sha256=stored.sha256,
             object_key=stored.object_key,
             size_bytes=stored.size_bytes,
-            mime=mime or "text/plain",
+            mime=mime or "application/octet-stream",
         )
 
-    def revoke_file(self, ref: str) -> FileBindingRecord:
-        return self.store.revoke_file(ref)
+    def revoke_files(
+        self,
+        ref: str,
+        *,
+        session_id: str | None = None,
+        task_id: str | None = None,
+    ) -> list[FileBindingRecord]:
+        sess = session_id if session_id is not None else (self.active_session_id or None)
+        task = task_id if task_id is not None else (self.active_task_id or None)
+        return self.store.revoke_files(ref, session_id=sess, task_id=task)
+
+    def revoke_file(
+        self,
+        ref: str,
+        *,
+        session_id: str | None = None,
+        task_id: str | None = None,
+    ) -> FileBindingRecord:
+        return self.revoke_files(ref, session_id=session_id, task_id=task_id)[0]
 
     def list_active_files(
         self, *, session_id: str, task_id: str = ""
@@ -212,22 +248,28 @@ class ContextHarness:
         *,
         max_chars: int = 8000,
         session_id: str | None = None,
+        task_id: str | None = None,
     ) -> str:
-        binding = self.store.get_file_binding(
-            ref, session_id=session_id or self.active_session_id or None
-        )
+        sess = session_id if session_id is not None else (self.active_session_id or None)
+        task = task_id if task_id is not None else (self.active_task_id or None)
+        binding = self.store.get_file_binding(ref, session_id=sess, task_id=task)
         if binding is None:
-            raise FileNotFoundError(f"Attached file binding not found: {ref}")
+            raise FileNotFoundError(f"Attached file binding not found in current scope: {ref}")
         if binding.status == "revoked":
             raise PermissionError(
                 f"Access denied: attached file '{binding.filename}' "
                 f"({binding.id} / {binding.artifact_id}) has been revoked."
             )
-        content = self.blobs.get_text(
-            binding.object_key,
-            expected_sha256=binding.sha256,
-            max_chars=max_chars,
-        )
+        raw = self.blobs.get_bytes(binding.object_key, expected_sha256=binding.sha256)
+        if not _is_probable_text(raw):
+            return (
+                f"# Attached File: {binding.filename} (v{binding.version}, "
+                f"binding={binding.id}, artifact={binding.artifact_id})\n"
+                f"[binary file: {binding.mime}, {binding.size_bytes} bytes]"
+            )
+        content = raw.decode("utf-8", errors="replace")
+        if len(content) > max_chars:
+            content = content[:max_chars] + f"\n... [truncated {len(content) - max_chars} chars] ..."
         return (
             f"# Attached File: {binding.filename} (v{binding.version}, "
             f"binding={binding.id}, artifact={binding.artifact_id})\n{content}"
@@ -256,91 +298,92 @@ class ContextHarness:
         session_id: str,
         task_id: str = "",
         current_window_message_ids: set[str] | frozenset[str] = frozenset(),
+        history_message_ids: Sequence[str] = (),
     ) -> list[Message]:
         history = [m for m in messages if not isinstance(m, SystemMessage)]
-        sections: list[str] = [base_system_prompt.strip()]
+        hard_limit = max(2048, self.context_window - self.output_reserve - self.safety_margin)
+        soft_limit = min(int(self.context_window * 0.8), hard_limit)
+        max_system_tokens = max(512, int(hard_limit * 0.6))
 
-        # 1. Permanent preferences (MEMORY.md)
+        # 1. Static system sections: base prompt, MEMORY.md, checkpoint, active files
+        base_sec = base_system_prompt.strip()
         memory_text = self.memory.load_text()
-        if memory_text:
-            sections.append(f"## Permanent User Preferences (MEMORY.md)\n{memory_text}")
+        memory_sec = f"## Permanent User Preferences (MEMORY.md)\n{memory_text}" if memory_text else ""
 
-        # 2. Active task checkpoint (filtering out items whose only evidence is a revoked artifact)
         checkpoint: TaskCheckpointRecord | None = None
         if task_id:
             checkpoint = self.store.get_latest_checkpoint(task_id, filter_revoked=True)
-        if checkpoint is not None:
-            sections.append(self._format_checkpoint(checkpoint))
+        checkpoint_sec = self._format_checkpoint(checkpoint) if checkpoint is not None else ""
 
-        # 3. Active attached files (strictly excluding revoked bindings)
         active_files = self.list_active_files(session_id=session_id, task_id=task_id)
-        if active_files:
-            file_lines = ["## Active Attached Files (use read_attached_file to inspect full text)"]
-            for fb in active_files:
-                preview = ""
-                if fb.mime.startswith("text/") or fb.filename.endswith((".md", ".json", ".yaml", ".yml", ".toml", ".py", ".txt", ".log")):
-                    try:
-                        raw_preview = self.blobs.get_text(
-                            fb.object_key,
-                            expected_sha256=fb.sha256,
-                            max_chars=MAX_FILE_PREVIEW_CHARS,
-                        )
-                        compact = " ".join(raw_preview.split())
-                        preview = f" | preview: {compact}"
-                    except Exception:
-                        preview = ""
-                file_lines.append(
-                    f"- {fb.filename} v{fb.version} (binding={fb.id}, artifact={fb.artifact_id}, {fb.size_bytes}B){preview}"
-                )
-            sections.append("\n".join(file_lines))
+        files_sec = self._format_active_files(active_files, include_preview=True)
 
-        # 4. FTS5 recall index hits (deduplicated strictly by message_id, excluding current window)
+        # Enforce system prompt ceiling before trimming history
+        static_sections = [s for s in (base_sec, memory_sec, checkpoint_sec, files_sec) if s]
+        if estimate_text_tokens("\n\n".join(static_sections)) > max_system_tokens:
+            files_sec = self._format_active_files(active_files, include_preview=False)
+            static_sections = [s for s in (base_sec, memory_sec, checkpoint_sec, files_sec) if s]
+        static_system = "\n\n".join(static_sections)
+        if estimate_text_tokens(static_system) > max_system_tokens:
+            static_system = _truncate_to_token_budget(static_system, max_system_tokens)
+
+        # 2. Trim history atomically against hard_limit first, so we know which messages are ACTUALLY in the window
+        recall_reserve = min(256, max(0, max_system_tokens - estimate_text_tokens(static_system)))
+        system_tokens_est = estimate_text_tokens(static_system) + recall_reserve
+
+        groups = _group_atomic_turns(history)
+        group_tokens = [sum(_estimate_message_tokens(m) for m in g) for g in groups]
+
+        omitted_count = 0
+        kept_groups = list(groups)
+        kept_tokens = list(group_tokens)
+        while len(kept_groups) > 1 and (system_tokens_est + sum(kept_tokens)) > hard_limit:
+            dropped = kept_groups.pop(0)
+            kept_tokens.pop(0)
+            omitted_count += len(dropped)
+
+        trimmed_history = [m for g in kept_groups for m in g]
+
+        # 3. Compute kept window message IDs ONLY (trimmed messages remain eligible for FTS5 recall!)
+        if history_message_ids:
+            kept_ids: set[str] = set(history_message_ids[omitted_count:])
+        else:
+            kept_ids = set(current_window_message_ids)
+
+        # 4. Run FTS5 recall against latest user message (excluding only messages actually in kept window)
         latest_user_text = ""
-        for msg in reversed(history):
+        for msg in reversed(trimmed_history):
             if isinstance(msg, UserMessage):
                 latest_user_text = _message_text(msg)
                 if latest_user_text:
                     break
 
         recalled_hits: list[FtsHit] = []
-        if latest_user_text:
+        if latest_user_text and recall_reserve > 32:
             recalled_hits = self.recall_for_query(
                 latest_user_text,
-                exclude_message_ids=current_window_message_ids,
+                exclude_message_ids=kept_ids,
                 limit=MAX_RECALL_HITS,
             )
+
+        assembled_system = static_system
         if recalled_hits:
             recall_lines = [
                 "## Ledger Recall Index (FTS5 hits outside current window; call fetch_messages(message_ids) for full text)"
             ]
+            kept_recall: list[FtsHit] = []
             for hit in recalled_hits:
                 short_prev = hit.preview[:100] + ("…" if len(hit.preview) > 100 else "")
-                recall_lines.append(
-                    f"- [{hit.message_id} | {hit.session_id} | {hit.role}] {short_prev}"
-                )
-            sections.append("\n".join(recall_lines))
+                candidate_line = f"- [{hit.message_id} | {hit.session_id} | {hit.role}] {short_prev}"
+                candidate_sys = static_system + "\n\n" + "\n".join([*recall_lines, candidate_line])
+                if estimate_text_tokens(candidate_sys) <= max_system_tokens:
+                    recall_lines.append(candidate_line)
+                    kept_recall.append(hit)
+            recalled_hits = kept_recall
+            if kept_recall:
+                assembled_system = static_system + "\n\n" + "\n".join(recall_lines)
 
-        assembled_system = "\n\n".join(sections)
-
-        # 5. Token budget gate
-        hard_limit = max(2048, self.context_window - self.output_reserve - self.safety_margin)
-        soft_limit = min(int(self.context_window * 0.8), hard_limit)
-        system_tokens = estimate_text_tokens(assembled_system)
-        groups = _group_atomic_turns(history)
-        group_tokens = [sum(_estimate_message_tokens(m) for m in g) for g in groups]
-
-        total_tokens = system_tokens + sum(group_tokens)
-        omitted_count = 0
-        kept_groups = list(groups)
-        kept_tokens = list(group_tokens)
-
-        while len(kept_groups) > 1 and (system_tokens + sum(kept_tokens)) > hard_limit:
-            dropped = kept_groups.pop(0)
-            kept_tokens.pop(0)
-            omitted_count += len(dropped)
-
-        trimmed_history = [m for g in kept_groups for m in g]
-        final_tokens = system_tokens + sum(kept_tokens)
+        final_tokens = estimate_text_tokens(assembled_system) + sum(kept_tokens)
         self.last_budget_decision = BudgetDecision(
             estimated_tokens=final_tokens,
             hard_limit=hard_limit,
@@ -353,6 +396,32 @@ class ContextHarness:
         self.last_recalled_ids = tuple(h.message_id for h in recalled_hits)
 
         return [SystemMessage(assembled_system), *trimmed_history]
+
+    def _format_active_files(
+        self, active_files: Sequence[FileBindingRecord], *, include_preview: bool
+    ) -> str:
+        if not active_files:
+            return ""
+        file_lines = ["## Active Attached Files (use read_attached_file to inspect full text)"]
+        for fb in active_files:
+            preview = ""
+            if include_preview:
+                try:
+                    raw = self.blobs.get_bytes(fb.object_key, expected_sha256=fb.sha256)
+                    if _is_probable_text(raw):
+                        text = raw.decode("utf-8", errors="replace")
+                        if len(text) > MAX_FILE_PREVIEW_CHARS:
+                            text = text[:MAX_FILE_PREVIEW_CHARS] + "…"
+                        compact = " ".join(text.split())
+                        preview = f" | preview: {compact}"
+                    else:
+                        preview = f" | binary ({fb.mime})"
+                except Exception:
+                    preview = ""
+            file_lines.append(
+                f"- {fb.filename} v{fb.version} (binding={fb.id}, artifact={fb.artifact_id}, {fb.size_bytes}B){preview}"
+            )
+        return "\n".join(file_lines)
 
     @staticmethod
     def _format_checkpoint(cp: TaskCheckpointRecord) -> str:
@@ -407,7 +476,7 @@ class ContextHarness:
 
         @tool
         def read_attached_file(ref: str, max_chars: int = 8000) -> str:
-            """Read an active attached file by binding_id, artifact_id, or filename. Revoked files are rejected."""
+            """Read an active attached file in the current session/task by binding_id, artifact_id, or filename. Revoked files are rejected."""
             return harness.read_bound_file(ref, max_chars=max(100, min(max_chars, 32_000)))
 
         return [search_ledger, fetch_messages, read_attached_file]

@@ -49,7 +49,7 @@ class RuntimeTimeouts:
             max_tool_calls=max_tool_calls,
             tool_timeout=self.tool_execution_timeout,
             run_timeout=self.run_timeout,
-            cleanup_timeout=min(self.shutdown_grace_timeout, 5.0),
+            cleanup_timeout=self.shutdown_grace_timeout,
         )
 
 

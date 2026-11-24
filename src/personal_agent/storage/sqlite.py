@@ -13,7 +13,7 @@ from uuid import uuid4
 
 from pi_python import Message, SystemMessage, TextContent, decode_messages, encode_messages
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 
 def _utc_now() -> str:
@@ -45,12 +45,17 @@ def _extract_preview(message: Any, *, max_chars: int = 160) -> str:
     return compact
 
 
-def _fts_query_tokens(raw_query: str) -> str:
-    """Build a safe FTS5 MATCH expression supporting error codes, keys, and CJK/ASCII terms."""
-    tokens = re.findall(r"[A-Za-z0-9_.\-/:]+|[\u4e00-\u9fff]+", raw_query)
-    if not tokens:
+def _extract_query_terms(raw_query: str) -> list[str]:
+    """Extract searchable ASCII/identifier/CJK tokens from a user query."""
+    return re.findall(r"[A-Za-z0-9_.\-/:]+|[\u4e00-\u9fff]+", raw_query)[:12]
+
+
+def _fts_trigram_expr(terms: Sequence[str]) -> str:
+    """Build a safe FTS5 trigram MATCH expression for terms of length >= 3."""
+    long_terms = [t for t in terms if len(t) >= 3]
+    if not long_terms:
         return ""
-    escaped = ['"' + t.replace('"', '""') + '"' for t in tokens[:12]]
+    escaped = ['"' + t.replace('"', '""') + '"' for t in long_terms]
     return " OR ".join(escaped)
 
 
@@ -80,14 +85,26 @@ class LedgerMessageRecord:
 
     def full_text(self) -> str:
         parsed = json.loads(self.payload_json)
-        if "message" in parsed:
-            msgs = decode_messages(
-                json.dumps(
-                    {"schema_version": parsed.get("schema_version"), "messages": [parsed["message"]]},
-                    ensure_ascii=False,
-                )
-            )
-            return "\n".join(_extract_full_text(m) for m in msgs).strip()
+        msg_dict = parsed.get("message")
+        if isinstance(msg_dict, dict):
+            content = msg_dict.get("content")
+            if isinstance(content, str):
+                return content.strip()
+            if isinstance(content, list):
+                parts: list[str] = []
+                for block in content:
+                    if isinstance(block, dict):
+                        text = block.get("text")
+                        if isinstance(text, str) and text.strip():
+                            parts.append(text.strip())
+                        elif isinstance(block.get("name"), str):
+                            args = block.get("arguments")
+                            parts.append(
+                                f"[tool:{block['name']} {args}]" if args else f"[tool:{block['name']}]"
+                            )
+                    elif isinstance(block, str) and block.strip():
+                        parts.append(block.strip())
+                return "\n".join(parts).strip()
         return self.text_preview
 
 
@@ -240,7 +257,14 @@ class SQLiteSessionStore:
                     """
                 )
 
-                # M2-A: FTS5 full-text index over searchable ledger text
+                ver_row = conn.execute(
+                    "SELECT value FROM schema_meta WHERE key = 'schema_version';"
+                ).fetchone()
+                prev_version = int(ver_row["value"]) if ver_row is not None else 0
+
+                # M2-A: FTS5 trigram full-text index (supports CJK substring & error code search)
+                if prev_version < 3:
+                    conn.execute("DROP TABLE IF EXISTS ledger_fts;")
                 conn.execute(
                     """
                     CREATE VIRTUAL TABLE IF NOT EXISTS ledger_fts USING fts5(
@@ -248,10 +272,22 @@ class SQLiteSessionStore:
                         session_id UNINDEXED,
                         role UNINDEXED,
                         body,
-                        tokenize='unicode61'
+                        tokenize='trigram'
                     );
                     """
                 )
+                if prev_version < 3:
+                    existing_rows = conn.execute(
+                        "SELECT id, session_id, seq, role, text_preview, payload_json, created_at FROM ledger_messages;"
+                    ).fetchall()
+                    for r in existing_rows:
+                        rec = self._row_to_ledger(r)
+                        body = rec.full_text()
+                        if body and not body.startswith("[REDACTED:"):
+                            conn.execute(
+                                "INSERT INTO ledger_fts(message_id, session_id, role, body) VALUES (?, ?, ?, ?);",
+                                (rec.id, rec.session_id, rec.role, body),
+                            )
 
                 # M2-A: Versioned cross-session task checkpoints
                 conn.execute(
@@ -639,43 +675,61 @@ class SQLiteSessionStore:
         exclude_message_ids: set[str] | frozenset[str] = frozenset(),
         limit: int = 10,
     ) -> list[FtsHit]:
-        match_expr = _fts_query_tokens(query)
-        if not match_expr:
+        terms = _extract_query_terms(query)
+        if not terms:
             return []
-        fetch_limit = max(limit * 3, 20)
+        excluded = sorted({mid.strip() for mid in exclude_message_ids if mid and mid.strip()})
+        excl_sql = ""
+        excl_params: list[Any] = []
+        if excluded:
+            placeholders = ",".join("?" for _ in excluded)
+            excl_sql = f" AND f.message_id NOT IN ({placeholders})"
+            excl_params.extend(excluded)
+
+        sess_sql = " AND f.session_id = ?" if session_id is not None else ""
+        sess_params: list[Any] = [session_id] if session_id is not None else []
+
+        match_expr = _fts_trigram_expr(terms)
+        rows: list[sqlite3.Row] = []
         with self._connect() as conn:
-            if session_id is not None:
-                rows = conn.execute(
-                    """
-                    SELECT f.message_id, f.session_id, m.seq, m.role, m.text_preview,
-                           m.created_at, bm25(ledger_fts) AS rank
-                    FROM ledger_fts f
-                    JOIN ledger_messages m ON m.id = f.message_id
-                    WHERE ledger_fts MATCH ? AND f.session_id = ?
-                    ORDER BY rank ASC, m.created_at DESC
-                    LIMIT ?;
-                    """,
-                    (match_expr, session_id, fetch_limit),
-                ).fetchall()
+            if match_expr:
+                sql = (
+                    "SELECT f.message_id, f.session_id, m.seq, m.role, m.text_preview, "
+                    "       m.created_at, bm25(ledger_fts) AS rank "
+                    "FROM ledger_fts f "
+                    "JOIN ledger_messages m ON m.id = f.message_id "
+                    f"WHERE ledger_fts MATCH ?{sess_sql}{excl_sql} "
+                    "ORDER BY rank ASC, m.created_at DESC "
+                    "LIMIT ?;"
+                )
+                params = [match_expr, *sess_params, *excl_params, limit]
+                rows = conn.execute(sql, tuple(params)).fetchall()
             else:
-                rows = conn.execute(
-                    """
-                    SELECT f.message_id, f.session_id, m.seq, m.role, m.text_preview,
-                           m.created_at, bm25(ledger_fts) AS rank
-                    FROM ledger_fts f
-                    JOIN ledger_messages m ON m.id = f.message_id
-                    WHERE ledger_fts MATCH ?
-                    ORDER BY rank ASC, m.created_at DESC
-                    LIMIT ?;
-                    """,
-                    (match_expr, fetch_limit),
-                ).fetchall()
+                # Short-token fallback (1-2 char terms like "uv" or "端口" cannot use trigram MATCH)
+                like_clauses = " OR ".join("LOWER(f.body) LIKE ? ESCAPE '\\'" for _ in terms)
+                like_params = [
+                    "%"
+                    + t.lower().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+                    + "%"
+                    for t in terms
+                ]
+                sql = (
+                    "SELECT f.message_id, f.session_id, m.seq, m.role, m.text_preview, "
+                    "       m.created_at, -1.0 AS rank "
+                    "FROM ledger_fts f "
+                    "JOIN ledger_messages m ON m.id = f.message_id "
+                    f"WHERE ({like_clauses}){sess_sql}{excl_sql} "
+                    "ORDER BY m.created_at DESC, m.seq DESC "
+                    "LIMIT ?;"
+                )
+                params = [*like_params, *sess_params, *excl_params, limit]
+                rows = conn.execute(sql, tuple(params)).fetchall()
 
         hits: list[FtsHit] = []
         seen: set[str] = set()
         for r in rows:
             mid = str(r["message_id"])
-            if mid in exclude_message_ids or mid in seen:
+            if mid in seen:
                 continue
             seen.add(mid)
             hits.append(
@@ -959,72 +1013,152 @@ class SQLiteSessionStore:
             created_at=now,
         )
 
-    def revoke_file(self, ref: str) -> FileBindingRecord:
-        """Revoke an attached file by binding_id, artifact_id, or filename (latest active)."""
+    def revoke_files(
+        self,
+        ref: str,
+        *,
+        session_id: str | None = None,
+        task_id: str | None = None,
+    ) -> list[FileBindingRecord]:
+        """Revoke all matching active file bindings in scope and redact their ledger/FTS entries."""
         clean = ref.strip()
         now = _utc_now()
+        clean_sess = (session_id or "").strip()
+        clean_task = (task_id or "").strip()
+
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE;")
             try:
-                row = conn.execute(
-                    """
+                rows: list[sqlite3.Row] = []
+                # 1. Exact binding_id match (scoped if session/task provided)
+                if clean_sess or clean_task:
+                    scope_clauses: list[str] = []
+                    scope_params: list[Any] = []
+                    if clean_sess:
+                        scope_clauses.append("session_id = ?")
+                        scope_params.append(clean_sess)
+                    if clean_task:
+                        scope_clauses.append("(task_id != '' AND task_id = ?)")
+                        scope_params.append(clean_task)
+                    scope_sql = f" AND ({' OR '.join(scope_clauses)})"
+                else:
+                    scope_sql = ""
+                    scope_params = []
+
+                rows = conn.execute(
+                    f"""
                     SELECT * FROM file_bindings
-                    WHERE (id = ? OR artifact_id = ? OR filename = ?) AND status = 'active'
-                    ORDER BY version DESC, created_at DESC
-                    LIMIT 1;
+                    WHERE (id = ? OR artifact_id = ? OR filename = ?)
+                      AND status = 'active'{scope_sql}
+                    ORDER BY version DESC, created_at DESC;
                     """,
-                    (clean, clean, clean),
-                ).fetchone()
-                if row is None:
-                    raise KeyError(f"Active file binding not found: {ref}")
+                    (clean, clean, clean, *scope_params),
+                ).fetchall()
+                if not rows:
+                    raise KeyError(f"Active file binding not found in current scope: {ref}")
+
+                revoked_ids = [str(r["id"]) for r in rows]
+                placeholders = ",".join("?" for _ in revoked_ids)
                 conn.execute(
-                    "UPDATE file_bindings SET status = 'revoked', revoked_at = ? WHERE id = ?;",
-                    (now, row["id"]),
+                    f"UPDATE file_bindings SET status = 'revoked', revoked_at = ? WHERE id IN ({placeholders});",
+                    (now, *revoked_ids),
                 )
+                revoked_records = [
+                    self._row_to_file_binding(r)
+                    for r in conn.execute(
+                        f"SELECT * FROM file_bindings WHERE id IN ({placeholders}) ORDER BY version DESC, created_at DESC;",
+                        tuple(revoked_ids),
+                    ).fetchall()
+                ]
+                self._redact_revoked_ledger_entries(conn, revoked_records)
                 conn.execute("COMMIT;")
             except Exception:
                 conn.execute("ROLLBACK;")
                 raise
-        updated = self.get_file_binding(str(row["id"]))
-        assert updated is not None
-        return updated
+        return revoked_records
+
+    def revoke_file(
+        self,
+        ref: str,
+        *,
+        session_id: str | None = None,
+        task_id: str | None = None,
+    ) -> FileBindingRecord:
+        """Revoke all matching active file bindings in scope and return the latest revoked binding."""
+        revoked = self.revoke_files(ref, session_id=session_id, task_id=task_id)
+        return revoked[0]
+
+    def _redact_revoked_ledger_entries(
+        self, conn: sqlite3.Connection, bindings: Sequence[FileBindingRecord]
+    ) -> int:
+        """Delete FTS5 rows and redact ledger message payloads that embed revoked file contents."""
+        redacted_count = 0
+        for binding in bindings:
+            notice = (
+                f"[REDACTED: attached file '{binding.filename}' "
+                f"({binding.id} / {binding.artifact_id}) was revoked]"
+            )
+            matching = conn.execute(
+                """
+                SELECT id, payload_json
+                FROM ledger_messages
+                WHERE payload_json LIKE ? OR payload_json LIKE ?;
+                """,
+                (f"%{binding.id}%", f"%{binding.artifact_id}%"),
+            ).fetchall()
+            for row in matching:
+                mid = str(row["id"])
+                conn.execute("DELETE FROM ledger_fts WHERE message_id = ?;", (mid,))
+                parsed = json.loads(str(row["payload_json"]))
+                msg_dict = parsed.get("message")
+                if isinstance(msg_dict, dict):
+                    content = msg_dict.get("content")
+                    if isinstance(content, list):
+                        msg_dict["content"] = [{"type": "text", "text": notice}]
+                    else:
+                        msg_dict["content"] = notice
+                    parsed["message"] = msg_dict
+                conn.execute(
+                    "UPDATE ledger_messages SET text_preview = ?, payload_json = ? WHERE id = ?;",
+                    (notice, json.dumps(parsed, ensure_ascii=False), mid),
+                )
+                redacted_count += 1
+        return redacted_count
 
     def get_file_binding(
-        self, ref: str, *, session_id: str | None = None
+        self,
+        ref: str,
+        *,
+        session_id: str | None = None,
+        task_id: str | None = None,
     ) -> FileBindingRecord | None:
         clean = ref.strip()
+        clean_sess = (session_id or "").strip()
+        clean_task = (task_id or "").strip()
+
+        if clean_sess or clean_task:
+            scope_clauses: list[str] = []
+            scope_params: list[Any] = []
+            if clean_sess:
+                scope_clauses.append("session_id = ?")
+                scope_params.append(clean_sess)
+            if clean_task:
+                scope_clauses.append("(task_id != '' AND task_id = ?)")
+                scope_params.append(clean_task)
+            scope_sql = f" AND ({' OR '.join(scope_clauses)})"
+        else:
+            scope_sql = ""
+            scope_params = []
+
         with self._connect() as conn:
             row = conn.execute(
-                """
+                f"""
                 SELECT * FROM file_bindings
-                WHERE id = ? OR artifact_id = ?
+                WHERE (id = ? OR artifact_id = ? OR filename = ?){scope_sql}
                 ORDER BY version DESC, created_at DESC
                 LIMIT 1;
                 """,
-                (clean, clean),
-            ).fetchone()
-            if row is not None:
-                return self._row_to_file_binding(row)
-            if session_id:
-                row = conn.execute(
-                    """
-                    SELECT * FROM file_bindings
-                    WHERE filename = ? AND session_id = ?
-                    ORDER BY version DESC, created_at DESC
-                    LIMIT 1;
-                    """,
-                    (clean, session_id),
-                ).fetchone()
-                if row is not None:
-                    return self._row_to_file_binding(row)
-            row = conn.execute(
-                """
-                SELECT * FROM file_bindings
-                WHERE filename = ?
-                ORDER BY version DESC, created_at DESC
-                LIMIT 1;
-                """,
-                (clean,),
+                (clean, clean, clean, *scope_params),
             ).fetchone()
             return self._row_to_file_binding(row) if row is not None else None
 

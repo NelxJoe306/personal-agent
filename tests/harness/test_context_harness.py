@@ -67,7 +67,7 @@ def test_blob_store_put_get_integrity_and_path_guard(tmp_path: Path) -> None:
 
 def test_sqlite_fts5_search_dedup_and_compaction_records(tmp_path: Path) -> None:
     store = SQLiteSessionStore(tmp_path / "agent.db")
-    assert store.schema_version() == 2
+    assert store.schema_version() == 3
 
     s1 = store.create_session(tmp_path, title="ops")
     inserted = store.append_messages(
@@ -265,3 +265,261 @@ async def test_m2a_e2e_cross_session_recall_and_active_revocation(tmp_path: Path
         assert "context_harness" in health_res.output
     finally:
         await runtime.aclose()
+
+
+def test_revoke_all_versions_and_session_isolation(tmp_path: Path) -> None:
+    """PR #7 fixes #1 & #2: revoking by filename revokes all versions in scope without affecting other sessions."""
+    paths = AgentPaths(home=tmp_path / "agent_home")
+    provider = CapturingProvider()
+    runtime = AgentRuntime(cwd=tmp_path, paths=paths, provider=provider, model="mock-scope")
+
+    try:
+        deploy = tmp_path / "deploy.md"
+        deploy.write_text("PORT=8080\n", encoding="utf-8")
+        b_v1 = runtime.attach_file(deploy)
+        assert b_v1.version == 1
+
+        deploy.write_text("PORT=9090\n", encoding="utf-8")
+        b_v2 = runtime.attach_file(deploy)
+        assert b_v2.version == 2
+
+        notes = tmp_path / "notes.md"
+        notes.write_text("Session A secret notes\n", encoding="utf-8")
+        notes_a = runtime.attach_file(notes)
+        session_a_id = runtime.session.id
+
+        # Revoke deploy.md -> BOTH v1 and v2 must be revoked
+        revoked = runtime.revoke_files("deploy.md")
+        assert len(revoked) == 2
+        assert {r.id for r in revoked} == {b_v1.id, b_v2.id}
+        active_names = [f.filename for f in runtime.list_attached_files(active_only=True)]
+        assert "deploy.md" not in active_names
+
+        # Assembled context must not leak v1's 8080 or v2's 9090
+        assembled = runtime.harness.build_context(
+            [UserMessage("check deploy")],
+            base_system_prompt="base",
+            session_id=session_a_id,
+        )
+        sys_text = str(assembled[0].content)
+        assert "PORT=8080" not in sys_text
+        assert "PORT=9090" not in sys_text
+        with pytest.raises(PermissionError, match="revoked"):
+            runtime.harness.read_bound_file("deploy.md")
+
+        # Switch to an unrelated Session B: cannot read or revoke Session A's notes.md
+        sess_b = runtime.store.create_session(tmp_path, title="Session B")
+        runtime.session = sess_b
+        runtime.harness.active_session_id = sess_b.id
+        runtime.set_active_task("")
+
+        with pytest.raises(FileNotFoundError):
+            runtime.harness.read_bound_file("notes.md")
+        with pytest.raises(KeyError):
+            runtime.revoke_files("notes.md")
+
+        # Session A's notes.md is still active and readable from Session A
+        assert (
+            "Session A secret notes"
+            in runtime.harness.read_bound_file("notes.md", session_id=session_a_id)
+        )
+        assert runtime.store.get_file_binding(notes_a.id) is not None
+        assert runtime.store.get_file_binding(notes_a.id).status == "active"  # type: ignore[union-attr]
+    finally:
+        pass
+
+
+@pytest.mark.asyncio
+async def test_revocation_redacts_ledger_and_purges_fts(tmp_path: Path) -> None:
+    """PR #7 fix #3: revoking a file removes its tool-read content from FTS5 and redacts ledger messages."""
+    paths = AgentPaths(home=tmp_path / "agent_home")
+    provider = CapturingProvider()
+    runtime = AgentRuntime(cwd=tmp_path, paths=paths, provider=provider, model="mock-redact")
+
+    try:
+        secret_file = tmp_path / "secrets.md"
+        secret_file.write_text("TOP_SECRET_TOKEN_XYZ_999\n", encoding="utf-8")
+        binding = runtime.attach_file(secret_file)
+
+        # Simulate a tool call that read the attached file and was persisted to the ledger + FTS5
+        file_output = runtime.harness.read_bound_file("secrets.md")
+        persisted = runtime.store.append_messages(
+            runtime.session.id,
+            [
+                AssistantMessage(
+                    content=[ToolCall(id="c_read", name="read_attached_file", arguments={"ref": "secrets.md"})]
+                ),
+                ToolResultMessage(
+                    call_id="c_read",
+                    name="read_attached_file",
+                    content=[TextContent(text=file_output)],
+                ),
+            ],
+        )
+        tool_msg_id = persisted[1].id
+
+        # Before revocation: searchable via FTS5 and readable via fetch_messages
+        assert len(runtime.search_ledger("TOP_SECRET_TOKEN_XYZ_999")) == 1
+
+        # Revoke -> FTS row deleted and ledger payload redacted
+        runtime.revoke_files("secrets.md")
+        assert runtime.search_ledger("TOP_SECRET_TOKEN_XYZ_999") == []
+
+        fetched = runtime.store.get_messages_by_ids([tool_msg_id])
+        assert len(fetched) == 1
+        assert "TOP_SECRET_TOKEN_XYZ_999" not in fetched[0].full_text()
+        assert "[REDACTED:" in fetched[0].full_text()
+        assert binding.id in fetched[0].full_text()
+
+        # Ledger messages still decode cleanly via pi_python
+        decoded = runtime.store.load_messages(runtime.session.id)
+        assert len(decoded) == 2
+    finally:
+        await runtime.aclose()
+
+
+def test_fts5_v1_upgrade_backfill_and_cjk_trigram_search(tmp_path: Path) -> None:
+    """PR #7 fixes #4 & #5: upgrading a v1 DB backfills FTS5, and Chinese substrings match via trigram."""
+    import json
+    import sqlite3
+    from pi_python import encode_messages
+
+    db_path = tmp_path / "legacy_v1.db"
+    # Construct a legacy v1 schema database without ledger_fts
+    conn = sqlite3.connect(str(db_path))
+    conn.executescript(
+        """
+        CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE sessions (
+            id TEXT PRIMARY KEY,
+            title TEXT NOT NULL DEFAULT '',
+            cwd TEXT NOT NULL,
+            provider TEXT NOT NULL DEFAULT '',
+            model TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE TABLE ledger_messages (
+            id TEXT PRIMARY KEY,
+            session_id TEXT NOT NULL,
+            seq INTEGER NOT NULL,
+            role TEXT NOT NULL,
+            text_preview TEXT NOT NULL DEFAULT '',
+            payload_json TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+        """
+    )
+    conn.execute("INSERT INTO schema_meta VALUES ('schema_version', '1');")
+    conn.execute(
+        "INSERT INTO sessions VALUES ('ses_old', 'old', ?, 'magpie', 'm', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');",
+        (str(tmp_path),),
+    )
+    env = json.loads(encode_messages([UserMessage("请先部署服务再检查端口配置")]))
+    payload = json.dumps({"schema_version": env["schema_version"], "message": env["messages"][0]}, ensure_ascii=False)
+    conn.execute(
+        "INSERT INTO ledger_messages VALUES ('msg_old_1', 'ses_old', 1, 'user', '请先部署服务再检查端口配置', ?, '2026-01-01T00:00:00Z');",
+        (payload,),
+    )
+    conn.commit()
+    conn.close()
+
+    # Open with SQLiteSessionStore -> auto-upgrades to v3 and backfills trigram FTS5
+    store = SQLiteSessionStore(db_path)
+    assert store.schema_version() == 3
+
+    # Chinese 4-char substring match ("部署服务") works via trigram!
+    cjk_hits = store.search_ledger_fts("部署服务")
+    assert [h.message_id for h in cjk_hits] == ["msg_old_1"]
+
+    # Chinese 2-char short-token fallback ("端口") also works!
+    short_hits = store.search_ledger_fts("端口")
+    assert [h.message_id for h in short_hits] == ["msg_old_1"]
+
+
+def test_fts5_sql_exclusion_and_trimmed_messages_remain_recallable(tmp_path: Path) -> None:
+    """PR #7 fix #6: SQL-level exclusion prevents crowding out, and budget-trimmed messages remain recallable."""
+    store = SQLiteSessionStore(tmp_path / "agent.db")
+    blobs = LocalBlobStore(tmp_path / "blobs")
+    harness = ContextHarness(
+        store=store,
+        blobs=blobs,
+        memory_md_path=tmp_path / "MEMORY.md",
+        context_window=3_000,
+        output_reserve=500,
+        safety_margin=450,
+    )
+
+    # 1. SQL-level exclusion before LIMIT: 25 excluded matches must not crowd out 1 older match
+    s_old = store.create_session(tmp_path, title="old")
+    old_rec = store.append_messages(s_old.id, [UserMessage("KEY_CROWD_999 oldest root cause")])[0]
+
+    s_cur = store.create_session(tmp_path, title="cur")
+    cur_recs = store.append_messages(
+        s_cur.id, [UserMessage(f"KEY_CROWD_999 window msg {i}") for i in range(25)]
+    )
+    hits = store.search_ledger_fts(
+        "KEY_CROWD_999",
+        exclude_message_ids={r.id for r in cur_recs},
+        limit=3,
+    )
+    assert [h.message_id for h in hits] == [old_rec.id]
+
+    # 2. Budget-trimmed message in the SAME session remains recallable by FTS5
+    s_trim = store.create_session(tmp_path, title="trim")
+    big_pad = "z" * 9000
+    msg_list: list[Message] = [
+        UserMessage(f"LEGACY_TRIM_CODE_777 {big_pad}"),
+        AssistantMessage.text("ok " + big_pad),
+        UserMessage("请回忆 LEGACY_TRIM_CODE_777"),
+    ]
+    persisted = store.append_messages(s_trim.id, msg_list)
+    assembled = harness.build_context(
+        msg_list,
+        base_system_prompt="base",
+        session_id=s_trim.id,
+        history_message_ids=[r.id for r in persisted],
+    )
+    assert harness.last_budget_decision is not None
+    assert harness.last_budget_decision.omitted_count >= 1
+    assert persisted[0].id in harness.last_recalled_ids
+    assert persisted[0].id in str(assembled[0].content)
+
+
+def test_minor_hardening_size_limit_binary_preview_suffix_id_and_system_cap(tmp_path: Path) -> None:
+    """PR #7 minor fixes: size limit, suffix-safe artifact_id, binary preview guard, and system token cap."""
+    # Size limit & suffix-safe artifact_id
+    blobs = LocalBlobStore(tmp_path / "blobs", max_bytes=64)
+    with pytest.raises(ValueError, match="exceeds maximum allowed"):
+        blobs.put_bytes(b"a" * 65)
+
+    b_txt = blobs.put_bytes(b"same content", suffix=".txt")
+    b_md = blobs.put_bytes(b"same content", suffix=".md")
+    assert b_txt.sha256 == b_md.sha256
+    assert b_txt.artifact_id != b_md.artifact_id
+
+    # Binary file preview guard
+    store = SQLiteSessionStore(tmp_path / "agent.db")
+    harness = ContextHarness(
+        store=store,
+        blobs=LocalBlobStore(tmp_path / "blobs2"),
+        memory_md_path=tmp_path / "MEMORY.md",
+        context_window=3_000,
+        output_reserve=500,
+        safety_margin=450,
+    )
+    sess = store.create_session(tmp_path, title="hardening")
+    png_file = tmp_path / "icon.png"
+    png_file.write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\xff\xfe")
+    harness.attach_file(png_file, session_id=sess.id)
+
+    assembled = harness.build_context(
+        [UserMessage("hi")],
+        base_system_prompt="base " + ("s" * 20_000),  # oversized system prompt!
+        session_id=sess.id,
+    )
+    sys_text = str(assembled[0].content)
+    assert "truncated to fit system token budget" in sys_text
+    assert harness.last_budget_decision is not None
+    assert harness.last_budget_decision.estimated_tokens <= harness.last_budget_decision.hard_limit
+    assert "[binary file:" in harness.read_bound_file("icon.png", session_id=sess.id)

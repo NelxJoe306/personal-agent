@@ -7,6 +7,9 @@ from dataclasses import dataclass
 from pathlib import Path
 
 
+MAX_BLOB_BYTES = 10 * 1024 * 1024  # 10 MiB default attachment ceiling
+
+
 @dataclass(frozen=True, slots=True)
 class StoredBlob:
     artifact_id: str
@@ -18,15 +21,21 @@ class StoredBlob:
 class LocalBlobStore:
     """Content-addressed local BlobStore (compatible with future OSS / R2 migration)."""
 
-    def __init__(self, root: Path) -> None:
+    def __init__(self, root: Path, *, max_bytes: int = MAX_BLOB_BYTES) -> None:
         self.root = root.resolve()
+        self.max_bytes = max_bytes
         self.root.mkdir(parents=True, exist_ok=True)
 
     def put_bytes(self, data: bytes, *, namespace: str = "files", suffix: str = "") -> StoredBlob:
+        if len(data) > self.max_bytes:
+            raise ValueError(
+                f"Blob size ({len(data)} bytes) exceeds maximum allowed ({self.max_bytes} bytes)"
+            )
         digest = hashlib.sha256(data).hexdigest()
-        artifact_id = f"art_{digest[:16]}"
         clean_ns = namespace.strip("/\\") or "files"
-        clean_suffix = suffix if (not suffix or suffix.startswith(".")) else f".{suffix}"
+        clean_suffix = suffix.lower() if (not suffix or suffix.startswith(".")) else f".{suffix.lower()}"
+        id_digest = hashlib.sha256(f"{clean_ns}\0{clean_suffix}\0{digest}".encode("utf-8")).hexdigest()
+        artifact_id = f"art_{id_digest[:16]}"
         object_key = f"{clean_ns}/{digest[:2]}/{digest}{clean_suffix}"
         dest = self._resolve_key(object_key)
         dest.parent.mkdir(parents=True, exist_ok=True)
@@ -52,6 +61,11 @@ class LocalBlobStore:
         src = source.resolve()
         if not src.is_file():
             raise FileNotFoundError(f"Blob source file not found: {src}")
+        size = src.stat().st_size
+        if size > self.max_bytes:
+            raise ValueError(
+                f"File '{src.name}' ({size} bytes) exceeds maximum allowed ({self.max_bytes} bytes)"
+            )
         return self.put_bytes(src.read_bytes(), namespace=namespace, suffix=src.suffix)
 
     def get_bytes(self, object_key: str, *, expected_sha256: str | None = None) -> bytes:

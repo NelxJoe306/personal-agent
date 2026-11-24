@@ -257,13 +257,15 @@ def create_default_command_registry() -> CommandRegistry:
         if not args:
             return CommandResult(output="用法：/revoke <binding_id | artifact_id | 文件名>", is_error=True)
         try:
-            rec = await asyncio.to_thread(runtime.revoke_file, args)
+            revoked = await asyncio.to_thread(runtime.revoke_files, args)
         except Exception as exc:
             return CommandResult(output=f"撤销附件失败：{exc}", is_error=True)
+        latest = revoked[0]
+        ver_note = f"（共 {len(revoked)} 个版本）" if len(revoked) > 1 else f" v{latest.version}"
         return CommandResult(
             output=(
-                f"已撤销附件 [#ff4f4f]{rec.filename}[/] v{rec.version} "
-                f"(binding={rec.id}, artifact={rec.artifact_id})，后续轮次将不再注入且禁止读取。"
+                f"已撤销附件 [#ff4f4f]{latest.filename}[/]{ver_note} "
+                f"(binding={latest.id}, artifact={latest.artifact_id})，后续轮次与账本检索将不再暴露该文件内容。"
             )
         )
 
