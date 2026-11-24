@@ -228,7 +228,7 @@ async def test_m2a_e2e_cross_session_recall_and_active_revocation(tmp_path: Path
         assert "服务端口配置为 8080" in ref_before
         assert "执行 /health 端到端健康检查" in ref_before
         assert "deploy.md" in ref_before
-        assert "SERVICE_PORT=8080" in ref_before
+        assert "SERVICE_PORT=8080" not in ref_before
         assert evidence_msg_id in ref_before
         # Strict deduplication by message_id in recall
         assert len(runtime.harness.last_recalled_ids) == len(set(runtime.harness.last_recalled_ids))

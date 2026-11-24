@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from pathlib import Path
 
 import httpx
@@ -27,6 +28,7 @@ async def test_workspace_recall_and_live_attachment_revocation(tmp_path: Path) -
     reader = AgentRuntime(cwd=workspace, paths=paths, provider=ScriptedProvider([
         AssistantMessage(content=[ToolCall("read-file", "read_attached_file", {"ref": "fixture.md"})]),
         AssistantMessage.text("Fixture alias violet."),
+        AssistantMessage.text("Restating the earlier fixture result as lilac."),
     ]))
     outsider = AgentRuntime(cwd=other, paths=paths, provider=ScriptedProvider([]))
     try:
@@ -38,7 +40,9 @@ async def test_workspace_recall_and_live_attachment_revocation(tmp_path: Path) -
         result = await reader.prompt("Read the fixture.")
         assert result.status == "completed"
         assert not reader.store.list_file_bindings(session_id=reader.session.id)
+        assert (await reader.prompt("Restate the earlier result.")).status == "completed"
         assert reader.search_ledger("violet")
+        assert reader.search_ledger("lilac")
         quoted = reader.search_ledger("violet")[0]
         assert not outsider.search_ledger("violet")
         assert not outsider.store.get_messages_by_ids([quoted.message_id])
@@ -59,9 +63,11 @@ async def test_workspace_recall_and_live_attachment_revocation(tmp_path: Path) -
         try:
             owner.revoke_file("fixture.md")
             assert not reader.search_ledger("violet")
+            assert not reader.search_ledger("lilac")
             await cached.prompt("What can you still see?")
             assert "marigold" not in str(capture.messages)
             assert "violet" not in str(capture.messages)
+            assert "lilac" not in str(capture.messages)
         finally:
             await cached.aclose()
     finally:
@@ -225,3 +231,71 @@ async def test_active_turn_budget_and_checkpoint_update(tmp_path: Path) -> None:
         assert harness.last_budget_decision.estimated_tokens <= harness.last_budget_decision.hard_limit
     finally:
         await runtime.aclose()
+
+
+
+@pytest.mark.asyncio
+async def test_revoking_unread_attachment_keeps_reply_and_checkpoint(tmp_path: Path) -> None:
+    runtime = AgentRuntime(
+        cwd=tmp_path,
+        paths=AgentPaths(home=tmp_path / "state"),
+        provider=ScriptedProvider([
+            AssistantMessage(content=[ToolCall("save", "save_checkpoint", {
+                "task_id": "fixture",
+                "goal": "Track fixture work",
+                "confirmed_progress": ["Verified local work"],
+            })]),
+            AssistantMessage.text("The unrelated work is complete."),
+        ]),
+    )
+    try:
+        fixture = tmp_path / "unread.txt"
+        fixture.write_text("This is unrelated fixture material.", encoding="utf-8")
+        runtime.attach_file(fixture)
+        result = await runtime.prompt("Save the task progress.")
+        assert result.status == "completed"
+        runtime.revoke_file("unread.txt")
+
+        records = runtime.store.list_ledger_records(runtime.session.id)
+        assert [record.role for record in records] == ["user", "assistant", "tool_result", "assistant"]
+        checkpoint = runtime.get_active_checkpoint()
+        assert checkpoint is not None
+        assert (
+            records[-1].full_text(),
+            "[REDACTED:" in records[2].full_text(),
+            checkpoint.goal,
+            [entry.text for entry in checkpoint.confirmed_progress],
+        ) == (
+            "The unrelated work is complete.", False, "Track fixture work", ["Verified local work"],
+        )
+    finally:
+        await runtime.aclose()
+
+
+def test_credential_cleanup_keeps_only_recoverable_snapshots(tmp_path: Path) -> None:
+    paths = AgentPaths(home=tmp_path)
+    paths.config_path.write_text(json.dumps({
+        "active_profile": "endpoint", "profiles": {"endpoint": {
+            "base_url": "https://legacy.example.invalid",
+        }},
+    }), encoding="utf-8")
+    paths.credentials_path.write_text(json.dumps({"endpoint": "legacy-fixture-key"}), encoding="utf-8")
+    config = load_config(paths)
+    assert config.active is not None and config.active.api_key == "legacy-fixture-key"
+
+    for key in ("first-fixture-key", "second-fixture-key", ""):
+        config.active.api_key = key
+        config.active.base_url = "https://saved.example.invalid"
+        save_config(config, paths)
+
+    snapshot_dir = paths.credentials_path.with_suffix("")
+    snapshots = list(snapshot_dir.glob("*.json"))
+    assert (len(snapshots), paths.credentials_path.exists()) == (2, False)
+    assert [value for path in snapshots for value in json.loads(path.read_text(encoding="utf-8")).values()] == [
+        "second-fixture-key",
+    ]
+
+    paths.config_path.write_text("{", encoding="utf-8")
+    recovered = load_config(paths)
+    assert recovered.active is not None and recovered.active.api_key == "second-fixture-key"
+    assert len(list(snapshot_dir.glob("*.json"))) == 1

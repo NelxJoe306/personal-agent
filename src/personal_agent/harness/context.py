@@ -32,7 +32,6 @@ DEFAULT_CONTEXT_WINDOW = 32_000
 DEFAULT_OUTPUT_RESERVE = 4_000
 DEFAULT_SAFETY_MARGIN = 1_000
 MAX_MEMORY_MD_CHARS = 4_000
-MAX_FILE_PREVIEW_CHARS = 240
 MAX_RECALL_HITS = 5
 
 
@@ -425,8 +424,7 @@ class ContextHarness:
                 self.source_binding_ids.update(checkpoint.source_binding_ids)
         active_files = self.list_active_files(session_id=session_id, task_id=task_id)
         if active_files and available >= 32:
-            if add_reference(self._format_active_files(active_files[:8], include_preview=True), excerpt=True):
-                self.source_binding_ids.update(file.id for file in active_files[:8])
+            add_reference(self._format_active_files(active_files[:8]), excerpt=True)
 
         latest_compaction = None
         if omitted_ids:
@@ -479,29 +477,13 @@ class ContextHarness:
         self.last_recalled_ids = tuple(recalled_ids)
         return [system, *references, *trimmed_history]
 
-    def _format_active_files(
-        self, active_files: Sequence[FileBindingRecord], *, include_preview: bool
-    ) -> str:
-        if not active_files:
-            return ""
-        file_lines = ["## Active Attached Files (use read_attached_file to inspect full text)"]
-        for fb in active_files:
-            preview = ""
-            if include_preview:
-                try:
-                    raw = self.blobs.get_bytes(fb.object_key, expected_sha256=fb.sha256)
-                    if _is_probable_text(raw):
-                        text = raw.decode("utf-8", errors="replace")
-                        if len(text) > MAX_FILE_PREVIEW_CHARS:
-                            text = text[:MAX_FILE_PREVIEW_CHARS] + "…"
-                        compact = " ".join(text.split())
-                        preview = f" | preview: {compact}"
-                    else:
-                        preview = f" | binary ({fb.mime})"
-                except Exception:
-                    preview = ""
+    @staticmethod
+    def _format_active_files(active_files: Sequence[FileBindingRecord]) -> str:
+        file_lines = ["## Active Attached Files (use read_attached_file for contents)"]
+        for binding in active_files:
             file_lines.append(
-                f"- {fb.filename} v{fb.version} (binding={fb.id}, artifact={fb.artifact_id}, {fb.size_bytes}B){preview}"
+                f"- {binding.filename} v{binding.version} "
+                f"(binding={binding.id}, artifact={binding.artifact_id}, {binding.size_bytes}B)"
             )
         return "\n".join(file_lines)
 
