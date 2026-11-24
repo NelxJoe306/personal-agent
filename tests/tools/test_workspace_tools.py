@@ -1,5 +1,10 @@
 from __future__ import annotations
 
+import asyncio
+import os
+import shlex
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -48,3 +53,27 @@ async def test_coding_tools_workspace_sandbox(tmp_path: Path) -> None:
         bash_text = res_bash.tool_outcomes[0].result.content[0].text
         assert "exit_code=0" in bash_text
         assert "personal-agent-ok" in bash_text
+
+
+
+@pytest.mark.asyncio
+async def test_shell_timeout_terminates_child_after_parent_exits(tmp_path: Path) -> None:
+    marker = tmp_path / "child-finished"
+    started = tmp_path / "child-started"
+    executable = getattr(sys, "_base_executable", sys.executable)
+    child = (
+        "from pathlib import Path; import time; "
+        f"Path({str(started)!r}).touch(); time.sleep(2.0); Path({str(marker)!r}).touch()"
+    )
+    script = tmp_path / "fixture.py"
+    script.write_text(
+        f"import subprocess\nsubprocess.Popen([{executable!r}, '-c', {child!r}])\n",
+        encoding="utf-8",
+    )
+    args = [executable, str(script)]
+    command = subprocess.list2cmdline(args) if os.name == "nt" else shlex.join(args)
+    bash = next(tool for tool in create_coding_tools(tmp_path) if tool.name == "bash")
+    assert await bash(command, timeout_seconds=1) == "exit_code=timeout (1s)"
+    assert started.exists()
+    await asyncio.sleep(2.0)
+    assert not marker.exists()

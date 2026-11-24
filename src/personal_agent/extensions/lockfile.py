@@ -110,7 +110,9 @@ class ExtensionLockStore:
             if self.backup_lock_path.exists():
                 try:
                     entries = self._parse_lock_file(self.backup_lock_path)
-                    shutil.copy2(self.backup_lock_path, self.lock_path)
+                    if any(not self._verify_entry(entry).ok for entry in entries.values()):
+                        raise ExtensionInstallError("Backup extension files no longer match the lockfile")
+                    self._write_lock(self.lock_path, entries)
                     saved_note = f" (corrupt copy: {quarantined.name})" if quarantined else ""
                     self.last_recovery_notice = (
                         f"extensions/lock.json corrupted ({type(exc).__name__}); "
@@ -141,11 +143,10 @@ class ExtensionLockStore:
     def _save_entries(self, entries: dict[str, ExtensionLockEntry]) -> None:
         self.extensions_dir.mkdir(parents=True, exist_ok=True)
         if self.lock_path.exists():
-            try:
-                self._parse_lock_file(self.lock_path)
-                shutil.copy2(self.lock_path, self.backup_lock_path)
-            except Exception:
-                pass
+            self._write_lock(self.backup_lock_path, self._parse_lock_file(self.lock_path))
+        self._write_lock(self.lock_path, entries)
+
+    def _write_lock(self, path: Path, entries: dict[str, ExtensionLockEntry]) -> None:
         payload: dict[str, Any] = {
             "schema_version": LOCK_SCHEMA_VERSION,
             "extensions": {name: asdict(entry) for name, entry in sorted(entries.items())},
@@ -156,7 +157,7 @@ class ExtensionLockStore:
                 json.dump(payload, handle, ensure_ascii=False, indent=2)
                 handle.flush()
                 os.fsync(handle.fileno())
-            os.replace(tmp_name, self.lock_path)
+            os.replace(tmp_name, path)
         finally:
             if os.path.exists(tmp_name):
                 os.unlink(tmp_name)
@@ -179,8 +180,7 @@ class ExtensionLockStore:
         self.extensions_dir.mkdir(parents=True, exist_ok=True)
         staging_root = Path(tempfile.mkdtemp(prefix=f".stage-{clean_name}-", dir=self.extensions_dir))
         staged_target = staging_root / clean_name
-        dest = self.extensions_dir / clean_name
-        backup_root: Path | None = None
+        published_root: Path | None = None
 
         try:
             if src.is_dir():
@@ -195,33 +195,21 @@ class ExtensionLockStore:
             digest = hash_extension_tree(staged_target)
             entries = self.load_entries()
 
-            # Atomic swap with rollback protection if dest already exists
-            if dest.exists():
-                backup_root = Path(
-                    tempfile.mkdtemp(prefix=f".backup-{clean_name}-", dir=self.extensions_dir)
-                )
-                shutil.move(str(dest), str(backup_root / clean_name))
-
-            try:
-                shutil.move(str(staged_target), str(dest))
-                entry = ExtensionLockEntry(
-                    name=clean_name,
-                    version=version,
-                    path=str(dest.resolve()),
-                    sha256=digest,
-                    installed_at=_utc_now(),
-                )
-                entries[clean_name] = entry
-                self._save_entries(entries)
-            except Exception as publish_exc:
-                if dest.exists():
-                    shutil.rmtree(dest, ignore_errors=True)
-                if backup_root is not None and (backup_root / clean_name).exists():
-                    shutil.move(str(backup_root / clean_name), str(dest))
-                raise ExtensionInstallError(
-                    f"Publish failed for {clean_name}; rolled back to previous version: {publish_exc}"
-                ) from publish_exc
-
+            versions_dir = self.extensions_dir / ".versions"
+            versions_dir.mkdir(parents=True, exist_ok=True)
+            published_root = Path(tempfile.mkdtemp(prefix=f"{clean_name}-", dir=versions_dir))
+            dest = published_root / clean_name
+            os.replace(staged_target, dest)
+            entry = ExtensionLockEntry(
+                name=clean_name,
+                version=version,
+                path=str(dest.resolve()),
+                sha256=digest,
+                installed_at=_utc_now(),
+            )
+            entries[clean_name] = entry
+            self._save_entries(entries)
+            published_root = None  # The committed manifest owns the version now.
             return entry
         except ExtensionInstallError:
             raise
@@ -229,14 +217,18 @@ class ExtensionLockStore:
             raise ExtensionInstallError(f"Failed to install extension {clean_name}: {exc}") from exc
         finally:
             shutil.rmtree(staging_root, ignore_errors=True)
-            if backup_root is not None:
-                shutil.rmtree(backup_root, ignore_errors=True)
+            if published_root is not None:
+                shutil.rmtree(published_root, ignore_errors=True)
 
     def verify(self, name: str) -> VerificationResult:
         entries = self.load_entries()
         entry = entries.get(name)
         if entry is None:
             return VerificationResult(name, False, "", "", "Extension not found in lock.json")
+        return self._verify_entry(entry)
+
+    def _verify_entry(self, entry: ExtensionLockEntry) -> VerificationResult:
+        name = entry.name
         target = Path(entry.path)
         if not target.exists():
             return VerificationResult(name, False, entry.sha256, "", f"Missing path: {target}")
@@ -253,4 +245,4 @@ class ExtensionLockStore:
 
     def verify_all(self) -> list[VerificationResult]:
         entries = self.load_entries()
-        return [self.verify(name) for name in sorted(entries.keys())]
+        return [self._verify_entry(entries[name]) for name in sorted(entries)]

@@ -18,13 +18,14 @@ app = typer.Typer(
 )
 
 
-async def _run_print(prompt_text: str, cwd: Path, session_id: str | None) -> int:
+async def _run_print(prompt_text: str, cwd: Path, session_id: str | None, *, allow_shell: bool = False) -> int:
     try:
         runtime = AgentRuntime(
             cwd=cwd,
             paths=AgentPaths(),
             session_id=session_id,
             require_existing_session=session_id is not None,
+            allow_shell=allow_shell,
         )
     except KeyError as exc:
         typer.echo(f"错误：{exc}", err=True)
@@ -59,10 +60,14 @@ def main(
         str | None,
         typer.Option("--resume", "-r", help="Resume a persisted SQLite session by ID."),
     ] = None,
+    allow_shell: Annotated[
+        bool,
+        typer.Option("--allow-shell", help="Allow model-requested shell commands with your local user permissions."),
+    ] = False,
 ) -> None:
     workspace = (cwd or Path.cwd()).resolve()
     if prompt is not None:
-        code = asyncio.run(_run_print(prompt, workspace, resume))
+        code = asyncio.run(_run_print(prompt, workspace, resume, allow_shell=allow_shell))
         raise typer.Exit(code=code)
     try:
         runtime = AgentRuntime(
@@ -70,6 +75,7 @@ def main(
             paths=AgentPaths(),
             session_id=resume,
             require_existing_session=resume is not None,
+            allow_shell=allow_shell,
         )
     except KeyError as exc:
         typer.echo(f"错误：{exc}", err=True)

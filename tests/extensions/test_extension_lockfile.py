@@ -84,3 +84,18 @@ def test_hash_extension_tree_prevents_split_merge_collision(tmp_path: Path) -> N
     (split / "b").write_bytes(b"y")
 
     assert hash_extension_tree(single) != hash_extension_tree(split)
+
+
+def test_extension_upgrade_recovers_matching_files(tmp_path: Path) -> None:
+    source = tmp_path / "plugin.py"
+    store = ExtensionLockStore(tmp_path / "extensions")
+    source.write_text("VERSION = 1", encoding="utf-8")
+    original = store.install_local("demo", source, version="1")
+    source.write_text("VERSION = 2", encoding="utf-8")
+    upgraded = store.install_local("demo", source, version="2")
+    assert upgraded.path != original.path
+    store.lock_path.write_text("{", encoding="utf-8")
+
+    assert store.load_entries()["demo"] == original
+    assert store.verify("demo").ok
+    assert (Path(original.path) / "plugin.py").read_text(encoding="utf-8") == "VERSION = 1"
