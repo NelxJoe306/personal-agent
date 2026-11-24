@@ -349,8 +349,20 @@ async def test_reasoning_enabled_bash_guard_cancel_and_memory_tools(tmp_path: Pa
         assert "bash [shell-exec]" in prompt_text
 
         assert runtime._agent is not None
-        res_mem = await runtime._agent.execute_tools(
+        # Without explicit user confirmation, remember_preference must be rejected
+        res_mem_deny = await runtime._agent.execute_tools(
             [ToolInvocation("remember_preference", {"preference": "总是使用 uv 运行测试"})],
+            source="test",
+        )
+        assert res_mem_deny.tool_outcomes[0].execution_status == "failed"
+
+        res_mem = await runtime._agent.execute_tools(
+            [
+                ToolInvocation(
+                    "remember_preference",
+                    {"preference": "总是使用 uv 运行测试", "user_explicitly_requested": True},
+                )
+            ],
             source="test",
         )
         assert res_mem.tool_outcomes[0].execution_status == "succeeded"
@@ -374,5 +386,91 @@ async def test_reasoning_enabled_bash_guard_cancel_and_memory_tools(tmp_path: Pa
         assert res_cp.tool_outcomes[0].execution_status == "succeeded"
         cp = runtime.get_active_checkpoint("t-pr8")
         assert cp is not None and cp.goal == "完成第一批 P1 修复"
+
+        # Attempting to hijack active_task_id to a different task_id from a tool call must fail
+        res_hijack = await runtime._agent.execute_tools(
+            [ToolInvocation("save_checkpoint", {"task_id": "other-task", "goal": "hijack"})],
+            source="test",
+        )
+        assert res_hijack.tool_outcomes[0].execution_status == "failed"
     finally:
         await runtime.aclose()
+
+
+@pytest.mark.asyncio
+async def test_pr8_review_fixes_process_tree_guard_assistant_redact_regex_and_baseurl(
+    tmp_path: Path,
+) -> None:
+    """Verify GrokBot PR #8 review items: bash guard/tree-kill, assistant text redaction, 500 regex, base_url key clear."""
+    from personal_agent.provider_router import is_failover_error_text
+    from personal_agent.tools import _guard_shell_command
+
+    # 1. Bash guard: allow normal 'grep reboot notes.txt', block 'rm -fr /'
+    _guard_shell_command("grep reboot notes.txt")
+    with pytest.raises(PermissionError):
+        _guard_shell_command("rm -fr /")
+
+    # 2. Failover error text regex must NOT match 'exceeds 500 tokens'
+    assert is_failover_error_text("Prompt exceeds 500 tokens limit") is False
+    assert is_failover_error_text("HTTP 429 Too Many Requests") is True
+    assert is_failover_error_text("Rate limit exceeded (429)") is True
+    assert is_failover_error_text("status 503 service unavailable") is True
+
+    # 3. Revocation redacts assistant text echoing revoked binding while preserving ToolCall
+    paths = AgentPaths(home=tmp_path / "pa-home")
+    runtime = AgentRuntime(
+        cwd=tmp_path, paths=paths, provider=ScriptedProvider([AssistantMessage.text("ok")]), model="mock"
+    )
+    try:
+        doc = tmp_path / "env.md"
+        doc.write_text("DB_PASS=secret_9911\n", encoding="utf-8")
+        binding = runtime.attach_file(doc)
+        runtime.store.append_messages(
+            runtime.session.id,
+            [
+                AssistantMessage(
+                    content=[
+                        TextContent(text=f"From {binding.id}, DB_PASS=secret_9911"),
+                        ToolCall(id="c_env", name="read_attached_file", arguments={"ref": binding.id}),
+                    ]
+                ),
+                ToolResultMessage(
+                    call_id="c_env",
+                    name="read_attached_file",
+                    content=[TextContent(text=runtime.harness.read_bound_file(binding.id))],
+                ),
+            ],
+        )
+        assert len(runtime.search_ledger("secret_9911")) >= 1
+        runtime.revoke_files(binding.id)
+        assert runtime.search_ledger("secret_9911") == []
+        loaded = runtime.store.load_messages(runtime.session.id)
+        assert len(loaded) == 2
+        assert any(isinstance(b, ToolCall) for b in loaded[0].content)  # type: ignore[union-attr]
+        assert "secret_9911" not in str(loaded[0].content)
+    finally:
+        await runtime.aclose()
+
+    # 4. Changing base_url in SetupModal clears inherited api_key
+    runtime2 = AgentRuntime(
+        cwd=tmp_path, paths=AgentPaths(home=tmp_path / "pa-home-2"), provider=ScriptedProvider([]), model="mock"
+    )
+    runtime2.config.upsert_profile(
+        "custom",
+        ModelProfile(
+            provider="openai-compatible",
+            model="m1",
+            base_url="https://old.example.com/v1",
+            api_key="sk-old-endpoint-secret",
+        ),
+        activate=True,
+    )
+    app = PersonalAgentApp(runtime2)
+    async with app.run_test() as pilot:
+        app.action_open_setup()
+        await pilot.pause()
+        modal = app.screen
+        assert modal.query_one("#apikey-input", Input).value == "sk-old-endpoint-secret"
+        modal.query_one("#baseurl-input", Input).value = "https://new.example.com/v1"
+        await pilot.pause()
+        assert modal.query_one("#apikey-input", Input).value == ""

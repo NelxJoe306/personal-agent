@@ -227,6 +227,18 @@ class SetupModal(ModalScreen[tuple[str, ModelProfile] | None]):
         select.add_class("visible")
         error_box.update(f"[#9cffb1]✔ 已从 API 获取 {len(models)} 个模型，请在下方下拉框选择。[/]")
 
+    def on_input_changed(self, event: Input.Changed) -> None:
+        if event.input.id != "baseurl-input":
+            return
+        # Clear inherited API key if user changes base_url to a different endpoint
+        if (
+            self._current.api_key
+            and event.value.strip() != self._current.base_url.strip()
+        ):
+            api_input = self.query_one("#apikey-input", Input)
+            if api_input.value == self._current.api_key:
+                api_input.value = ""
+
     def on_input_submitted(self, event: Input.Submitted) -> None:
         event.stop()
         self._submit()

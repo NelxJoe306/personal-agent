@@ -1116,19 +1116,32 @@ class SQLiteSessionStore:
                 SELECT id, role, payload_json
                 FROM ledger_messages
                 WHERE session_id IN ({sess_placeholders})
-                  AND role = 'tool_result'
+                  AND role IN ('tool_result', 'assistant')
                   AND (payload_json LIKE ? OR payload_json LIKE ?);
                 """,
                 (*scoped_sessions, f"%{binding.id}%", f"%{binding.artifact_id}%"),
             ).fetchall()
             for row in matching:
                 mid = str(row["id"])
+                role = str(row["role"])
                 conn.execute("DELETE FROM ledger_fts WHERE message_id = ?;", (mid,))
                 parsed = json.loads(str(row["payload_json"]))
                 msg_dict = parsed.get("message")
                 if isinstance(msg_dict, dict):
                     content = msg_dict.get("content")
-                    if isinstance(content, list):
+                    if role == "assistant" and isinstance(content, list):
+                        # Preserve ToolCall blocks so history validation never breaks; redact text/thinking blocks only
+                        new_blocks: list[Any] = []
+                        replaced_any_text = False
+                        for blk in content:
+                            if isinstance(blk, dict) and blk.get("type") in ("text", "thinking"):
+                                if not replaced_any_text:
+                                    new_blocks.append({"type": "text", "text": notice})
+                                    replaced_any_text = True
+                            else:
+                                new_blocks.append(blk)
+                        msg_dict["content"] = new_blocks
+                    elif isinstance(content, list):
                         msg_dict["content"] = [{"type": "text", "text": notice}]
                     else:
                         msg_dict["content"] = notice
