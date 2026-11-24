@@ -128,6 +128,17 @@ async def test_resume_strict_id_task_reset_unconfigured_session_and_checkpoint_p
         await runtime.new_session(title="fresh")
         assert runtime.active_task_id == ""
 
+        # 3b. In a fresh session with no active task, save_checkpoint tool MUST NOT bind to another session's existing task_id
+        from pi_python import ToolInvocation
+
+        assert runtime._agent is not None
+        res_cross = await runtime._agent.execute_tools(
+            [ToolInvocation("save_checkpoint", {"task_id": "t-keep", "goal": "steal"})],
+            source="test",
+        )
+        assert res_cross.tool_outcomes[0].execution_status == "failed"
+        assert runtime.active_task_id == ""
+
         # 4. Resuming a named session created before any model was configured keeps runtime.is_ready == True
         unconfigured_sess = runtime.store.create_session(
             tmp_path, title="pre-setup", provider="", model=""

@@ -845,6 +845,23 @@ class SQLiteSessionStore:
             created_at=now,
         )
 
+    def task_used_by_other_session(self, task_id: str, *, session_id: str) -> bool:
+        """Return True if task_id already has checkpoints or file bindings in a different session."""
+        clean = task_id.strip()
+        if not clean:
+            return False
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT 1 FROM task_checkpoints WHERE task_id = ? AND session_id != ?
+                UNION ALL
+                SELECT 1 FROM file_bindings WHERE task_id = ? AND session_id != ?
+                LIMIT 1;
+                """,
+                (clean, session_id, clean, session_id),
+            ).fetchone()
+            return row is not None
+
     def get_latest_checkpoint(
         self, task_id: str, *, filter_revoked: bool = True
     ) -> TaskCheckpointRecord | None:

@@ -137,6 +137,7 @@ class AgentRuntime:
         self._resolved_model: str = ""
         self._resolved_display_name: str = ""
         self._catalog_checked_keys: set[tuple[str, str, str]] = set()
+        self._catalog_failed_at: dict[tuple[str, str, str], float] = {}
         self._thinking_level: ThinkingLevel = "off"
         self._agent: Agent | None = None
         self._listeners: list[Callable[[Event], Any]] = []
@@ -718,7 +719,9 @@ class AgentRuntime:
         cache_key = (active.provider, active.base_url.strip(), active.model)
         if cache_key in self._catalog_checked_keys:
             return
-        self._catalog_checked_keys.add(cache_key)
+        last_fail = self._catalog_failed_at.get(cache_key)
+        if last_fail is not None and (time.monotonic() - last_fail) < 60.0:
+            return
         try:
             catalog = await fetch_api_model_catalog(
                 active.provider,
@@ -727,8 +730,11 @@ class AgentRuntime:
                 timeout_seconds=2.5,
             )
         except Exception as exc:
+            self._catalog_failed_at[cache_key] = time.monotonic()
             logger.debug("Catalog model lookup skipped: %s", exc)
             return
+        self._catalog_checked_keys.add(cache_key)
+        self._catalog_failed_at.pop(cache_key, None)
         target_id = self._resolved_model or active.model
         display = catalog.get(target_id) or catalog.get(active.model)
         if display and display != target_id:

@@ -410,8 +410,9 @@ async def test_pr8_review_fixes_process_tree_guard_assistant_redact_regex_and_ba
     with pytest.raises(PermissionError):
         _guard_shell_command("rm -fr /")
 
-    # 2. Failover error text regex must NOT match 'exceeds 500 tokens'
+    # 2. Failover error text regex must NOT match 'exceeds 500 tokens', MUST match 'Error: 500'
     assert is_failover_error_text("Prompt exceeds 500 tokens limit") is False
+    assert is_failover_error_text("Error: 500 Internal Server Error") is True
     assert is_failover_error_text("HTTP 429 Too Many Requests") is True
     assert is_failover_error_text("Rate limit exceeded (429)") is True
     assert is_failover_error_text("status 503 service unavailable") is True

@@ -563,6 +563,13 @@ class ContextHarness:
                     f"from a tool call; ask the user to run /checkpoint {clean_tid} first."
                 )
             sid = harness.active_session_id or "detached"
+            if not harness.active_task_id and harness.store.task_used_by_other_session(
+                clean_tid, session_id=sid
+            ):
+                raise PermissionError(
+                    f"Cannot bind to existing cross-session task_id '{clean_tid}' from a tool call; "
+                    f"ask the user to run /checkpoint {clean_tid} explicitly."
+                )
             progress_items = [CheckpointItem(text=p.strip()) for p in (confirmed_progress or []) if p.strip()]
             next_items = [CheckpointItem(text=n.strip()) for n in (next_steps or []) if n.strip()]
             cp = harness.store.save_task_checkpoint(
