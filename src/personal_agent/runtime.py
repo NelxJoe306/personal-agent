@@ -175,7 +175,7 @@ class AgentRuntime:
                 )
                 if allow_shell or t.name != "bash"
             ),
-            *self.harness.create_harness_tools(),
+            *self.harness.create_harness_tools(permission_gate=self.permissions),
             self._create_plan_tool(),
         ]
 

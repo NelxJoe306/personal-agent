@@ -17,16 +17,22 @@ MAX_READ_CHARS = 32_000
 MAX_BASH_CHARS = 24_000
 
 _SENSITIVE_ENV_RE = re.compile(
-    r"(?:^|_)(?:API_KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|PRIVATE_KEY)(?:$)|"
-    r"^(?:AWS_|OPENAI_|ANTHROPIC_|DEEPSEEK_|GEMINI_|GOOGLE_API|GH_TOKEN|GITHUB_TOKEN|MAGPIE_GATEWAY_KEY)",
+    r"(?:^|_)(?:API_KEY|KEY|TOKEN|PAT|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH|COOKIE|PRIVATE_KEY)(?:$)|"
+    r"^(?:AWS_|AZURE_|GCP_|GOOGLE_APPLICATION_|CLOUDFLARE_|OPENAI_|ANTHROPIC_|DEEPSEEK_|GEMINI_|GOOGLE_API|"
+    r"GH_|GITHUB_|MAGPIE_GATEWAY_KEY|DATABASE_URL|REDIS_URL|PGPASSWORD|MYSQL_PWD)",
     re.IGNORECASE,
 )
+_URL_CRED_RE = re.compile(r"[a-zA-Z][a-zA-Z0-9+.\-]*://[^:/\s]+:[^@\s]+@")
 
 
 def scrub_subprocess_env(base_env: Mapping[str, str] | None = None) -> dict[str, str]:
-    """Strip API keys, tokens, and secrets before passing environment variables to child shells."""
+    """Strip API keys, tokens, PATs, passwords, and credentialed URLs before spawning child shells."""
     source = os.environ if base_env is None else base_env
-    return {k: v for k, v in source.items() if not _SENSITIVE_ENV_RE.search(k)}
+    return {
+        k: v
+        for k, v in source.items()
+        if not _SENSITIVE_ENV_RE.search(k) and not _URL_CRED_RE.search(v)
+    }
 
 
 # The wrapper waits until the parent has assigned it to a job before launching the shell.

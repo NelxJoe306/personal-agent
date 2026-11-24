@@ -6,6 +6,7 @@ import time
 from typing import Any
 
 from pi_python import AssistantMessage, Event, Message, TextContent, ToolResultMessage, UserMessage
+from rich.markup import escape as escape_markup
 from rich.text import Text
 from textual import events, work
 from textual.app import App, ComposeResult
@@ -282,6 +283,7 @@ class PersonalAgentApp(App[None]):
         self._tool_cards: dict[str, tuple[Collapsible, Static, str, str, float]] = {}
         self._last_tool_card: Collapsible | None = None
         self._pending_approval: asyncio.Future[ApprovalOutcome] | None = None
+        self._pending_approval_session_key: str = ""
         self._activity_phase = "Working"
         self._activity_started_at: float | None = None
         self._spinner_index = 0
@@ -471,14 +473,15 @@ class PersonalAgentApp(App[None]):
         plan_bar.title = f"Plan ({done}/{len(items)} done)"
         lines: list[str] = []
         for item in items:
+            safe_title = escape_markup(item.title)
             if item.status == "done":
-                lines.append(f"  [#9cffb1]✔[/] [#667085]{item.title}[/]")
+                lines.append(f"  [#9cffb1]✔[/] [#667085]{safe_title}[/]")
             elif item.status == "in_progress":
-                lines.append(f"  [#a7f3f0]●[/] [bold #e5e7eb]{item.title}[/]")
+                lines.append(f"  [#a7f3f0]●[/] [bold #e5e7eb]{safe_title}[/]")
             elif item.status == "blocked":
-                lines.append(f"  [#ff4f4f]![/] [#ffb4b4]{item.title}[/]")
+                lines.append(f"  [#ff4f4f]![/] [#ffb4b4]{safe_title}[/]")
             else:
-                lines.append(f"  [#667085]○[/] [#aab4c2]{item.title}[/]")
+                lines.append(f"  [#667085]○[/] [#aab4c2]{safe_title}[/]")
         plan_body.update("\n".join(lines))
         plan_bar.collapsed = done == len(items)
         plan_bar.add_class("visible")
@@ -487,12 +490,20 @@ class PersonalAgentApp(App[None]):
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[ApprovalOutcome] = loop.create_future()
         self._pending_approval = fut
+        self._pending_approval_session_key = req.session_key
         composer = self.query_one("#composer", Input)
         composer.disabled = True
         bar = self.query_one("#approval-bar", Static)
+        safe_tool = escape_markup(req.tool_name)
+        safe_summary = escape_markup(req.summary)
+        session_opt = (
+            f"   [#a7f3f0][A] 本会话允许 ({escape_markup(req.session_key)})[/]"
+            if req.session_key
+            else ""
+        )
         bar.update(
-            f"[bold #f59e0b]⚠ 权限确认[/]  [#e5e7eb]{req.tool_name}[/]: [#fde68a]{req.summary}[/]\n"
-            f"  [#9cffb1][Y] 允许一次[/]   [#a7f3f0][A] 本会话允许 ({req.session_key})[/]   [#ff4f4f][N / Esc] 拒绝[/]"
+            f"[bold #f59e0b]⚠ 权限确认[/]  [#e5e7eb]{safe_tool}[/]: [#fde68a]{safe_summary}[/]\n"
+            f"  [#9cffb1][Y] 允许一次[/]{session_opt}   [#ff4f4f][N / Esc] 拒绝[/]"
         )
         bar.add_class("visible")
         self._refresh_chrome(f"approve {req.tool_name}?")
@@ -500,6 +511,7 @@ class PersonalAgentApp(App[None]):
             return await fut
         finally:
             self._pending_approval = None
+            self._pending_approval_session_key = ""
             bar.remove_class("visible")
             bar.update("")
             composer.disabled = False
@@ -560,7 +572,7 @@ class PersonalAgentApp(App[None]):
                 event.prevent_default()
                 event.stop()
                 return
-            if key == "a":
+            if key == "a" and self._pending_approval_session_key:
                 self._pending_approval.set_result("allow_session")
                 event.prevent_default()
                 event.stop()
@@ -608,7 +620,9 @@ class PersonalAgentApp(App[None]):
             short_arg = _format_tool_short_arg(args)
             args_full = json.dumps(args, ensure_ascii=False, indent=2) if args is not None else "{}"
             body = Static(Text(f"args:\n{args_full}"), classes="tool-card-body")
-            title = f"▶ {name}({short_arg}) · running..." if short_arg else f"▶ {name} · running..."
+            safe_name = escape_markup(name)
+            safe_arg = escape_markup(short_arg)
+            title = f"▶ {safe_name}({safe_arg}) · running..." if safe_arg else f"▶ {safe_name} · running..."
             card = Collapsible(body, title=title, collapsed=True, classes="tool-card")
             self._transcript().mount(card)
             self._tool_cards[call_id] = (card, body, name, short_arg, time.monotonic())
@@ -632,8 +646,11 @@ class PersonalAgentApp(App[None]):
             if entry is not None:
                 card, body, name, short_arg, started_at = entry
                 elapsed = max(0.0, time.monotonic() - started_at)
-                head = f"{icon} {name}({short_arg})" if short_arg else f"{icon} {name}"
-                card.title = f"{head} · {elapsed:.1f}s · {compact_out or '(empty)'}"
+                safe_name = escape_markup(name)
+                safe_arg = escape_markup(short_arg)
+                safe_out = escape_markup(compact_out or "(empty)")
+                head = f"{icon} {safe_name}({safe_arg})" if safe_arg else f"{icon} {safe_name}"
+                card.title = f"{head} · {elapsed:.1f}s · {safe_out}"
                 out_display = full_out if len(full_out) <= 4000 else full_out[:4000] + f"\n... [{len(full_out) - 4000} more chars]"
                 prev_text = str(body.render())
                 body.update(Text(f"{prev_text}\n\noutput:\n{out_display or '(empty)'}"))
@@ -738,13 +755,24 @@ class PersonalAgentApp(App[None]):
                 self._scroll_bottom()
             if result.status != "completed":
                 err_detail = "; ".join(str(e) for e in (result.errors or [])) or result.status
-                self._append_system(f"运行结束（{result.status}）：{err_detail}", classes="msg-error")
+                self._append_system(
+                    f"运行结束（{escape_markup(str(result.status))}）：{escape_markup(err_detail)}",
+                    classes="msg-error",
+                )
         except Exception as exc:
             self._finalize_thinking_box()
             self._finalize_stream_markdown()
-            self._append_system(f"错误：{exc}", classes="msg-error")
+            self._append_system(f"错误：{escape_markup(str(exc))}", classes="msg-error")
         finally:
             self._busy = False
+            # Mark any unfinished tool cards as aborted/interrupted so they never stay stuck on 'running...'
+            for _cid, (card, _body, name, short_arg, started_at) in list(self._tool_cards.items()):
+                elapsed = max(0.0, time.monotonic() - started_at)
+                safe_name = escape_markup(name)
+                safe_arg = escape_markup(short_arg)
+                head = f"✖ {safe_name}({safe_arg})" if safe_arg else f"✖ {safe_name}"
+                card.title = f"{head} · {elapsed:.1f}s · aborted"
+            self._tool_cards.clear()
             self._stop_activity()
             self._refresh_chrome("ready")
 
@@ -837,6 +865,9 @@ class PersonalAgentApp(App[None]):
         self._append_system(f"上下文已清空，切换到新会话 [#a7f3f0]{record.id}[/]。")
 
     def action_abort_run(self) -> None:
+        if self._pending_approval is not None and not self._pending_approval.done():
+            self._pending_approval.set_result("deny")
+            return
         if self._busy:
             self.runtime.abort()
             self._refresh_chrome("aborting...")
