@@ -35,7 +35,12 @@ from .config import (
     save_config,
     validate_thinking_level,
 )
-from .extensions import ExtensionLockStore
+from .extensions import (
+    ExtensionLockStore,
+    MCPConnector,
+    MCPManagerExtension,
+    SkillsPromptsExtension,
+)
 from .harness import ContextHarness, RecallHit
 from .paths import AgentPaths
 from .permissions import (
@@ -141,6 +146,7 @@ class AgentRuntime:
         require_existing_session: bool = False,
         allow_shell: bool = False,
         permission_mode: PermissionMode = "default",
+        mcp_connector: MCPConnector | None = None,
     ) -> None:
         self.cwd = cwd.resolve()
         self.paths = paths or AgentPaths()
@@ -166,21 +172,21 @@ class AgentRuntime:
         self._plan_listeners: list[Callable[[list[PlanItem]], Any]] = []
         self.extensions = ExtensionRegistry()
         self.extensions.register(self.harness)
+        self.skills_ext = SkillsPromptsExtension(
+            global_skills_dir=self.paths.skills_dir,
+            global_prompts_dir=self.paths.prompts_dir,
+            workspace=self.cwd,
+        )
+        self.mcp_ext = MCPManagerExtension(
+            config_path=self.paths.mcp_config_path,
+            permission_gate=self.permissions,
+            connector=mcp_connector,
+        )
+        self.extensions.register(self.skills_ext)
+        self.extensions.register(self.mcp_ext)
         self.extension_lock = ExtensionLockStore(self.paths.extensions_dir)
         self.background_queue: BoundedWorkQueue[dict[str, Any]] = BoundedWorkQueue()
-        self._tools = [
-            *(
-                t
-                for t in create_coding_tools(
-                    self.cwd,
-                    private_dir=self.paths.home,
-                    permission_gate=self.permissions,
-                )
-                if allow_shell or t.name != "bash"
-            ),
-            *self.harness.create_harness_tools(permission_gate=self.permissions),
-            self._create_plan_tool(),
-        ]
+        self._tools = self._assemble_tools()
 
         self._injected_provider: Any | None = provider
         self._provider: Any | None = provider
@@ -415,6 +421,8 @@ class AgentRuntime:
             for name, tier, desc in self.list_tools_with_tiers()
         ]
         tools_block = "\n".join(tool_lines) if tool_lines else "- (none)"
+        skills_index = self.skills_ext.skills_index_prompt()
+        skills_section = f"\n\n{skills_index}" if skills_index else ""
         return (
             f"{self.system_prompt}\n\n"
             f"Runtime Identity (authoritative — when asked which model you are, report Active Model (API) and Configured Model verbatim):\n"
@@ -425,7 +433,7 @@ class AgentRuntime:
             f"- Thinking Level: {self._thinking_level}\n"
             f"- Permission Mode: {self.permissions.mode}\n\n"
             f"Available Tools & Permission Tiers:\n"
-            f"{tools_block}\n\n"
+            f"{tools_block}{skills_section}\n\n"
             f"Security & Memory Rules:\n"
             f"- read/write/edit are strictly confined to the Workspace directory above.\n"
             f"- Shell access is {'enabled with local user permissions' if self.allow_shell else 'disabled for this run'}.\n"
@@ -443,6 +451,34 @@ class AgentRuntime:
             base_url=target.base_url,
             api_key=target.api_key,
         )
+
+    def _assemble_tools(self) -> list[Any]:
+        return [
+            *(
+                t
+                for t in create_coding_tools(
+                    self.cwd,
+                    private_dir=self.paths.home,
+                    permission_gate=self.permissions,
+                )
+                if self.allow_shell or t.name != "bash"
+            ),
+            *self.harness.create_harness_tools(permission_gate=self.permissions),
+            self.skills_ext.create_skill_tool(permission_gate=self.permissions),
+            self._create_plan_tool(),
+            *self.mcp_ext.tools,
+        ]
+
+    def _rebuild_agent_tools(self) -> None:
+        self._tools = self._assemble_tools()
+        if self._provider is not None and self._agent is not None:
+            preserved = self._current_messages()
+            self._build_agent(
+                self._provider,
+                self._model or "mock",
+                thinking_level=self._thinking_level,
+                messages=preserved,
+            )
 
     def list_tools_with_tiers(self) -> list[tuple[str, str, str]]:
         result: list[tuple[str, str, str]] = []
@@ -749,8 +785,25 @@ class AgentRuntime:
             return
         await self.extensions.setup_all(self)
         self._extensions_ready = True
+        if self.mcp_ext.tools:
+            self._rebuild_agent_tools()
         if self.store.list_pending_memory_jobs(limit=1):
             self._schedule_background_distill()
+
+    async def reload_extensions(self) -> dict[str, Any]:
+        """Reload skills, prompt templates, and MCP servers without losing current session history."""
+        skills, prompts, skill_diags = self.skills_ext.reload()
+        statuses = await self.mcp_ext.reload()
+        self._extensions_ready = True
+        self._rebuild_agent_tools()
+        return {
+            "skills": len(skills),
+            "prompts": len(prompts),
+            "mcp_servers": len(statuses),
+            "mcp_connected": sum(1 for s in statuses if s.state == "connected"),
+            "mcp_tools": len(self.mcp_ext.tools),
+            "diagnostics": [*skill_diags, *self.mcp_ext.diagnostics],
+        }
 
     def _schedule_background_distill(self) -> None:
         """Spawn a non-blocking background worker task to drain pending memory_jobs."""
@@ -808,7 +861,8 @@ class AgentRuntime:
             resolved_model=self._resolved_model,
         )
         started = time.perf_counter()
-        result = await agent.prompt(text)
+        expanded_text, _expanded_kind = self.skills_ext.expand_user_input(text)
+        result = await agent.prompt(expanded_text)
         elapsed_ms = int((time.perf_counter() - started) * 1000)
         if self.session.id == target_session_id:
             self._model_calls += 1

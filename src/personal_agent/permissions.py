@@ -229,7 +229,7 @@ class PermissionGate:
         for rule in self.rules.deny:
             if _match_rule(rule, tool_name, subject, per_segment=True):
                 return "deny", f"denied by rule: {rule}"
-        if self.mode == "plan" and tier in {"workspace-write", "shell-exec", "memory-write"}:
+        if self.mode == "plan" and tier in {"workspace-write", "shell-exec", "memory-write", "mcp"}:
             return "deny", "denied in plan mode (read-only)"
         for rule in self.rules.ask:
             if _match_rule(rule, tool_name, subject, per_segment=True):

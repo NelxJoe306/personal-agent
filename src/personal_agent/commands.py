@@ -5,6 +5,8 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
+from rich.markup import escape as escape_markup
+
 from .runtime import AgentRuntime
 
 CommandAction = Literal[
@@ -382,6 +384,101 @@ def create_default_command_registry() -> CommandRegistry:
             )
         return CommandResult(output="\n".join(lines))
 
+    async def _skills(runtime: AgentRuntime, args: str) -> CommandResult:
+        clean = args.strip()
+        if clean:
+            skill = runtime.skills_ext.get_skill(clean)
+            if skill is None:
+                return CommandResult(output=f"未找到 Skill：{escape_markup(clean)}", is_error=True)
+            lines = [
+                f"[bold #a7f3f0]Skill: {escape_markup(skill.name)}[/]  [#667085]({escape_markup(skill.plugin or 'local')})[/]",
+                f"  [#667085]desc[/]   {escape_markup(skill.description)}",
+                f"  [#667085]path[/]   {escape_markup(str(skill.path))}",
+                f"  [#667085]invoke[/] /skill:{escape_markup(skill.name)} [参数]  或由模型按需调用 read_skill",
+            ]
+            return CommandResult(output="\n".join(lines))
+        skills = runtime.skills_ext.skills
+        if not skills:
+            return CommandResult(
+                output=(
+                    f"暂无已加载的 Skills。\n"
+                    f"  [#667085]可将 SKILL.md 放入[/] {escape_markup(str(runtime.cwd / 'skills'))} "
+                    f"[#667085]或[/] {escape_markup(str(runtime.paths.skills_dir))}[#667085]，再执行 /reload。[/]"
+                )
+            )
+        lines = [f"[bold #a7f3f0]已加载 Skills（{len(skills)} 个 · 默认仅注入索引，按需展开）[/]"]
+        for s in skills:
+            lines.append(
+                f"  [#9cffb1]{escape_markup(s.name):<20}[/] [#667085][{escape_markup(s.plugin or 'local')}][/]  "
+                f"[#aab4c2]{escape_markup(s.description)}[/]"
+            )
+        return CommandResult(output="\n".join(lines))
+
+    async def _prompts(runtime: AgentRuntime, args: str) -> CommandResult:
+        clean = args.strip().lstrip("/")
+        if clean:
+            tpl = runtime.skills_ext.get_prompt(clean)
+            if tpl is None:
+                return CommandResult(output=f"未找到 Prompt 模板：/{escape_markup(clean)}", is_error=True)
+            preview = tpl.content.strip()
+            if len(preview) > 400:
+                preview = preview[:400] + "\n... [truncated]"
+            lines = [
+                f"[bold #a7f3f0]Prompt 模板：/{escape_markup(tpl.name)}[/]  [#667085]({escape_markup(tpl.plugin or 'local')})[/]",
+                f"  [#667085]desc[/]  {escape_markup(tpl.description)}",
+                f"  [#aab4c2]{escape_markup(preview)}[/]",
+            ]
+            return CommandResult(output="\n".join(lines))
+        prompts = runtime.skills_ext.prompts
+        if not prompts:
+            return CommandResult(
+                output=(
+                    f"暂无已加载的 Prompt 模板。\n"
+                    f"  [#667085]可将 .md 模板放入[/] {escape_markup(str(runtime.cwd / 'prompts'))} "
+                    f"[#667085]或[/] {escape_markup(str(runtime.paths.prompts_dir))}[#667085]，再执行 /reload。[/]"
+                )
+            )
+        lines = [f"[bold #a7f3f0]已加载 Prompt 模板（{len(prompts)} 个 · 直接输入 /模板名 [参数] 调用）[/]"]
+        for p in prompts:
+            hint = f" {p.argument_hint}" if p.argument_hint else ""
+            lines.append(
+                f"  [#9cffb1]/{escape_markup(p.name)}{escape_markup(hint)}[/]  "
+                f"[#667085][{escape_markup(p.plugin or 'local')}][/]  [#aab4c2]{escape_markup(p.description)}[/]"
+            )
+        return CommandResult(output="\n".join(lines))
+
+    async def _mcp(runtime: AgentRuntime, _args: str) -> CommandResult:
+        await runtime.ensure_extensions_setup()
+        statuses = runtime.mcp_ext.statuses
+        if not statuses:
+            return CommandResult(
+                output=(
+                    f"未配置 MCP 服务器（配置文件：{escape_markup(str(runtime.paths.mcp_config_path))}）。\n"
+                    f"  [#667085]在 mcp.json 中配置 mcpServers 后执行 /reload 即可挂载。[/]"
+                )
+            )
+        lines = [f"[bold #a7f3f0]MCP 服务器状态（{len(statuses)} 个 · 已暴露 {len(runtime.mcp_ext.tools)} 个工具）[/]"]
+        for st in statuses:
+            color = "#9cffb1" if st.state == "connected" else ("#667085" if st.state == "disabled" else "#ff4f4f")
+            tools_note = f"  [{', '.join(st.tool_names[:6])}]" if st.tool_names else ""
+            lines.append(
+                f"  [{color}]{st.state:<9}[/]  [#a7f3f0]{escape_markup(st.name)}[/] ({st.transport})  "
+                f"[#aab4c2]{escape_markup(st.detail)}{escape_markup(tools_note)}[/]"
+            )
+        return CommandResult(output="\n".join(lines))
+
+    async def _reload(runtime: AgentRuntime, _args: str) -> CommandResult:
+        summary = await runtime.reload_extensions()
+        lines = [
+            (
+                f"已重载扩展：Skills={summary['skills']} · Prompts={summary['prompts']} · "
+                f"MCP={summary['mcp_connected']}/{summary['mcp_servers']} ({summary['mcp_tools']} tools)"
+            )
+        ]
+        for diag in summary["diagnostics"][:8]:
+            lines.append(f"  [#ff4f4f]![/] {escape_markup(diag)}")
+        return CommandResult(output="\n".join(lines))
+
     async def _clear(runtime: AgentRuntime, _args: str) -> CommandResult:
         record = await runtime.new_session()
         return CommandResult(
@@ -407,6 +504,10 @@ def create_default_command_registry() -> CommandRegistry:
     registry.register(SlashCommand("name", "/name <title>", "重命名当前会话", _name))
     registry.register(SlashCommand("session", "/session", "查看当前会话统计、Token 估算与存储路径", _session, aliases=("status",)))
     registry.register(SlashCommand("tools", "/tools", "列出当前会话可用工具", _tools))
+    registry.register(SlashCommand("skills", "/skills [name]", "查看已加载的 SKILL.md 索引与详情", _skills))
+    registry.register(SlashCommand("prompts", "/prompts [name]", "查看已加载的 Markdown Prompt 模板", _prompts))
+    registry.register(SlashCommand("mcp", "/mcp", "查看本地/远程 MCP 服务器连接与暴露工具", _mcp))
+    registry.register(SlashCommand("reload", "/reload", "热重载 Skills、Prompt 模板与 MCP 服务器连接", _reload))
     registry.register(SlashCommand("system", "/system", "只读查看当前 System Prompt", _system))
     registry.register(SlashCommand("attach", "/attach <path>", "挂载本地文件到 BlobStore 并绑定当前会话", _attach))
     registry.register(SlashCommand("files", "/files [all]", "查看当前会话挂载的附件及状态", _files))
