@@ -201,6 +201,7 @@ class AgentRuntime:
         self._total_duration_ms = 0
         self._session_persisted = False
         self._extensions_ready = False
+        self._distill_task: asyncio.Task[None] | None = None
         self._window_message_ids: list[str] = []
 
         existing = self.store.get_session(session_id) if session_id else None
@@ -748,6 +749,34 @@ class AgentRuntime:
             return
         await self.extensions.setup_all(self)
         self._extensions_ready = True
+        if self.store.list_pending_memory_jobs(limit=1):
+            self._schedule_background_distill()
+
+    def _schedule_background_distill(self) -> None:
+        """Spawn a non-blocking background worker task to drain pending memory_jobs."""
+        if self._distill_task is not None and not self._distill_task.done():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._distill_task = loop.create_task(self._run_background_distill())
+
+    async def _run_background_distill(self) -> None:
+        try:
+            while self.background_queue.pending_count > 0 or self.store.list_pending_memory_jobs(limit=1):
+                receipts = await asyncio.to_thread(self.distill_pending_memory)
+                if not receipts and self.background_queue.pending_count == 0:
+                    break
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("Background memory distillation worker stopped: %s", exc)
+
+    async def wait_background_distill(self, *, timeout: float = 5.0) -> None:
+        task = self._distill_task
+        if task is not None and not task.done():
+            await asyncio.wait_for(asyncio.shield(task), timeout=timeout)
 
     async def _prompt(self, text: str) -> Any:
         await self.ensure_extensions_setup()
@@ -801,6 +830,7 @@ class AgentRuntime:
                 except QueueFullError:
                     # Durable memory_jobs row remains pending in SQLite for later drain/resume
                     logger.debug("Background queue full; memory job %s remains durable in SQLite", job.id)
+                self._schedule_background_distill()
             if self.session.id == target_session_id:
                 self._window_message_ids.extend(r.id for r in persisted)
                 refreshed = self.store.get_session(target_session_id)
@@ -1038,5 +1068,16 @@ class AgentRuntime:
         self._unsubscribes.clear()
 
     async def aclose(self) -> None:
+        if self._distill_task is not None and not self._distill_task.done():
+            try:
+                await asyncio.wait_for(
+                    self._distill_task, timeout=self.timeouts.shutdown_grace_timeout
+                )
+            except asyncio.TimeoutError:
+                self._distill_task.cancel()
+                try:
+                    await self._distill_task
+                except asyncio.CancelledError:
+                    pass
         await self.extensions.aclose_all(grace_timeout=self.timeouts.shutdown_grace_timeout)
         await self._close_agent_and_provider()

@@ -522,6 +522,35 @@ class SQLiteSessionStore:
                     """
                 )
 
+                # Backfill dense embeddings & associative graph edges for pre-M2-B historical messages
+                unindexed = conn.execute(
+                    """
+                    SELECT m.id, m.session_id, m.text_preview, m.payload_json, m.created_at
+                    FROM ledger_messages m
+                    LEFT JOIN ledger_embeddings e ON e.message_id = m.id
+                    WHERE e.message_id IS NULL
+                      AND m.text_preview NOT LIKE '[REDACTED:%';
+                    """
+                ).fetchall()
+                for urow in unindexed:
+                    full_text = LedgerMessageRecord(
+                        id=str(urow["id"]),
+                        session_id=str(urow["session_id"]),
+                        seq=0,
+                        role="",
+                        text_preview=str(urow["text_preview"]),
+                        payload_json=str(urow["payload_json"]),
+                        created_at=str(urow["created_at"]),
+                    ).full_text()
+                    if full_text and not full_text.startswith("[REDACTED:"):
+                        self._index_semantic_structures(
+                            conn,
+                            str(urow["id"]),
+                            str(urow["session_id"]),
+                            full_text,
+                            str(urow["created_at"]),
+                        )
+
                 conn.execute(
                     "INSERT OR REPLACE INTO schema_meta(key, value) VALUES ('schema_version', ?);",
                     (str(SCHEMA_VERSION),),
@@ -1682,7 +1711,7 @@ class SQLiteSessionStore:
         *,
         exclude_message_ids: set[str] | frozenset[str] = frozenset(),
         limit: int = 5,
-        min_score: float = 0.22,
+        min_score: float = 0.35,
     ) -> list[FtsHit]:
         from ..harness.semantic import cosine_similarity, embed_text
 
@@ -1698,8 +1727,7 @@ class SQLiteSessionStore:
                 FROM ledger_embeddings e
                 JOIN ledger_messages m ON m.id = e.message_id
                 WHERE 1=1{ws_sql}
-                ORDER BY m.created_at DESC
-                LIMIT 500;
+                ORDER BY m.created_at DESC;
                 """,
                 ws_params,
             ).fetchall()
@@ -1931,8 +1959,63 @@ class SQLiteSessionStore:
             committed_at=now,
         )
 
+    def record_memory_job_failure(
+        self, job_id: str, error: str, *, max_attempts: int = 3
+    ) -> MemoryJobRecord | None:
+        now = _utc_now()
+        err_text = error[:500]
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE;")
+            try:
+                row = conn.execute(
+                    "SELECT id, session_id, message_ids_json, status, attempts, error, created_at FROM memory_jobs WHERE id = ?;",
+                    (job_id,),
+                ).fetchone()
+                if row is None:
+                    conn.execute("COMMIT;")
+                    return None
+                next_attempts = int(row["attempts"]) + 1
+                next_status: Literal["pending", "done", "failed"] = (
+                    "failed" if next_attempts >= max_attempts else "pending"
+                )
+                conn.execute(
+                    "UPDATE memory_jobs SET status = ?, attempts = ?, error = ?, updated_at = ? WHERE id = ?;",
+                    (next_status, next_attempts, err_text, now, job_id),
+                )
+                conn.execute("COMMIT;")
+            except Exception:
+                conn.execute("ROLLBACK;")
+                raise
+        return MemoryJobRecord(
+            id=str(row["id"]),
+            session_id=str(row["session_id"]),
+            message_ids=tuple(json.loads(str(row["message_ids_json"]))),
+            status=next_status,
+            attempts=next_attempts,
+            error=err_text,
+            created_at=str(row["created_at"]),
+        )
+
+    def get_memory_job(self, job_id: str) -> MemoryJobRecord | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT id, session_id, message_ids_json, status, attempts, error, created_at FROM memory_jobs WHERE id = ?;",
+                (job_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            return MemoryJobRecord(
+                id=str(row["id"]),
+                session_id=str(row["session_id"]),
+                message_ids=tuple(json.loads(str(row["message_ids_json"]))),
+                status=str(row["status"]),  # type: ignore[arg-type]
+                attempts=int(row["attempts"]),
+                error=str(row["error"]),
+                created_at=str(row["created_at"]),
+            )
+
     def list_semantic_facts(
-        self, *, topic: str | None = None, active_only: bool = True, limit: int = 30
+        self, *, topic: str | None = None, active_only: bool = True, limit: int | None = 30
     ) -> list[SemanticFactRecord]:
         clauses: list[str] = []
         params: list[Any] = []
@@ -1945,10 +2028,14 @@ class SQLiteSessionStore:
         if active_only:
             clauses.append("status = 'active'")
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        limit_sql = ""
+        if limit is not None:
+            limit_sql = " LIMIT ?"
+            params.append(max(1, limit))
         with self._connect() as conn:
             rows = conn.execute(
-                f"SELECT * FROM semantic_facts {where} ORDER BY created_at DESC LIMIT ?;",
-                (*params, max(1, min(limit, 200))),
+                f"SELECT * FROM semantic_facts {where} ORDER BY created_at DESC{limit_sql};",
+                tuple(params),
             ).fetchall()
             return [
                 SemanticFactRecord(

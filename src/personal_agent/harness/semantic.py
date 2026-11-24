@@ -23,9 +23,28 @@ _CONCEPT_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("concept_file", ("file", "attach", "attachment", "blob", "revoke", "document", "文件", "附件", "撤销", "文档")),
 )
 
+
+def _compile_concept_patterns() -> tuple[tuple[str, re.Pattern[str]], ...]:
+    compiled: list[tuple[str, re.Pattern[str]]] = []
+    for concept, aliases in _CONCEPT_GROUPS:
+        parts: list[str] = []
+        for alias in aliases:
+            escaped = re.escape(alias)
+            if re.fullmatch(r"[A-Za-z0-9_]+", alias):
+                parts.append(rf"\b{escaped}\b")
+            else:
+                parts.append(escaped)
+        compiled.append((concept, re.compile("|".join(parts), re.IGNORECASE)))
+    return tuple(compiled)
+
+
+_CONCEPT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = _compile_concept_patterns()
+
 _TOKEN_RE = re.compile(r"[A-Za-z0-9_.\-/]{2,}|[\u4e00-\u9fff]{2,}")
 _FACT_SIGNAL_RE = re.compile(
-    r"(?:port|端口|uv|pytest|sqlite|wal|deploy|部署|发布|health|健康检查|error|err_|报错|config|配置|endpoint|gateway|magpie|staging|prod)",
+    r"(?:\b(?:port|uv|pytest|sqlite|wal|deploy|deployment|release|rollout|health|healthcheck|"
+    r"error|config|endpoint|gateway|magpie|staging|prod)\b|\berr_[a-z0-9_]+\b|"
+    r"端口|部署|发布|健康检查|报错|配置)",
     re.IGNORECASE,
 )
 
@@ -43,8 +62,8 @@ def extract_salient_terms(text: str, *, max_terms: int = 24) -> list[str]:
             seen.add(term)
             terms.append(term)
 
-    for concept, aliases in _CONCEPT_GROUPS:
-        if any(alias in lowered for alias in aliases):
+    for concept, pattern in _CONCEPT_PATTERNS:
+        if pattern.search(text):
             _add(concept)
 
     for raw in _TOKEN_RE.findall(text):
@@ -95,15 +114,16 @@ def cosine_similarity(a: Sequence[float], b: Sequence[float]) -> float:
 
 def infer_topic(text: str) -> str:
     """Classify a candidate semantic fact into a stable topic slug for topics/<topic>.md."""
-    lowered = text.lower()
-    for concept, aliases in _CONCEPT_GROUPS:
-        if any(alias in lowered for alias in aliases):
+    for concept, pattern in _CONCEPT_PATTERNS:
+        if pattern.search(text):
             return concept.removeprefix("concept_")
     return "general"
 
 
 def extract_candidate_facts(text: str) -> list[tuple[str, str]]:
-    """Deterministically screen committed turn text for reusable environment/project facts."""
+    """Deterministically screen committed user turn text for reusable environment/project facts (redacted)."""
+    from ..permissions import redact_audit_text
+
     if not text or text.startswith("[REDACTED:"):
         return []
     candidates: list[tuple[str, str]] = []
@@ -114,11 +134,12 @@ def extract_candidate_facts(text: str) -> list[tuple[str, str]]:
             continue
         if not _FACT_SIGNAL_RE.search(clean):
             continue
-        key = clean.lower()
+        safe = redact_audit_text(clean)
+        key = safe.lower()
         if key in seen:
             continue
         seen.add(key)
-        candidates.append((infer_topic(clean), clean))
+        candidates.append((infer_topic(safe), safe))
         if len(candidates) >= 3:
             break
     return candidates
@@ -137,12 +158,14 @@ class RecallHit:
 
 
 def sync_topic_markdown(topics_dir: Path, topic: str, facts: Sequence[tuple[str, str, str]]) -> Path:
-    """Render active semantic facts for a topic to ~/.personal-agent/topics/<topic>.md."""
+    """Render active semantic facts for a topic to ~/.personal-agent/topics/<ws>/<topic>.md (redacted)."""
+    from ..permissions import redact_audit_text
+
     safe_topic = re.sub(r"[^a-z0-9_-]", "_", topic.lower()).strip("_") or "general"
     topics_dir.mkdir(parents=True, exist_ok=True)
     path = topics_dir / f"{safe_topic}.md"
     lines = [f"# Topic: {safe_topic}", ""]
     for fact_id, fact_text, source_msg_id in facts:
-        lines.append(f"- [{fact_id}] {fact_text} (source: `{source_msg_id}`)")
+        lines.append(f"- [{fact_id}] {redact_audit_text(fact_text)} (source: `{source_msg_id}`)")
     path.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
     return path

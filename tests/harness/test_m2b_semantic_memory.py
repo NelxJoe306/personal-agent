@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import sqlite3
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
@@ -17,9 +18,11 @@ from pi_python import (
 )
 
 from personal_agent.commands import create_default_command_registry
+from personal_agent.harness.semantic import cosine_similarity, embed_text, extract_candidate_facts
 from personal_agent.paths import AgentPaths
 from personal_agent.permissions import PermissionGate, PermissionRules, redact_audit_text
 from personal_agent.runtime import AgentRuntime
+from personal_agent.storage import SQLiteSessionStore
 from personal_agent.tools import scrub_subprocess_env
 
 
@@ -40,8 +43,13 @@ class _FakeProvider:
             yield ev
 
 
-def _make_runtime(tmp_path: Path, replies: list[str] | None = None) -> tuple[AgentRuntime, _FakeProvider]:
-    ws = tmp_path / "workspace"
+def _make_runtime(
+    tmp_path: Path,
+    *,
+    workspace_name: str = "workspace",
+    replies: list[str] | None = None,
+) -> tuple[AgentRuntime, _FakeProvider]:
+    ws = tmp_path / workspace_name
     ws.mkdir(exist_ok=True)
     home = tmp_path / "home"
     paths = AgentPaths(home=home)
@@ -99,7 +107,6 @@ def test_pr10_polish_tui_markup_escape_with_brackets_in_title_and_model(tmp_path
     async def _run() -> None:
         async with app.run_test(size=(100, 30)) as pilot:
             await pilot.pause()
-            # Trigger status & banner refresh with bracketed strings
             app._refresh_chrome("status [red]bad[/b]")
             await pilot.pause()
 
@@ -113,15 +120,12 @@ def test_m2b_three_way_recall_channels_and_strict_dedup(tmp_path: Path) -> None:
     rt, _ = _make_runtime(tmp_path)
     sess = rt.store.create_session(rt.cwd, title="history")
 
-    # 1. Exact error code for FTS5
     m_fts = rt.store.append_messages(
         sess.id, [UserMessage("Encountered ERR_GATEWAY_502_TIMEOUT during upstream call")]
     )[0]
-    # 2. Paraphrased deployment note (no English word 'rollout' -> dense concept_deploy hit!)
     m_dense = rt.store.append_messages(
         sess.id, [UserMessage("昨天的 staging 服务部署与上线流程一切正常")]
     )[0]
-    # 3. Associative 2-hop chain: alpha_core <-> beta_bridge, and beta_bridge <-> gamma_probe
     rt.store.append_messages(
         sess.id, [UserMessage("alpha_core routes traffic through beta_bridge")]
     )
@@ -129,115 +133,208 @@ def test_m2b_three_way_recall_channels_and_strict_dedup(tmp_path: Path) -> None:
         sess.id, [UserMessage("beta_bridge triggers gamma_probe every minute")]
     )[0]
 
-    # FTS5 hits exact error code
     hits_fts = rt.harness.recall_three_way("ERR_GATEWAY_502_TIMEOUT")
     assert any(h.message_id == m_fts.id and "fts5" in h.channels for h in hits_fts)
 
-    # Dense hits paraphrased English query against Chinese deployment message with 0 substring overlap
     hits_dense = rt.harness.recall_three_way("service rollout")
     assert any(h.message_id == m_dense.id and "dense" in h.channels for h in hits_dense)
 
-    # Completion 1-hop associative expansion: querying alpha_core reaches beta_bridge -> gamma_probe message
     hits_comp = rt.harness.recall_three_way("alpha_core", limit=10)
     assert any(h.message_id == m_comp.id and "completion" in h.channels for h in hits_comp)
 
-    # Strict message_id deduplication when multiple channels hit the same message
     ids = [h.message_id for h in hits_fts]
     assert len(ids) == len(set(ids))
     top_hit = next(h for h in hits_fts if h.message_id == m_fts.id)
     assert len(top_hit.channels) >= 2
 
 
-# --- M2-B: Background Distillation, Receipt Idempotency, Restart Resume & setup_all ---
+def test_m2b_word_boundary_matching_and_no_false_positive_similarity() -> None:
+    # "important" / "report" must not match "port"; "author" must not match "auth"
+    assert extract_candidate_facts("This is an important point we should report to the author.") == []
+    sim = cosine_similarity(embed_text("how do I import numpy"), embed_text("服务监听端口 8080"))
+    assert sim < 0.35
 
 
-def test_m2b_setup_all_and_restart_resumable_topics_distillation(tmp_path: Path) -> None:
+# --- M2-B: Auto Background Worker, Restart Resume, Workspace Isolation & Job Fault Isolation ---
+
+
+def test_m2b_auto_background_distill_and_restart_resume(tmp_path: Path) -> None:
     rt1, _ = _make_runtime(
         tmp_path,
-        replies=["Confirmed: staging gateway runs on port 18080 and uses uv pytest for verification."],
+        replies=["Noted, I will remember that."],
     )
-    assert not rt1.paths.topics_dir.exists()
+    assert not rt1.harness.workspace_topics_dir.exists()
 
-    asyncio.run(rt1.prompt("Please note staging gateway runs on port 18080."))
-    # ExtensionRegistry.setup_all() ran on first prompt
+    async def _run_turn() -> None:
+        await rt1.prompt("Please note staging gateway runs on port 18080.")
+        await rt1.wait_background_distill(timeout=5.0)
+        await rt1.aclose()
+
+    asyncio.run(_run_turn())
     assert rt1._extensions_ready is True
-    assert rt1.paths.topics_dir.is_dir()
-    # Durable memory_job was enqueued and background_queue received notification
-    assert rt1.background_queue.pending_count >= 1
-    pending = rt1.store.list_pending_memory_jobs()
-    assert len(pending) == 1
-    job_id = pending[0].id
+    assert rt1.harness.workspace_topics_dir.is_dir()
+    # Background worker automatically drained the queue without calling /topics distill!
+    assert rt1.background_queue.pending_count == 0
+    assert rt1.store.list_pending_memory_jobs() == []
 
-    # Simulate process restart: new AgentRuntime on the same paths/workspace
-    rt2, provider2 = _make_runtime(tmp_path, replies=["Got it, port 18080."])
-    receipts = rt2.distill_pending_memory()
-    assert len(receipts) == 1
-    assert receipts[0].job_id == job_id
-    assert receipts[0].facts_committed >= 1
-
-    # Receipt is persisted and replay is idempotent
-    saved_rcpt = rt2.store.get_memory_receipt(job_id)
-    assert saved_rcpt is not None
-    assert saved_rcpt.facts_committed == receipts[0].facts_committed
-    assert rt2.distill_pending_memory() == []
-
-    # topics/*.md materialized on disk
-    md_files = list(rt2.paths.topics_dir.glob("*.md"))
+    md_files = list(rt1.harness.workspace_topics_dir.glob("*.md"))
     assert md_files
     combined_md = "\n".join(p.read_text(encoding="utf-8") for p in md_files)
     assert "18080" in combined_md
 
-    # New session receives semantic fact in reference UserMessage (not SystemMessage)
-    asyncio.run(rt2.prompt("Which port does staging gateway listen on?"))
+    # Simulate a job persisted right before a crash -> fresh AgentRuntime resumes it automatically
+    rt2, provider2 = _make_runtime(tmp_path, replies=["Got it, port 18080 and 18081."])
+    sess = rt2.store.create_session(rt2.cwd, title="crashed")
+    persisted = rt2.store.append_messages(
+        sess.id, [UserMessage("Backup staging gateway listens on port 18081.")]
+    )
+    crash_job = rt2.store.enqueue_memory_job(sess.id, [persisted[0].id])
+
+    async def _resume_and_ask() -> None:
+        await rt2.prompt("Which port does staging gateway listen on?")
+        await rt2.wait_background_distill(timeout=5.0)
+        await rt2.aclose()
+
+    asyncio.run(_resume_and_ask())
+    saved_rcpt = rt2.store.get_memory_receipt(crash_job.id)
+    assert saved_rcpt is not None
+    assert saved_rcpt.facts_committed >= 1
+    assert rt2.distill_pending_memory() == []
+
+    # Semantic fact was injected as untrusted reference UserMessage (not SystemMessage)
     sent = provider2.seen_contexts[-1]
-    assert "18080" not in sent[0].content  # SystemMessage stays clean
+    assert "18080" not in sent[0].content
     ref_texts = [str(m.content) for m in sent[1:-1]]
     assert any("Semantic fact" in t and "18080" in t for t in ref_texts)
 
 
-def test_m2b_revocation_blocks_and_invalidates_derived_semantic_facts_and_vectors(tmp_path: Path) -> None:
+def test_m2b_cross_workspace_topics_isolation(tmp_path: Path) -> None:
+    rt_a, _ = _make_runtime(tmp_path, workspace_name="ws_a")
+    rt_b, _ = _make_runtime(tmp_path, workspace_name="ws_b")
+
+    sess_a = rt_a.store.create_session(rt_a.cwd, title="a")
+    msg_a = rt_a.store.append_messages(
+        sess_a.id, [UserMessage("Workspace A staging deploy runs on port 18888.")]
+    )[0]
+    rt_a.store.enqueue_memory_job(sess_a.id, [msg_a.id])
+    rt_a.distill_pending_memory()
+
+    a_files_before = list(rt_a.harness.workspace_topics_dir.glob("*.md"))
+    assert a_files_before
+
+    # Syncing workspace B must NOT delete workspace A's topics files!
+    rt_b.harness.sync_all_topics()
+    for path in a_files_before:
+        assert path.is_file()
+        assert "18888" in path.read_text(encoding="utf-8")
+
+
+def test_m2b_failed_job_does_not_block_queue_and_marks_failed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    rt, _ = _make_runtime(tmp_path)
+    sess = rt.store.create_session(rt.cwd, title="fault")
+    m1 = rt.store.append_messages(sess.id, [UserMessage("First deploy config on port 17001.")])[0]
+    m2 = rt.store.append_messages(sess.id, [UserMessage("Second deploy config on port 17002.")])[0]
+    bad_job = rt.store.enqueue_memory_job(sess.id, [m1.id])
+    good_job = rt.store.enqueue_memory_job(sess.id, [m2.id])
+
+    real_distill = rt.harness.distill_job
+
+    def _flaky_distill(job: Any) -> Any:
+        if job.id == bad_job.id:
+            raise RuntimeError("simulated corrupt payload")
+        return real_distill(job)
+
+    monkeypatch.setattr(rt.harness, "distill_job", _flaky_distill)
+
+    # First pass: bad_job fails (attempts=1), good_job still succeeds!
+    receipts = rt.harness.drain_pending_memory_jobs(max_attempts=3)
+    assert [r.job_id for r in receipts] == [good_job.id]
+    st1 = rt.store.get_memory_job(bad_job.id)
+    assert st1 is not None and st1.status == "pending" and st1.attempts == 1
+    assert "simulated corrupt payload" in st1.error
+
+    # Two more passes -> bad_job reaches max_attempts=3 and transitions to failed
+    rt.harness.drain_pending_memory_jobs(max_attempts=3)
+    rt.harness.drain_pending_memory_jobs(max_attempts=3)
+    st3 = rt.store.get_memory_job(bad_job.id)
+    assert st3 is not None and st3.status == "failed" and st3.attempts == 3
+    assert rt.store.list_pending_memory_jobs() == []
+
+
+def test_m2b_only_user_facts_distilled_and_secrets_redacted(tmp_path: Path) -> None:
     rt, _ = _make_runtime(
         tmp_path,
-        replies=[
-            "Read deploy.md: staging gateway endpoint uses port 19443 with secret token.",
-            "Acknowledged.",
-        ],
+        replies=["Hallucinated fact: production database runs on port 59999 with sqlite wal."],
     )
+    async def _run() -> None:
+        await rt.prompt("Staging gateway port 18090 uses api_key=sk-supersecretvalue123456.")
+        await rt.wait_background_distill(timeout=5.0)
+        await rt.aclose()
+
+    asyncio.run(_run())
+    facts = rt.list_semantic_facts()
+    all_text = "\n".join(f.fact_text for f in facts)
+    # Assistant's hallucinated port 59999 must NOT be distilled
+    assert "59999" not in all_text
+    # User's fact is distilled, but secret key is redacted before storage and markdown write
+    assert "18090" in all_text
+    assert "sk-supersecretvalue123456" not in all_text
+    md_text = "\n".join(p.read_text(encoding="utf-8") for p in rt.harness.workspace_topics_dir.glob("*.md"))
+    assert "sk-supersecretvalue123456" not in md_text
+    assert "[REDACTED]" in md_text
+
+
+def test_m2b_backfill_pre_upgrade_messages_on_open(tmp_path: Path) -> None:
+    ws = tmp_path / "ws_legacy"
+    ws.mkdir()
+    db_path = tmp_path / "legacy.db"
+    store1 = SQLiteSessionStore(db_path, workspace=ws)
+    sess = store1.create_session(ws, title="legacy")
+    rec = store1.append_messages(sess.id, [UserMessage("历史老会话的 staging 服务部署记录")])[0]
+    # Simulate pre-M2-B state by deleting embedding & graph rows directly
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("DELETE FROM ledger_embeddings WHERE message_id = ?;", (rec.id,))
+        conn.execute("DELETE FROM memory_graph_edges WHERE message_id = ?;", (rec.id,))
+        conn.commit()
+    assert store1.search_dense("service rollout") == []
+
+    # Re-opening store triggers automatic backfill
+    store2 = SQLiteSessionStore(db_path, workspace=ws)
+    hits = store2.search_dense("service rollout")
+    assert any(h.message_id == rec.id for h in hits)
+
+
+def test_m2b_revocation_blocks_and_invalidates_derived_semantic_facts_and_vectors(tmp_path: Path) -> None:
+    rt, _ = _make_runtime(tmp_path)
     secret_file = rt.cwd / "deploy.md"
     secret_file.write_text("staging gateway endpoint port 19443\n", encoding="utf-8")
     binding = rt.attach_file(secret_file)
 
-    # Simulate reading the bound file during turn 1 so source_binding_ids tracks it
-    rt.harness.begin_turn()
-    _ = rt.harness.read_bound_file(binding.id)
-    # Persist turn 1 messages with source_binding_ids attached
     rt._ensure_session_persisted()
     persisted = rt.store.append_messages(
         rt.session.id,
-        [
-            UserMessage("Check deploy.md endpoint port"),
-            AssistantMessage(
-                content=[TextContent(text="staging gateway endpoint uses port 19443 for rollout.")],
-                model="mock-model",
-                stop_reason="stop",
-            ),
-        ],
+        [AssistantMessage.text("staging gateway endpoint uses port 19443 for rollout.")],
         source_binding_ids={binding.id},
     )
-    job = rt.store.enqueue_memory_job(rt.session.id, [r.id for r in persisted])
-    receipts = rt.distill_pending_memory()
-    assert len(receipts) == 1
+    job = rt.store.enqueue_memory_job(rt.session.id, [persisted[0].id])
+    # Commit a fact explicitly linked to binding.id to verify revocation cleanup
+    rt.store.commit_memory_job_facts(
+        job_id=job.id,
+        session_id=rt.session.id,
+        processed_msg_ids=[persisted[0].id],
+        facts=[("deploy", "staging gateway endpoint uses port 19443 for rollout.", persisted[0].id, (binding.id,))],
+    )
+    rt.harness.sync_all_topics()
     assert any("19443" in f.fact_text for f in rt.list_semantic_facts())
     assert rt.harness.recall_three_way("19443")
 
-    # Revoke deploy.md -> derived semantic facts, topics/*.md, dense vectors, and graph edges must all be cleared
     rt.revoke_files(binding.id)
     assert not any("19443" in f.fact_text for f in rt.list_semantic_facts(active_only=True))
-    md_text = "\n".join(p.read_text(encoding="utf-8") for p in rt.paths.topics_dir.glob("*.md"))
+    md_text = "\n".join(p.read_text(encoding="utf-8") for p in rt.harness.workspace_topics_dir.glob("*.md"))
     assert "19443" not in md_text
     assert not any("19443" in h.preview for h in rt.harness.recall_three_way("19443"))
 
-    # Also verify revoking BEFORE distillation blocks committing derived facts
+    # Revoking BEFORE commit blocks committing derived facts
     secret_file2 = rt.cwd / "deploy2.md"
     secret_file2.write_text("staging gateway endpoint port 29555\n", encoding="utf-8")
     binding2 = rt.attach_file(secret_file2)
@@ -246,25 +343,30 @@ def test_m2b_revocation_blocks_and_invalidates_derived_semantic_facts_and_vector
         [AssistantMessage.text("staging gateway endpoint port 29555")],
         source_binding_ids={binding2.id},
     )
-    job2 = rt.store.enqueue_memory_job(rt.session.id, [r.id for r in persisted2])
+    job2 = rt.store.enqueue_memory_job(rt.session.id, [persisted2[0].id])
     rt.revoke_files(binding2.id)
-    rcpt2 = rt.harness.distill_job(job2)
+    rcpt2 = rt.store.commit_memory_job_facts(
+        job_id=job2.id,
+        session_id=rt.session.id,
+        processed_msg_ids=[persisted2[0].id],
+        facts=[("deploy", "staging gateway endpoint port 29555", persisted2[0].id, (binding2.id,))],
+    )
     assert rcpt2.facts_committed == 0
     assert not any("29555" in f.fact_text for f in rt.list_semantic_facts(active_only=True))
 
 
 def test_m2b_topics_slash_command(tmp_path: Path) -> None:
-    rt, _ = _make_runtime(
-        tmp_path,
-        replies=["Using uv pytest for local test verification on SQLite WAL database."],
-    )
+    rt, _ = _make_runtime(tmp_path, replies=["Got it."])
     registry = create_default_command_registry()
-    asyncio.run(rt.prompt("Remember we use uv pytest on SQLite WAL database."))
 
-    res_distill = asyncio.run(registry.execute(rt, "/topics distill"))
-    assert not res_distill.is_error
-    assert "处理 1 个任务" in res_distill.output
+    async def _run() -> None:
+        await rt.prompt("Remember we use uv pytest on SQLite WAL database.")
+        await rt.wait_background_distill(timeout=5.0)
+        res_list = await registry.execute(rt, "/topics")
+        assert not res_list.is_error
+        assert "语义事实" in res_list.output
+        res_distill = await registry.execute(rt, "/topics distill")
+        assert not res_distill.is_error
+        await rt.aclose()
 
-    res_list = asyncio.run(registry.execute(rt, "/topics"))
-    assert not res_list.is_error
-    assert "语义事实" in res_list.output
+    asyncio.run(_run())

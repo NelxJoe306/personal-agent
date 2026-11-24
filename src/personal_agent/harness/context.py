@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import logging
 import mimetypes
 import re
 from collections.abc import Sequence
@@ -39,6 +41,8 @@ from .semantic import (
     extract_candidate_facts,
     sync_topic_markdown,
 )
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_CONTEXT_WINDOW = 32_000
 DEFAULT_OUTPUT_RESERVE = 4_000
@@ -254,11 +258,18 @@ class ContextHarness:
     def begin_turn(self) -> None:
         self.source_binding_ids.clear()
 
+    @property
+    def workspace_topics_dir(self) -> Path:
+        """Workspace-isolated subdirectory under topics_dir so different workspaces never overwrite each other."""
+        ws = self.store.workspace
+        slug = hashlib.sha256(ws.encode("utf-8")).hexdigest()[:12] if ws else "global"
+        return self.topics_dir / slug
+
     # --- RuntimeExtension protocol ---
 
     async def setup(self, _context: Any) -> None:
         self.blobs.root.mkdir(parents=True, exist_ok=True)
-        self.topics_dir.mkdir(parents=True, exist_ok=True)
+        self.workspace_topics_dir.mkdir(parents=True, exist_ok=True)
 
     def health_check(self) -> ExtensionHealth:
         try:
@@ -445,27 +456,29 @@ class ContextHarness:
         ]
 
     def sync_all_topics(self) -> list[Path]:
-        """Re-render all topics/<topic>.md files from active SQLite semantic_facts."""
-        active = self.store.list_semantic_facts(active_only=True, limit=200)
+        """Re-render all topics/<ws>/<topic>.md files from ALL active SQLite semantic_facts for this workspace."""
+        target_dir = self.workspace_topics_dir
+        active = self.store.list_semantic_facts(active_only=True, limit=None)
         by_topic: dict[str, list[tuple[str, str, str]]] = {}
         for fact in active:
             by_topic.setdefault(fact.topic, []).append((fact.id, fact.fact_text, fact.source_msg_id))
         written: list[Path] = []
-        if self.topics_dir.is_dir():
-            for md_file in self.topics_dir.glob("*.md"):
+        if target_dir.is_dir():
+            for md_file in target_dir.glob("*.md"):
                 slug = md_file.stem
                 if slug not in by_topic:
                     md_file.unlink(missing_ok=True)
         for topic, rows in sorted(by_topic.items()):
-            written.append(sync_topic_markdown(self.topics_dir, topic, rows))
+            written.append(sync_topic_markdown(target_dir, topic, rows))
         return written
 
     def distill_job(self, job: MemoryJobRecord) -> MemoryReceiptRecord:
-        """Distill candidate semantic facts for one durable memory_job and commit with an atomic receipt."""
+        """Distill candidate semantic facts from user turns for one durable memory_job and commit with a receipt."""
         records = self.store.get_messages_by_ids(job.message_ids)
         candidate_facts: list[tuple[str, str, str, tuple[str, ...]]] = []
         for rec in records:
-            if rec.role not in {"user", "assistant"}:
+            # Only distill user-authored statements so model hallucinations are never solidified as durable facts.
+            if rec.role != "user":
                 continue
             text = rec.full_text()
             if not text or text.startswith("[REDACTED:"):
@@ -483,22 +496,28 @@ class ContextHarness:
             self.sync_all_topics()
         return receipt
 
-    def drain_pending_memory_jobs(self, *, limit: int = 32) -> list[MemoryReceiptRecord]:
-        """Resume and commit all pending memory_jobs in SQLite (safe across restarts)."""
+    def drain_pending_memory_jobs(self, *, limit: int = 32, max_attempts: int = 3) -> list[MemoryReceiptRecord]:
+        """Resume and commit pending memory_jobs; isolate per-job errors so one bad job never stalls the queue."""
         receipts: list[MemoryReceiptRecord] = []
         for job in self.store.list_pending_memory_jobs(limit=limit):
-            receipts.append(self.distill_job(job))
+            try:
+                receipts.append(self.distill_job(job))
+            except Exception as exc:
+                logger.warning("Memory distillation job %s failed: %s", job.id, exc)
+                self.store.record_memory_job_failure(
+                    job.id, f"{type(exc).__name__}: {exc}", max_attempts=max_attempts
+                )
         return receipts
 
     def _select_relevant_semantic_facts(self, query: str, *, limit: int = 4) -> list[SemanticFactRecord]:
-        facts = self.store.list_semantic_facts(active_only=True, limit=40)
+        facts = self.store.list_semantic_facts(active_only=True, limit=None)
         if not facts or not query.strip():
             return []
         q_vec = embed_text(query)
         scored: list[tuple[float, SemanticFactRecord]] = []
         for fact in facts:
             sim = cosine_similarity(q_vec, embed_text(fact.fact_text))
-            if sim >= 0.22:
+            if sim >= 0.35:
                 scored.append((sim, fact))
         scored.sort(key=lambda item: (item[0], item[1].created_at), reverse=True)
         return [fact for _sim, fact in scored[:limit]]
