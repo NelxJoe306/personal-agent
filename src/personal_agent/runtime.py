@@ -36,7 +36,7 @@ from .config import (
     validate_thinking_level,
 )
 from .extensions import ExtensionLockStore
-from .harness import ContextHarness
+from .harness import ContextHarness, RecallHit
 from .paths import AgentPaths
 from .permissions import (
     ApprovalHandler,
@@ -46,13 +46,15 @@ from .permissions import (
     validate_permission_mode,
 )
 from .provider_router import FailoverProvider
-from .runtime_ext import BoundedWorkQueue, ExtensionRegistry, RuntimeTimeouts
+from .runtime_ext import BoundedWorkQueue, ExtensionRegistry, QueueFullError, RuntimeTimeouts
 from .storage import (
     CheckpointItem,
     FileBindingRecord,
     FtsHit,
     LocalBlobStore,
+    MemoryReceiptRecord,
     SQLiteSessionStore,
+    SemanticFactRecord,
     SessionRecord,
     TaskCheckpointRecord,
 )
@@ -152,6 +154,7 @@ class AgentRuntime:
             store=self.store,
             blobs=self.blobs,
             memory_md_path=self.paths.memory_md_path,
+            topics_dir=self.paths.topics_dir,
         )
         self.permissions = PermissionGate(
             mode=validate_permission_mode(permission_mode),
@@ -197,6 +200,7 @@ class AgentRuntime:
         self._model_calls = 0
         self._total_duration_ms = 0
         self._session_persisted = False
+        self._extensions_ready = False
         self._window_message_ids: list[str] = []
 
         existing = self.store.get_session(session_id) if session_id else None
@@ -739,7 +743,14 @@ class AgentRuntime:
         finally:
             self._prompt_running = False
 
+    async def ensure_extensions_setup(self) -> None:
+        if self._extensions_ready:
+            return
+        await self.extensions.setup_all(self)
+        self._extensions_ready = True
+
     async def _prompt(self, text: str) -> Any:
+        await self.ensure_extensions_setup()
         revision = self.store.revocation_revision()
         if revision != self._revocation_revision:
             self._revocation_revision = revision
@@ -779,6 +790,17 @@ class AgentRuntime:
             persisted = self.store.append_messages(
                 target_session_id, new_messages, source_binding_ids=self.harness.source_binding_ids
             )
+            if persisted:
+                job = self.store.enqueue_memory_job(
+                    target_session_id, [r.id for r in persisted]
+                )
+                try:
+                    self.background_queue.enqueue(
+                        {"kind": "memory_distill", "job_id": job.id, "session_id": target_session_id}
+                    )
+                except QueueFullError:
+                    # Durable memory_jobs row remains pending in SQLite for later drain/resume
+                    logger.debug("Background queue full; memory job %s remains durable in SQLite", job.id)
             if self.session.id == target_session_id:
                 self._window_message_ids.extend(r.id for r in persisted)
                 refreshed = self.store.get_session(target_session_id)
@@ -880,6 +902,22 @@ class AgentRuntime:
 
     def search_ledger(self, query: str, *, limit: int = 8) -> list[FtsHit]:
         return self.store.search_ledger_fts(query, limit=limit)
+
+    def recall_three_way(self, query: str, *, limit: int = 8) -> list[RecallHit]:
+        return self.harness.recall_three_way(query, limit=limit)
+
+    def distill_pending_memory(self, *, limit: int = 32) -> list[MemoryReceiptRecord]:
+        """Drain queued background distillation notices and commit pending durable memory_jobs."""
+        while self.background_queue.pending_count > 0:
+            batch = self.background_queue.drain_batch()
+            if not batch:
+                break
+        return self.harness.drain_pending_memory_jobs(limit=limit)
+
+    def list_semantic_facts(
+        self, *, topic: str | None = None, active_only: bool = True, limit: int = 30
+    ) -> list[SemanticFactRecord]:
+        return self.store.list_semantic_facts(topic=topic, active_only=active_only, limit=limit)
 
     @staticmethod
     def _catalog_key(profile: ModelProfile) -> tuple[str, str, str]:

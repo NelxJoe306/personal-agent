@@ -48,8 +48,8 @@ _HARD_DENY_SEGMENT_PATTERNS: tuple[re.Pattern[str], ...] = (
 
 _SECRET_REDACT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._\-~+/]+=*"), r"\1[REDACTED]"),
-    (re.compile(r"\b(?:sk|ghp|gho|ghu|ghs|ghr|AIza)[A-Za-z0-9_\-]{8,}\b"), "[REDACTED]"),
-    (re.compile(r"(?i)((?:api[_-]?key|token|secret|password|passwd|pat)\s*[=:]\s*)[^\s\"']+"), r"\1[REDACTED]"),
+    (re.compile(r"\b(?:sk|xai|xoxb|xoxp|ghp|gho|ghu|ghs|ghr|AIza|AKIA)[A-Za-z0-9_\-]{8,}\b"), "[REDACTED]"),
+    (re.compile(r"(?i)((?:api[_-]?key|token|secret|password|passwd|passphrase|pat)\s*[=:]\s*)[^\s\"']+"), r"\1[REDACTED]"),
     (re.compile(r"([a-zA-Z][a-zA-Z0-9+.\-]*://[^:/\s]+:)[^@\s]+(@)"), r"\1[REDACTED]\2"),
 )
 

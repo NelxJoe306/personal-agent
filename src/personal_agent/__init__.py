@@ -7,7 +7,7 @@ from .extensions import (
     VerificationResult,
     hash_extension_tree,
 )
-from .harness import BudgetDecision, ContextHarness, MemoryPreferencesStore
+from .harness import BudgetDecision, ContextHarness, MemoryPreferencesStore, RecallHit
 from .paths import AgentPaths
 from .provider_router import FailoverProvider, ProviderTarget, TargetHealth
 from .runtime import AgentRuntime, SessionStats
@@ -26,7 +26,10 @@ from .storage import (
     FtsHit,
     LedgerMessageRecord,
     LocalBlobStore,
+    MemoryJobRecord,
+    MemoryReceiptRecord,
     SQLiteSessionStore,
+    SemanticFactRecord,
     SessionRecord,
     StoredBlob,
     TaskCheckpointRecord,
@@ -53,13 +56,17 @@ __all__ = [
     "FtsHit",
     "LedgerMessageRecord",
     "LocalBlobStore",
+    "MemoryJobRecord",
     "MemoryPreferencesStore",
+    "MemoryReceiptRecord",
     "ModelProfile",
     "ProviderTarget",
     "QueueFullError",
+    "RecallHit",
     "RuntimeExtension",
     "RuntimeTimeouts",
     "SQLiteSessionStore",
+    "SemanticFactRecord",
     "SessionRecord",
     "SessionStats",
     "SlashCommand",

@@ -322,13 +322,37 @@ def create_default_command_registry() -> CommandRegistry:
 
     async def _search(runtime: AgentRuntime, args: str) -> CommandResult:
         if not args:
-            return CommandResult(output="用法：/search <关键词或错误码>", is_error=True)
-        hits = await asyncio.to_thread(runtime.search_ledger, args, limit=8)
+            return CommandResult(output="用法：/search <关键词、错误码或语义查询>", is_error=True)
+        hits = await asyncio.to_thread(runtime.recall_three_way, args, limit=8)
         if not hits:
             return CommandResult(output=f"未在账本中检索到匹配：{args}")
-        lines = [f"[bold #a7f3f0]账本全文检索结果（{len(hits)} 条）[/]"]
+        lines = [f"[bold #a7f3f0]三路账本召回结果（{len(hits)} 条）[/]"]
         for h in hits:
-            lines.append(f"  [#9cffb1]{h.message_id}[/]  [#667085]{h.session_id} #{h.seq} ({h.role})[/]  {h.preview}")
+            ch = "+".join(h.channels)
+            lines.append(
+                f"  [#9cffb1]{h.message_id}[/]  [#a7f3f0][{ch}][/]  "
+                f"[#667085]{h.session_id} #{h.seq} ({h.role})[/]  {h.preview}"
+            )
+        return CommandResult(output="\n".join(lines))
+
+    async def _topics(runtime: AgentRuntime, args: str) -> CommandResult:
+        clean = args.strip()
+        if clean.lower() == "distill":
+            receipts = await asyncio.to_thread(runtime.distill_pending_memory)
+            total_facts = sum(r.facts_committed for r in receipts)
+            return CommandResult(
+                output=f"后台语义提炼完成：处理 {len(receipts)} 个任务，提交 {total_facts} 条新语义事实。"
+            )
+        topic_filter = clean.lower() if clean else None
+        facts = await asyncio.to_thread(runtime.list_semantic_facts, topic=topic_filter, limit=30)
+        if not facts:
+            hint = f"主题 {topic_filter} 下暂无语义事实" if topic_filter else "暂无已提炼的 topics/ 语义事实"
+            return CommandResult(output=f"{hint}（可用 /topics distill 立即执行后台提炼）。")
+        lines = [f"[bold #a7f3f0]语义事实（topics/ · {len(facts)} 条）[/]"]
+        for f in facts:
+            lines.append(
+                f"  [#9cffb1]{f.topic:<10}[/]  {f.fact_text}  [#667085]({f.source_msg_id})[/]"
+            )
         return CommandResult(output="\n".join(lines))
 
     async def _mode(runtime: AgentRuntime, args: str) -> CommandResult:
@@ -389,7 +413,8 @@ def create_default_command_registry() -> CommandRegistry:
     registry.register(SlashCommand("revoke", "/revoke <ref>", "主动撤销附件（后续上下文移除且禁止读取）", _revoke))
     registry.register(SlashCommand("memory", "/memory [add <text>]", "查看或追加 MEMORY.md 长期偏好", _memory))
     registry.register(SlashCommand("checkpoint", "/checkpoint [task_id]", "查看、切换或保存跨会话任务检查点", _checkpoint))
-    registry.register(SlashCommand("search", "/search <query>", "通过 SQLite FTS5 全文检索历史账本", _search))
+    registry.register(SlashCommand("search", "/search <query>", "通过 FTS5 + 向量 + 联想图三路召回历史账本", _search))
+    registry.register(SlashCommand("topics", "/topics [distill|<topic>]", "查看或触发后台提炼 topics/ 语义事实", _topics))
     registry.register(SlashCommand("mode", "/mode [default|strict|plan]", "查看或切换工具权限模式", _mode))
     registry.register(SlashCommand("audit", "/audit [limit]", "查看最近工具调用权限审计日志", _audit))
     registry.register(SlashCommand("health", "/health", "查看 Runtime 超时、有界队列、故障转移与扩展状态", _health))

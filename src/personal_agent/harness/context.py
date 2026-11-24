@@ -26,8 +26,18 @@ from ..storage.sqlite import (
     CheckpointItem,
     FileBindingRecord,
     FtsHit,
+    MemoryJobRecord,
+    MemoryReceiptRecord,
     SQLiteSessionStore,
+    SemanticFactRecord,
     TaskCheckpointRecord,
+)
+from .semantic import (
+    RecallHit,
+    cosine_similarity,
+    embed_text,
+    extract_candidate_facts,
+    sync_topic_markdown,
 )
 
 DEFAULT_CONTEXT_WINDOW = 32_000
@@ -211,7 +221,7 @@ class BudgetDecision:
 
 
 class ContextHarness:
-    """M2-A deterministic context assembly, recall, revocation, and token budget harness."""
+    """M2-A/B context assembly, 3-way recall, topics distillation, revocation, and token budget harness."""
 
     name: str = "context_harness"
     kind: str = "memory"
@@ -222,6 +232,7 @@ class ContextHarness:
         store: SQLiteSessionStore,
         blobs: LocalBlobStore,
         memory_md_path: Path,
+        topics_dir: Path | None = None,
         context_window: int = DEFAULT_CONTEXT_WINDOW,
         output_reserve: int = DEFAULT_OUTPUT_RESERVE,
         safety_margin: int = DEFAULT_SAFETY_MARGIN,
@@ -229,6 +240,7 @@ class ContextHarness:
         self.store = store
         self.blobs = blobs
         self.memory = MemoryPreferencesStore(memory_md_path)
+        self.topics_dir = topics_dir or (memory_md_path.parent / "topics")
         self.context_window = context_window
         self.output_reserve = output_reserve
         self.safety_margin = safety_margin
@@ -236,6 +248,7 @@ class ContextHarness:
         self.active_task_id: str = ""
         self.last_budget_decision: BudgetDecision | None = None
         self.last_recalled_ids: tuple[str, ...] = ()
+        self.last_recalled_channels: dict[str, tuple[str, ...]] = {}
         self.source_binding_ids: set[str] = set()
 
     def begin_turn(self) -> None:
@@ -245,6 +258,7 @@ class ContextHarness:
 
     async def setup(self, _context: Any) -> None:
         self.blobs.root.mkdir(parents=True, exist_ok=True)
+        self.topics_dir.mkdir(parents=True, exist_ok=True)
 
     def health_check(self) -> ExtensionHealth:
         try:
@@ -295,7 +309,9 @@ class ContextHarness:
     ) -> list[FileBindingRecord]:
         sess = session_id if session_id is not None else (self.active_session_id or None)
         task = task_id if task_id is not None else (self.active_task_id or None)
-        return self.store.revoke_files(ref, session_id=sess, task_id=task)
+        revoked = self.store.revoke_files(ref, session_id=sess, task_id=task)
+        self.sync_all_topics()
+        return revoked
 
     def revoke_file(
         self,
@@ -351,7 +367,7 @@ class ContextHarness:
             f"binding={binding.id}, artifact={binding.artifact_id})\n{content}"
         )
 
-    # --- Deterministic Context Assembly ---
+    # --- 3-Way Recall & Background Distillation ---
 
     def recall_for_query(
         self,
@@ -365,6 +381,127 @@ class ContextHarness:
             exclude_message_ids=exclude_message_ids,
             limit=limit,
         )
+
+    def recall_three_way(
+        self,
+        query: str,
+        *,
+        recent_context: str = "",
+        exclude_message_ids: set[str] | frozenset[str] = frozenset(),
+        limit: int = MAX_RECALL_HITS,
+    ) -> list[RecallHit]:
+        """Fuse FTS5 + dense vector + associative completion graph hits, strictly deduplicated by message_id."""
+        per_channel_limit = max(limit, 5)
+        fts_hits = self.store.search_ledger_fts(
+            query, exclude_message_ids=exclude_message_ids, limit=per_channel_limit
+        )
+        dense_hits = self.store.search_dense(
+            query, exclude_message_ids=exclude_message_ids, limit=per_channel_limit
+        )
+        comp_hits = self.store.search_completion(
+            query,
+            recent_context=recent_context,
+            exclude_message_ids=exclude_message_ids,
+            limit=per_channel_limit,
+        )
+
+        merged: dict[str, tuple[FtsHit, list[str], float]] = {}
+
+        def _absorb(channel: str, hits: Sequence[FtsHit], base_weight: float) -> None:
+            for rank, hit in enumerate(hits):
+                if hit.preview.startswith("[REDACTED:"):
+                    continue
+                rrf = base_weight / (10.0 + rank)
+                existing = merged.get(hit.message_id)
+                if existing is None:
+                    merged[hit.message_id] = (hit, [channel], rrf)
+                else:
+                    prev_hit, channels, prev_score = existing
+                    if channel not in channels:
+                        channels.append(channel)
+                    merged[hit.message_id] = (prev_hit, channels, prev_score + rrf)
+
+        _absorb("fts5", fts_hits, 1.3)
+        _absorb("dense", dense_hits, 1.0)
+        _absorb("completion", comp_hits, 0.9)
+
+        ranked = sorted(
+            merged.values(),
+            key=lambda item: (len(item[1]), item[2], item[0].created_at),
+            reverse=True,
+        )
+        return [
+            RecallHit(
+                message_id=hit.message_id,
+                session_id=hit.session_id,
+                seq=hit.seq,
+                role=hit.role,
+                preview=hit.preview,
+                score=round(score, 4),
+                channels=tuple(channels),
+                created_at=hit.created_at,
+            )
+            for hit, channels, score in ranked[:limit]
+        ]
+
+    def sync_all_topics(self) -> list[Path]:
+        """Re-render all topics/<topic>.md files from active SQLite semantic_facts."""
+        active = self.store.list_semantic_facts(active_only=True, limit=200)
+        by_topic: dict[str, list[tuple[str, str, str]]] = {}
+        for fact in active:
+            by_topic.setdefault(fact.topic, []).append((fact.id, fact.fact_text, fact.source_msg_id))
+        written: list[Path] = []
+        if self.topics_dir.is_dir():
+            for md_file in self.topics_dir.glob("*.md"):
+                slug = md_file.stem
+                if slug not in by_topic:
+                    md_file.unlink(missing_ok=True)
+        for topic, rows in sorted(by_topic.items()):
+            written.append(sync_topic_markdown(self.topics_dir, topic, rows))
+        return written
+
+    def distill_job(self, job: MemoryJobRecord) -> MemoryReceiptRecord:
+        """Distill candidate semantic facts for one durable memory_job and commit with an atomic receipt."""
+        records = self.store.get_messages_by_ids(job.message_ids)
+        candidate_facts: list[tuple[str, str, str, tuple[str, ...]]] = []
+        for rec in records:
+            if rec.role not in {"user", "assistant"}:
+                continue
+            text = rec.full_text()
+            if not text or text.startswith("[REDACTED:"):
+                continue
+            sources = tuple(sorted(self.store.file_sources([rec.id], include_revoked=True)))
+            for topic, fact_text in extract_candidate_facts(text):
+                candidate_facts.append((topic, fact_text, rec.id, sources))
+        receipt = self.store.commit_memory_job_facts(
+            job_id=job.id,
+            session_id=job.session_id,
+            processed_msg_ids=job.message_ids,
+            facts=candidate_facts,
+        )
+        if receipt.facts_committed > 0:
+            self.sync_all_topics()
+        return receipt
+
+    def drain_pending_memory_jobs(self, *, limit: int = 32) -> list[MemoryReceiptRecord]:
+        """Resume and commit all pending memory_jobs in SQLite (safe across restarts)."""
+        receipts: list[MemoryReceiptRecord] = []
+        for job in self.store.list_pending_memory_jobs(limit=limit):
+            receipts.append(self.distill_job(job))
+        return receipts
+
+    def _select_relevant_semantic_facts(self, query: str, *, limit: int = 4) -> list[SemanticFactRecord]:
+        facts = self.store.list_semantic_facts(active_only=True, limit=40)
+        if not facts or not query.strip():
+            return []
+        q_vec = embed_text(query)
+        scored: list[tuple[float, SemanticFactRecord]] = []
+        for fact in facts:
+            sim = cosine_similarity(q_vec, embed_text(fact.fact_text))
+            if sim >= 0.22:
+                scored.append((sim, fact))
+        scored.sort(key=lambda item: (item[0], item[1].created_at), reverse=True)
+        return [fact for _sim, fact in scored[:limit]]
 
     def build_context(
         self,
@@ -465,16 +602,26 @@ class ContextHarness:
         latest_user_text = next(
             (_message_text(m) for m in reversed(trimmed_history) if isinstance(m, UserMessage)), ""
         )
+        recent_context = " ".join(_message_text(m) for m in trimmed_history[-3:])
         recalled_ids: list[str] = []
+        recalled_channels: dict[str, tuple[str, ...]] = {}
         if latest_user_text and available >= 32:
-            hits = self.recall_for_query(
+            for fact in self._select_relevant_semantic_facts(latest_user_text, limit=4):
+                if add_reference(f"Semantic fact [{fact.topic} | {fact.source_msg_id}]: {fact.fact_text}"):
+                    self.source_binding_ids.update(fact.source_binding_ids)
+            hits = self.recall_three_way(
                 latest_user_text,
+                recent_context=recent_context,
                 exclude_message_ids=kept_ids | used_ref_ids,
                 limit=MAX_RECALL_HITS,
             )
             for hit in hits:
-                if add_reference(f"Ledger recall [{hit.message_id} | {hit.session_id} | {hit.role}]: {hit.preview[:100]}"):
+                ch_label = "+".join(hit.channels)
+                if add_reference(
+                    f"Ledger recall [{ch_label} | {hit.message_id} | {hit.session_id} | {hit.role}]: {hit.preview[:100]}"
+                ):
                     recalled_ids.append(hit.message_id)
+                    recalled_channels[hit.message_id] = hit.channels
                     used_ref_ids.add(hit.message_id)
         if latest_compaction is not None:
             # Rebuild from the current ledger so revoked excerpts cannot return from a snapshot.
@@ -497,6 +644,7 @@ class ContextHarness:
             active_file_count=len(active_files),
         )
         self.last_recalled_ids = tuple(recalled_ids)
+        self.last_recalled_channels = recalled_channels
         return [system, *references, *trimmed_history]
 
     @staticmethod
@@ -536,20 +684,25 @@ class ContextHarness:
         harness = self
 
         @tool
-        def search_ledger(query: str, limit: int = 5) -> str:
-            """Search the SQLite FTS5 ledger for exact error codes, identifiers, or historical messages."""
-            hits = harness.store.search_ledger_fts(query, limit=max(1, min(limit, 20)))
+        async def search_ledger(query: str, limit: int = 5) -> str:
+            """Search the SQLite ledger via 3-way recall (FTS5 + dense semantic + associative graph)."""
+            if permission_gate is not None:
+                await permission_gate.authorize("search_ledger", "read-only", {"query": query})
+            hits = harness.recall_three_way(query, limit=max(1, min(limit, 20)))
             if not hits:
                 return f"No ledger messages matched query: {query}"
             harness.source_binding_ids.update(harness.store.file_sources([hit.message_id for hit in hits]))
             lines = [f"Found {len(hits)} ledger hit(s) for '{query}':"]
             for h in hits:
-                lines.append(f"- {h.message_id} ({h.session_id} #{h.seq} {h.role}): {h.preview}")
+                ch = "+".join(h.channels)
+                lines.append(f"- {h.message_id} [{ch}] ({h.session_id} #{h.seq} {h.role}): {h.preview}")
             return "\n".join(lines)
 
         @tool
-        def fetch_messages(message_ids: list[str]) -> str:
+        async def fetch_messages(message_ids: list[str]) -> str:
             """Fetch full message contents from the SQLite ledger by message_id."""
+            if permission_gate is not None:
+                await permission_gate.authorize("fetch_messages", "read-only", {"message_ids": list(message_ids)})
             records = harness.store.get_messages_by_ids(message_ids)
             if not records:
                 return "No matching ledger messages found."
@@ -563,8 +716,10 @@ class ContextHarness:
             return "\n\n".join(blocks)
 
         @tool
-        def read_attached_file(ref: str, max_chars: int = 8000) -> str:
+        async def read_attached_file(ref: str, max_chars: int = 8000) -> str:
             """Read an active attached file in the current session/task by binding_id, artifact_id, or filename. Revoked files are rejected."""
+            if permission_gate is not None:
+                await permission_gate.authorize("read_attached_file", "read-only", {"ref": ref})
             return harness.read_bound_file(ref, max_chars=max(100, min(max_chars, 32_000)))
 
         @tool
