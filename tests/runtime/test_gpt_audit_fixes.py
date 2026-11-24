@@ -312,7 +312,7 @@ def test_reload_first_runs_setup_and_drains_pending_jobs_and_skill_body_not_dist
     assert rt.store.get_memory_job(job.id).status == "done"  # type: ignore[union-attr]
 
 
-def test_expanded_skill_body_not_persisted_to_ledger_fts_or_recall(tmp_path: Path) -> None:
+def test_expanded_skill_and_prompt_not_persisted_and_reexpanded_on_resume(tmp_path: Path) -> None:
     ws = tmp_path / "ws"
     ws.mkdir()
     skill_dir = ws / "skills" / "demo-guide"
@@ -321,35 +321,81 @@ def test_expanded_skill_body_not_persisted_to_ledger_fts_or_recall(tmp_path: Pat
         "---\nname: demo-guide\ndescription: Demo guide skill\n---\n\nExample config: staging gateway runs on port 19991.\n",
         encoding="utf-8",
     )
+    prompts_dir = ws / "prompts"
+    prompts_dir.mkdir(parents=True)
+    (prompts_dir / "review.md").write_text(
+        "---\ndescription: Review template\n---\n\nCheck staging port 18882 for: $ARGUMENTS\n",
+        encoding="utf-8",
+    )
 
-    seen_prompts: list[str] = []
+    seen_calls: list[list[str]] = []
 
     class _RecordingProvider:
         async def stream(self, request: ModelRequest, cancel: CancelToken) -> AsyncIterator[ModelEvent]:
-            seen_prompts.append(str(request.messages[-1].content))
+            seen_calls.append([str(m.content) for m in request.messages])
             inner = ScriptedProvider([AssistantMessage.text("Understood.")])
             async for ev in inner.stream(request, cancel):
                 yield ev
 
+    paths = AgentPaths(home=tmp_path / "home")
     rt = AgentRuntime(
         cwd=ws,
-        paths=AgentPaths(home=tmp_path / "home"),
+        paths=paths,
         provider=_RecordingProvider(),
         model="mock",
         trust_workspace_skills=True,
     )
 
-    async def _run() -> None:
+    async def _run() -> str:
         await rt.prompt("/skill:demo-guide check it")
+        await rt.prompt("/review PR #13")
         await rt.wait_background_distill(timeout=5.0)
+        sid = rt.session.id
         await rt.aclose()
+        return sid
 
-    asyncio.run(_run())
-    # Model saw the expanded SKILL.md body during the turn
-    assert any("19991" in p for p in seen_prompts)
-    # Ledger, FTS5, 3-way recall, and semantic facts only stored the raw `/skill:demo-guide check it`
-    loaded = rt.store.load_messages(rt.session.id)
-    assert loaded[0].content == "/skill:demo-guide check it"
+    session_id = asyncio.run(_run())
+    # Model saw both expanded bodies during their turns
+    assert any("19991" in m for m in seen_calls[0])
+    assert any("18882" in m for m in seen_calls[1])
+    # Ledger, FTS5, 3-way recall, and semantic facts only stored raw commands
+    loaded = rt.store.load_messages(session_id)
+    user_texts = [str(m.content) for m in loaded if isinstance(m, UserMessage)]
+    assert user_texts == ["/skill:demo-guide check it", "/review PR #13"]
     assert rt.store.search_ledger_fts("19991") == []
+    assert rt.store.search_ledger_fts("18882") == []
     assert rt.harness.recall_three_way("port 19991") == []
-    assert not any("19991" in f.fact_text for f in rt.list_semantic_facts())
+    assert rt.harness.recall_three_way("port 18882") == []
+    facts_text = "\n".join(f.fact_text for f in rt.list_semantic_facts())
+    assert "19991" not in facts_text
+    assert "18882" not in facts_text
+
+    # Resume session in a fresh runtime -> historical /skill and /review are re-expanded before model call!
+    resumed_calls: list[list[str]] = []
+
+    class _ResumeProvider:
+        async def stream(self, request: ModelRequest, cancel: CancelToken) -> AsyncIterator[ModelEvent]:
+            resumed_calls.append([str(m.content) for m in request.messages])
+            inner = ScriptedProvider([AssistantMessage.text("Resumed ok.")])
+            async for ev in inner.stream(request, cancel):
+                yield ev
+
+    rt2 = AgentRuntime(
+        cwd=ws,
+        paths=paths,
+        provider=_ResumeProvider(),
+        model="mock",
+        session_id=session_id,
+        require_existing_session=True,
+        trust_workspace_skills=True,
+    )
+
+    async def _run_resumed() -> None:
+        await rt2.prompt("continue from above")
+        await rt2.wait_background_distill(timeout=5.0)
+        await rt2.aclose()
+
+    asyncio.run(_run_resumed())
+    combined_resumed = "\n".join(resumed_calls[-1])
+    assert "19991" in combined_resumed
+    assert "18882" in combined_resumed

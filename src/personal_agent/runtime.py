@@ -580,11 +580,28 @@ class AgentRuntime:
             return self.store.load_messages(self.session.id)
         return []
 
+    def _expand_history_commands(self, messages: list[Message]) -> list[Message]:
+        """Re-expand persisted raw `/skill:...` and `/<prompt>` user turns right before model calls."""
+        from .extensions.skills import SkillCommandError
+
+        expanded_list: list[Message] = []
+        for msg in messages:
+            if isinstance(msg, UserMessage) and isinstance(msg.content, str) and msg.content.lstrip().startswith("/"):
+                try:
+                    expanded, kind = self.skills_ext.expand_user_input(msg.content)
+                except SkillCommandError:
+                    expanded, kind = msg.content, None
+                if kind is not None and expanded != msg.content:
+                    expanded_list.append(replace(msg, content=expanded))
+                    continue
+            expanded_list.append(msg)
+        return expanded_list
+
     def _transform_context(self, messages: list[Message], *_args: Any) -> list[Message]:
         if self.store.revocation_revision() != self._revocation_revision:
             raise RuntimeError("附件状态已变更，请重试当前请求。")
         return self.harness.build_context(
-            messages,
+            self._expand_history_commands(messages),
             base_system_prompt=self.effective_system_prompt(),
             session_id=self.session.id,
             task_id=self.active_task_id,
@@ -923,8 +940,9 @@ class AgentRuntime:
             self._total_duration_ms += elapsed_ms
 
         new_messages = list(getattr(result, "messages", None) or [])
-        if expanded_kind is not None and expanded_kind.startswith("skill:") and expanded_text != text:
-            # Persist only the raw `/skill:...` invocation in the ledger & indexes, not the expanded SKILL.md body
+        if expanded_kind is not None and expanded_text != text:
+            # Persist only the raw `/skill:...` or `/<prompt>` command in the ledger & indexes;
+            # `_transform_context` re-expands it before model calls (including after --resume or reload).
             for idx, msg in enumerate(new_messages):
                 if isinstance(msg, UserMessage) and msg.content == expanded_text:
                     new_messages[idx] = replace(msg, content=text)
