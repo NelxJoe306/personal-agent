@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import tempfile
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -16,6 +17,8 @@ from pi_python.providers import (
 )
 
 from .paths import AgentPaths
+from .provider_router import FailoverProvider, ProviderTarget
+from .runtime_ext import RuntimeTimeouts
 
 ProviderKind = Literal["magpie", "openai-compatible", "deepseek", "openai", "anthropic"]
 ThinkingLevel = Literal["off", "minimal", "low", "medium", "high"]
@@ -88,6 +91,8 @@ class ModelProfile:
     context_window: int = 128_000
     max_tokens: int = 8_192
     resolved_model: str = ""
+    fallback_profiles: list[str] = field(default_factory=list)
+    cooldown_seconds: float = 60.0
 
     def effective_api_key(self) -> str:
         if self.api_key.strip():
@@ -105,7 +110,9 @@ class ModelProfile:
 class AppConfig:
     active_profile: str | None = None
     profiles: dict[str, ModelProfile] = field(default_factory=dict)
+    timeouts: RuntimeTimeouts = field(default_factory=RuntimeTimeouts)
     schema_version: int = CONFIG_SCHEMA_VERSION
+    recovery_notice: str = ""
 
     @property
     def active(self) -> ModelProfile | None:
@@ -185,6 +192,13 @@ def _parse_profile(raw: dict[str, Any], *, secret_key: str = "") -> ModelProfile
     if thinking not in THINKING_LEVELS:
         thinking = "off"
     inline_key = str(raw.get("api_key", "")).strip()
+    fallbacks_raw = raw.get("fallback_profiles")
+    fallbacks = (
+        [str(x).strip() for x in fallbacks_raw if isinstance(x, str) and x.strip()]
+        if isinstance(fallbacks_raw, list)
+        else []
+    )
+    cooldown = float(raw.get("cooldown_seconds", 60.0))
     return ModelProfile(
         provider=provider,  # type: ignore[arg-type]
         model=str(raw.get("model", "")).strip(),
@@ -194,16 +208,28 @@ def _parse_profile(raw: dict[str, Any], *, secret_key: str = "") -> ModelProfile
         context_window=int(raw.get("context_window", 128_000)),
         max_tokens=int(raw.get("max_tokens", 8_192)),
         resolved_model=str(raw.get("resolved_model", "")).strip(),
+        fallback_profiles=fallbacks,
+        cooldown_seconds=max(0.0, cooldown),
     )
 
 
-def load_config(paths: AgentPaths | None = None) -> AppConfig:
-    resolved = paths or AgentPaths()
-    if not resolved.config_path.exists():
-        return AppConfig()
-    raw = json.loads(resolved.config_path.read_text(encoding="utf-8"))
+def _parse_timeouts(raw: Any) -> RuntimeTimeouts:
+    if not isinstance(raw, dict):
+        return RuntimeTimeouts()
+    return RuntimeTimeouts(
+        model_request_timeout=float(raw.get("model_request_timeout", 60.0)),
+        tool_execution_timeout=float(raw.get("tool_execution_timeout", 60.0)),
+        run_timeout=float(raw.get("run_timeout", 300.0)),
+        shutdown_grace_timeout=float(raw.get("shutdown_grace_timeout", 3.0)),
+    )
+
+
+def _load_config_file(path: Path, secrets: dict[str, str]) -> AppConfig:
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError("config.json root must be a JSON object")
     version = int(raw.get("schema_version", 1))
-    secrets = _load_credentials(resolved)
+    timeouts = _parse_timeouts(raw.get("timeouts"))
 
     # v2 multi-profile schema
     profiles_raw = raw.get("profiles")
@@ -218,6 +244,7 @@ def load_config(paths: AgentPaths | None = None) -> AppConfig:
         return AppConfig(
             active_profile=active_name,
             profiles=profiles,
+            timeouts=timeouts,
             schema_version=max(version, CONFIG_SCHEMA_VERSION),
         )
 
@@ -228,15 +255,47 @@ def load_config(paths: AgentPaths | None = None) -> AppConfig:
         return AppConfig(
             active_profile="default",
             profiles={"default": profile},
+            timeouts=timeouts,
             schema_version=CONFIG_SCHEMA_VERSION,
         )
 
-    return AppConfig(schema_version=CONFIG_SCHEMA_VERSION)
+    return AppConfig(timeouts=timeouts, schema_version=CONFIG_SCHEMA_VERSION)
+
+
+def load_config(paths: AgentPaths | None = None) -> AppConfig:
+    resolved = paths or AgentPaths()
+    if not resolved.config_path.exists():
+        return AppConfig()
+    secrets = _load_credentials(resolved)
+    try:
+        return _load_config_file(resolved.config_path, secrets)
+    except Exception as exc:
+        if resolved.config_backup_path.exists():
+            try:
+                recovered = _load_config_file(resolved.config_backup_path, secrets)
+                shutil.copy2(resolved.config_backup_path, resolved.config_path)
+                recovered.recovery_notice = (
+                    f"config.json damaged ({type(exc).__name__}); "
+                    f"auto-recovered from last_known_good backup."
+                )
+                return recovered
+            except Exception:
+                pass
+        return AppConfig(
+            recovery_notice=f"config.json unreadable ({type(exc).__name__}); started with empty defaults."
+        )
 
 
 def save_config(config: AppConfig, paths: AgentPaths | None = None) -> Path:
     resolved = paths or AgentPaths()
     resolved.home.mkdir(parents=True, exist_ok=True)
+    if resolved.config_path.exists():
+        try:
+            _load_config_file(resolved.config_path, {})
+            shutil.copy2(resolved.config_path, resolved.config_backup_path)
+        except Exception:
+            pass
+
     secrets: dict[str, str] = {}
     profiles_payload: dict[str, dict[str, Any]] = {}
     for name, prof in config.profiles.items():
@@ -252,6 +311,7 @@ def save_config(config: AppConfig, paths: AgentPaths | None = None) -> Path:
     payload = {
         "schema_version": CONFIG_SCHEMA_VERSION,
         "active_profile": config.active_profile,
+        "timeouts": asdict(config.timeouts),
         "profiles": profiles_payload,
     }
     fd, tmp_name = tempfile.mkstemp(prefix=".config-", dir=resolved.home)
@@ -319,6 +379,39 @@ def build_provider_and_model(profile: ModelProfile) -> tuple[Any, Any]:
         return provider, model_id
 
     raise ValueError(f"Unsupported provider: {profile.provider}")
+
+
+def build_routed_provider(
+    config: AppConfig,
+    profile_name: str,
+    *,
+    profile_override: ModelProfile | None = None,
+) -> tuple[Any, Any]:
+    """Build primary provider wrapped in FailoverProvider when fallback_profiles are configured."""
+    primary = profile_override or config.profiles[profile_name]
+    prov, mdl = build_provider_and_model(primary)
+    if not primary.fallback_profiles:
+        return prov, mdl
+
+    targets = [ProviderTarget(name=profile_name, provider=prov, model=mdl)]
+    seen = {profile_name}
+    for fb_name in primary.fallback_profiles:
+        if fb_name in seen or fb_name not in config.profiles:
+            continue
+        seen.add(fb_name)
+        try:
+            fb_prov, fb_mdl = build_provider_and_model(config.profiles[fb_name])
+            targets.append(ProviderTarget(name=fb_name, provider=fb_prov, model=fb_mdl))
+        except Exception:
+            continue
+    if len(targets) == 1:
+        return prov, mdl
+    router = FailoverProvider(
+        targets,
+        cooldown_seconds=primary.cooldown_seconds,
+        request_timeout=config.timeouts.model_request_timeout,
+    )
+    return router, mdl
 
 
 async def fetch_api_models(

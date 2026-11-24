@@ -361,7 +361,7 @@ Akashic 的后台学习分为两条独立链路，分别产出长期知识与可
 | :--- | :--- | :--- |
 | **M0（已完成）** | 独立仓库骨架、隔离状态目录、`read/write/edit/bash` 沙箱、暗色 Textual TUI 与 `/setup` | `uv run pytest -v` 全绿，TUI 可独立配模型并跑通工具调用 |
 | **M1（已完成）** | 命令注册表与 `/` 补全、`magpie` 与多 Profile `/model`（含 `thinking_level`）、SQLite WAL 会话持久化（`/new` `/resume` `/name`）与 `/session` `/tools` `/system` | 重启恢复会话无损，可直连本地 `magpie` 网关，日常可在终端稳定使用 |
-| **M1.5** | 第 3 章高韧性 Runtime：五维可组合扩展契约、有界队列与四段超时（`RuntimeTimeouts`）、`FailoverProvider` 冷却切流、本地扩展 SHA-256 哈希锁与 `last_known_good` 自动恢复 | 离线单测覆盖 429 冷却切换、超时释放、哈希篡改拦截与坏配置自动回滚 |
+| **M1.5（已完成）** | 第 3 章高韧性 Runtime：五维可组合扩展契约、有界队列与四段超时（`RuntimeTimeouts`）、`FailoverProvider` 冷却切流、本地扩展 SHA-256 哈希锁与 `last_known_good` 自动恢复 | 离线单测覆盖 429 冷却切换、超时释放、哈希篡改拦截与坏配置自动回滚 |
 | **M2-A** | 第 1 章确定性 Harness：预算门控与压缩记录、`MEMORY.md` 常驻偏好、跨会话任务检查点、SQLite `FTS5` 全文检索、`BlobStore` 附件身份与**主动撤销** | 通过 1.5 节跨会话接续、全文命中与 `deploy.md` 撤销端到端验收 |
 | **M2-B** | 第 1 章概率与后台层：向量直查（`dense`）+ 联想补全图（`completion`）三路汇合去重，后台异步提炼 `topics/` 语义事实（带收据原子提交） | 三路召回各自有效且按消息 ID 严格去重，重启可续跑提炼任务 |
 | **M3** | 本地扩展生态：复用 `pi_python.plugins` 接入 `/skills` `/prompts` `/reload`，启用 `pi_python.mcp` 挂载本地 MCP（如 `magpie mcp image` / Playwright MCP） | TUI 内可查看并调用 Skills 与 MCP 工具，按需加载不撑爆上下文 |

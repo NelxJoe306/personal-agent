@@ -25,12 +25,16 @@ from .config import (
     ModelProfile,
     ThinkingLevel,
     build_provider_and_model,
+    build_routed_provider,
     fetch_api_models,
     load_config,
     save_config,
     validate_thinking_level,
 )
+from .extensions import ExtensionLockStore
 from .paths import AgentPaths
+from .provider_router import FailoverProvider
+from .runtime_ext import BoundedWorkQueue, ExtensionRegistry, RuntimeTimeouts
 from .storage import SQLiteSessionStore, SessionRecord
 from .tools import create_coding_tools
 
@@ -98,7 +102,11 @@ class AgentRuntime:
         self.paths = paths or AgentPaths()
         self.system_prompt = system_prompt
         self.config: AppConfig = load_config(self.paths)
+        self.timeouts: RuntimeTimeouts = self.config.timeouts
         self.store = SQLiteSessionStore(self.paths.database_path)
+        self.extensions = ExtensionRegistry()
+        self.extension_lock = ExtensionLockStore(self.paths.extensions_dir)
+        self.background_queue: BoundedWorkQueue[dict[str, Any]] = BoundedWorkQueue()
         self._tools = create_coding_tools(self.cwd)
 
         self._injected_provider: Any | None = provider
@@ -166,9 +174,15 @@ class AgentRuntime:
             )
         self._session_persisted = True
 
-    def _activate_from_profile(self, profile: ModelProfile) -> bool:
+    def _activate_from_profile(self, profile: ModelProfile, *, name: str | None = None) -> bool:
         try:
-            prov, mdl = build_provider_and_model(profile)
+            profile_name = name or self.config.active_profile or profile.provider
+            if profile_name in self.config.profiles:
+                prov, mdl = build_routed_provider(
+                    self.config, profile_name, profile_override=profile
+                )
+            else:
+                prov, mdl = build_provider_and_model(profile)
             self._provider = prov
             self._model = mdl
             self._resolved_model = profile.resolved_model or profile.model
@@ -356,7 +370,7 @@ class AgentRuntime:
             tools=self._tools,
             messages=list(messages) if messages else None,
             hooks=Hooks(transform_context=self._transform_context),
-            limits=RunLimits(max_model_requests=25, max_tool_calls=50),
+            limits=self.timeouts.to_run_limits(max_model_requests=25, max_tool_calls=50),
         )
         for listener in self._listeners:
             self._unsubscribes.append(self._agent.subscribe(listener))
@@ -375,7 +389,7 @@ class AgentRuntime:
             ):
                 profile.resolved_model = existing_prof.resolved_model
 
-        prov, mdl = build_provider_and_model(profile)
+        prov, mdl = build_routed_provider(self.config, profile_name, profile_override=profile)
         preserved = self._current_messages()
         await self._close_agent_and_provider()
 
@@ -554,9 +568,29 @@ class AgentRuntime:
                             self.session = refreshed
                 break
 
+    def runtime_diagnostics(self) -> dict[str, Any]:
+        provider_health = (
+            self._provider.health_snapshot()
+            if isinstance(self._provider, FailoverProvider)
+            else []
+        )
+        return {
+            "recovery_notice": self.config.recovery_notice,
+            "timeouts": self.timeouts,
+            "provider_health": provider_health,
+            "extensions_health": self.extensions.health_report(),
+            "extension_lock_checks": self.extension_lock.verify_all(),
+            "queue": {
+                "pending": self.background_queue.pending_count,
+                "max_pending": self.background_queue.max_pending,
+                "batch_size": self.background_queue.batch_size,
+                "rejected": self.background_queue.rejected_count,
+                "processed": self.background_queue.processed_count,
+            },
+        }
+
     def abort(self) -> None:
         if self._agent is not None:
-            self.runtime_aborted = True
             self._agent.abort()
 
     async def _close_agent_and_provider(self) -> None:
@@ -571,4 +605,5 @@ class AgentRuntime:
         self._unsubscribes.clear()
 
     async def aclose(self) -> None:
+        await self.extensions.aclose_all(grace_timeout=self.timeouts.shutdown_grace_timeout)
         await self._close_agent_and_provider()
