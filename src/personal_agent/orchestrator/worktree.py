@@ -51,7 +51,10 @@ async def _run_git(
             proc.kill()
         except ProcessLookupError:
             pass
-        await proc.communicate()
+        try:
+            await asyncio.wait_for(proc.communicate(), timeout=2.0)
+        except Exception:
+            pass
         if isinstance(exc, asyncio.CancelledError):
             raise
         raise WorktreeError(f"git {' '.join(args[:3])} timed out after {timeout:g}s") from exc
@@ -279,12 +282,10 @@ class WorktreeManager:
     ) -> None:
         """Remove an isolated worktree cleanly and prune metadata (never deletes protected branches)."""
         resolved = wt_path.resolve()
-        try:
-            resolved.relative_to(self.worktrees_root)
-        except ValueError as exc:
+        if resolved == self.worktrees_root or self.worktrees_root not in resolved.parents:
             raise WorktreeError(
-                f"Refusing to remove directory outside worktrees_root: {resolved}"
-            ) from exc
+                f"Refusing to remove worktrees_root or directory outside it: {resolved}"
+            )
 
         if resolved.exists():
             code, _out, _err = await _run_git(

@@ -87,11 +87,13 @@ def test_pydantic_schemas_reject_invalid_specs_acceptance_and_verdicts(tmp_path:
             )
         )
 
-    # Git flag injection in base_ref & path traversal in scope_paths rejected
+    # Git flag injection in base_ref & path traversal / Windows drive path rejected
     with pytest.raises(ValidationError, match="Invalid git base_ref"):
         TaskSpec(title="t", goal="g", repo_path=str(tmp_path), base_ref="--upload-pack=evil")
     with pytest.raises(ValidationError, match="safe relative paths"):
         TaskSpec(title="t", goal="g", repo_path=str(tmp_path), scope_paths=("../secret.env",))
+    with pytest.raises(ValidationError, match="Invalid relative artifact path"):
+        AcceptanceCriteria(required_artifacts=("C:\\Windows\\win.ini",))
 
     # Extra unknown fields rejected (extra='forbid')
     with pytest.raises(ValidationError):
@@ -387,6 +389,11 @@ def test_real_git_worktree_isolation_hashing_patch_and_cleanup(tmp_path: Path) -
         )
         assert ev3.artifacts_hash != ev1.artifacts_hash
 
+        # Cleanup refuses deleting worktrees_root itself (must never wipe sibling worktrees!)
+        with pytest.raises(WorktreeError, match="Refusing to remove worktrees_root"):
+            await mgr.cleanup_worktree(mgr.worktrees_root)
+        assert handle.path.is_dir()
+
         # Cleanup removes worktree and task branch, leaving main repo intact
         await mgr.cleanup_worktree(handle.path, branch=handle.branch, delete_branch=True)
         assert not handle.path.exists()
@@ -397,3 +404,82 @@ def test_real_git_worktree_isolation_hashing_patch_and_cleanup(tmp_path: Path) -
             await mgr.cleanup_worktree(handle.path, branch="main", delete_branch=True)
 
     asyncio.run(_run())
+
+
+def test_pr19_review_regressions_base_commit_stale_verdict_and_orphan_lease_cleanup(tmp_path: Path) -> None:
+    """Regressions for PR #19 review: base_commit persistence, stale verdict reset, and orphan run abandonment."""
+    store = OrchestratorStore(tmp_path / "orch.db")
+    t0 = datetime(2026, 11, 25, 14, 0, 0, tzinfo=UTC)
+    task = store.create_task(_sample_spec(tmp_path, max_attempts=3), _sample_acceptance(), auto_plan_done=True, now=t0)
+
+    # 1. base_commit persisted on RunRecord via mark_run_executing
+    claimed1 = store.claim_next_run("worker-1", now=t0)
+    assert claimed1 is not None
+    _t1, run1 = claimed1
+    sha_base = "1" * 40
+    run1_exec = store.mark_run_executing(
+        run1.id, "worker-1", worktree_path="/tmp/wt-1", branch=f"task/{task.id}/1", base_commit=sha_base, now=t0
+    )
+    assert run1_exec.base_commit == sha_base
+    reloaded_run1 = store.get_run(run1.id)
+    assert reloaded_run1 is not None and reloaded_run1.base_commit == sha_base
+
+    # transition_task forbids direct RUNNING -> VERIFYING shortcut
+    with pytest.raises(InvalidStateTransitionError, match="dedicated evidence/verdict methods"):
+        store.transition_task(task.id, TaskStatus.VERIFYING, now=t0)
+
+    # Attempt 1 passes verification (require_delivery_receipt=True -> stays in VERIFYING with verdict H1)
+    ev1 = ExecutionEvidence(
+        diff_stat="1 file changed", changed_files=("src/app.py",), fresh_files=("src/app.py",), artifacts_hash=_HASH_A, exit_code=0
+    )
+    store.mark_run_artifact_ready(run1.id, "worker-1", evidence=ev1, now=t0)
+    store.record_verification_and_route(
+        run1.id, VerificationVerdict(passed=True, artifacts_hash=_HASH_A, summary="ok"), now=t0
+    )
+    assert store.get_task(task.id).verdict is not None  # type: ignore[union-attr]
+
+    # transition_task forbids direct VERIFYING -> RUNNING shortcut
+    with pytest.raises(InvalidStateTransitionError, match="dedicated evidence/verdict methods"):
+        store.transition_task(task.id, TaskStatus.RUNNING, now=t0)
+
+    # Delivery fails -> escalated to NEEDS_HUMAN -> human resumes -> Attempt 2 artifact_ready (UNVERIFIED)
+    store.transition_task(task.id, TaskStatus.NEEDS_HUMAN, event_type="delivery.failed", now=t0)
+    resumed = store.resume_task(task.id, extra_attempts=1, now=t0)
+    assert resumed.verdict is None  # stale verdict cleared on resume!
+
+    claimed2 = store.claim_next_run("worker-2", now=t0)
+    assert claimed2 is not None
+    _t2, run2 = claimed2
+    store.mark_run_executing(
+        run2.id, "worker-2", worktree_path="/tmp/wt-2", branch=f"task/{task.id}/2", base_commit=sha_base, now=t0
+    )
+    ev2 = ExecutionEvidence(
+        diff_stat="1 file changed", changed_files=("src/app.py",), fresh_files=("src/app.py",), artifacts_hash=_HASH_B, exit_code=0
+    )
+    t_ver2, _r2 = store.mark_run_artifact_ready(run2.id, "worker-2", evidence=ev2, now=t0)
+    assert t_ver2.status == TaskStatus.VERIFYING
+    assert t_ver2.verdict is None
+
+    # Attempting to complete with Attempt 1's old hash MUST be rejected because Attempt 2 is NOT accepted!
+    with pytest.raises(InvalidStateTransitionError):
+        store.record_delivery_receipt(
+            task.id,
+            DeliveryReceipt(kind="patch", ref="stale.patch", artifacts_hash=_HASH_A, delivered_at="2026-11-25T14:05:00Z"),
+            now=t0,
+        )
+
+    # 2. transition_task -> REJECTED / NEEDS_HUMAN abandons active runs & revokes leases immediately
+    task2 = store.create_task(_sample_spec(tmp_path), _sample_acceptance(), auto_plan_done=True, now=t0)
+    claimed_t2 = store.claim_next_run("worker-z", now=t0)
+    assert claimed_t2 is not None
+    _t_z, run_z = claimed_t2
+    store.mark_run_executing(run_z.id, "worker-z", worktree_path="/tmp/wt-z", branch=f"task/{task2.id}/1", now=t0)
+
+    store.transition_task(task2.id, TaskStatus.REJECTED, now=t0)
+    abandoned_z = store.get_run(run_z.id)
+    assert abandoned_z is not None
+    assert abandoned_z.status == RunStatus.ABANDONED
+    assert abandoned_z.lease_owner == ""
+    assert store.renew_lease(run_z.id, "worker-z", now=t0) is False
+    with pytest.raises(LeaseLostError):
+        store.mark_run_failed(run_z.id, "worker-z", error="late fail", now=t0)

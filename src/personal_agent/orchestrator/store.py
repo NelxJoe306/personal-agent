@@ -112,6 +112,7 @@ class OrchestratorStore:
                         status TEXT NOT NULL,
                         worktree_path TEXT NOT NULL DEFAULT '',
                         branch TEXT NOT NULL DEFAULT '',
+                        base_commit TEXT NOT NULL DEFAULT '',
                         lease_owner TEXT NOT NULL DEFAULT '',
                         lease_expires_at TEXT NOT NULL DEFAULT '',
                         started_at TEXT NOT NULL,
@@ -123,6 +124,9 @@ class OrchestratorStore:
                     );
                     """
                 )
+                run_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(orch_runs);").fetchall()}
+                if "base_commit" not in run_cols:
+                    conn.execute("ALTER TABLE orch_runs ADD COLUMN base_commit TEXT NOT NULL DEFAULT '';")
                 # Enforce at most ONE active run per task at the database constraint layer.
                 conn.execute(
                     """
@@ -199,6 +203,7 @@ class OrchestratorStore:
             status=RunStatus(str(row["status"])),
             worktree_path=str(row["worktree_path"]),
             branch=str(row["branch"]),
+            base_commit=str(row["base_commit"]),
             lease_owner=str(row["lease_owner"]),
             lease_expires_at=str(row["lease_expires_at"]),
             started_at=str(row["started_at"]),
@@ -373,7 +378,29 @@ class OrchestratorStore:
                 if row is None:
                     raise KeyError(f"Task not found: {task_id}")
                 task = self._decode_task(row)
+                if (task.status == TaskStatus.RUNNING and to_status == TaskStatus.VERIFYING) or (
+                    task.status == TaskStatus.VERIFYING and to_status == TaskStatus.RUNNING
+                ):
+                    raise InvalidStateTransitionError(
+                        f"Transition {task.status.value} -> {to_status.value} requires dedicated "
+                        "evidence/verdict methods (mark_run_artifact_ready / record_verification_and_route)."
+                    )
                 assert_task_transition(task.status, to_status)
+                if to_status in {TaskStatus.REJECTED, TaskStatus.NEEDS_HUMAN}:
+                    conn.execute(
+                        """
+                        UPDATE orch_runs
+                        SET status = ?, lease_owner = '', lease_expires_at = '', finished_at = ?,
+                            error = CASE WHEN error = '' THEN ? ELSE error END
+                        WHERE task_id = ? AND status IN ('claimed', 'executing', 'artifact_ready');
+                        """,
+                        (
+                            RunStatus.ABANDONED.value,
+                            now_iso,
+                            f"Task transitioned to {to_status.value}",
+                            task_id,
+                        ),
+                    )
                 conn.execute(
                     "UPDATE orch_tasks SET status = ?, updated_at = ? WHERE id = ?;",
                     (to_status.value, now_iso, task_id),
@@ -504,7 +531,7 @@ class OrchestratorStore:
                 conn.execute(
                     """
                     UPDATE orch_tasks
-                    SET status = ?, attempt_count = ?, updated_at = ?
+                    SET status = ?, attempt_count = ?, verdict_json = '', updated_at = ?
                     WHERE id = ?;
                     """,
                     (TaskStatus.RUNNING.value, next_attempt, now_iso, task.id),
@@ -512,11 +539,11 @@ class OrchestratorStore:
                 conn.execute(
                     """
                     INSERT INTO orch_runs(
-                        id, task_id, attempt, status, worktree_path, branch,
+                        id, task_id, attempt, status, worktree_path, branch, base_commit,
                         lease_owner, lease_expires_at, started_at, finished_at,
                         artifacts_hash, evidence_json, error
                     )
-                    VALUES (?, ?, ?, ?, '', '', ?, ?, ?, '', '', '', '');
+                    VALUES (?, ?, ?, ?, '', '', '', ?, ?, ?, '', '', '', '');
                     """,
                     (
                         run_id,
@@ -606,10 +633,12 @@ class OrchestratorStore:
         *,
         worktree_path: str,
         branch: str,
+        base_commit: str = "",
         now: datetime | None = None,
     ) -> RunRecord:
         now_dt = _now_utc(now)
         now_iso = _fmt_ts(now_dt)
+        clean_commit = base_commit.strip()
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE;")
             try:
@@ -618,17 +647,22 @@ class OrchestratorStore:
                 conn.execute(
                     """
                     UPDATE orch_runs
-                    SET status = ?, worktree_path = ?, branch = ?
+                    SET status = ?, worktree_path = ?, branch = ?, base_commit = ?
                     WHERE id = ?;
                     """,
-                    (RunStatus.EXECUTING.value, worktree_path, branch, run_id),
+                    (RunStatus.EXECUTING.value, worktree_path, branch, clean_commit, run_id),
                 )
                 self._insert_event_tx(
                     conn,
                     task_id=run.task_id,
                     run_id=run_id,
                     event_type="run.executing",
-                    payload={"worktree_path": worktree_path, "branch": branch, "worker_id": worker_id},
+                    payload={
+                        "worktree_path": worktree_path,
+                        "branch": branch,
+                        "base_commit": clean_commit,
+                        "worker_id": worker_id,
+                    },
                     idempotency_key=f"{run_id}:run.executing",
                     now_iso=now_iso,
                 )
@@ -677,7 +711,7 @@ class OrchestratorStore:
                     ),
                 )
                 conn.execute(
-                    "UPDATE orch_tasks SET status = ?, updated_at = ? WHERE id = ?;",
+                    "UPDATE orch_tasks SET status = ?, verdict_json = '', updated_at = ? WHERE id = ?;",
                     (TaskStatus.VERIFYING.value, now_iso, task.id),
                 )
                 self._insert_event_tx(
@@ -925,6 +959,25 @@ class OrchestratorStore:
                     raise InvalidStateTransitionError(
                         f"Cannot complete task '{task_id}' without a passed VerificationVerdict."
                     )
+                latest_run_row = conn.execute(
+                    "SELECT * FROM orch_runs WHERE task_id = ? ORDER BY attempt DESC LIMIT 1;",
+                    (task_id,),
+                ).fetchone()
+                if latest_run_row is None:
+                    raise InvalidStateTransitionError(
+                        f"Cannot complete task '{task_id}' without an accepted run."
+                    )
+                latest_run = self._decode_run(latest_run_row)
+                if latest_run.status != RunStatus.ACCEPTED:
+                    raise InvalidStateTransitionError(
+                        f"Cannot record delivery receipt for task '{task_id}': latest run "
+                        f"'{latest_run.id}' is in status '{latest_run.status.value}', expected 'accepted'."
+                    )
+                if latest_run.artifacts_hash != task.verdict.artifacts_hash:
+                    raise ValueError(
+                        f"Stale verdict mismatch for task '{task_id}': "
+                        f"latest_run={latest_run.artifacts_hash} vs verdict={task.verdict.artifacts_hash}"
+                    )
                 if receipt.artifacts_hash != task.verdict.artifacts_hash:
                     raise ValueError(
                         f"Delivery receipt artifacts_hash mismatch for task '{task_id}': "
@@ -997,7 +1050,7 @@ class OrchestratorStore:
                 conn.execute(
                     """
                     UPDATE orch_tasks
-                    SET status = ?, max_attempts = ?, updated_at = ?
+                    SET status = ?, max_attempts = ?, verdict_json = '', updated_at = ?
                     WHERE id = ?;
                     """,
                     (TaskStatus.PLANNING_DONE.value, new_max, now_iso, task_id),

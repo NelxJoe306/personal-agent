@@ -125,7 +125,7 @@ class AcceptanceCriteria(BaseModel):
         cleaned: list[str] = []
         for raw in values:
             norm = raw.strip().replace("\\", "/")
-            if not norm or norm.startswith("/") or ".." in norm.split("/"):
+            if not norm or norm.startswith("/") or re.match(r"^[A-Za-z]:", norm) or ".." in norm.split("/"):
                 raise ValueError(f"Invalid relative artifact path: {raw!r}")
             cleaned.append(norm)
         return tuple(dict.fromkeys(cleaned))
@@ -292,6 +292,7 @@ class RunRecord:
     status: RunStatus
     worktree_path: str
     branch: str
+    base_commit: str
     lease_owner: str
     lease_expires_at: str
     started_at: str
