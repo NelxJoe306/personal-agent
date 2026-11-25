@@ -4,21 +4,29 @@ on:
   push:
     branches: [main]
   pull_request:
-    branches: [main]
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.head_ref || github.ref_name }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
   test:
-    name: Test
-    runs-on: ubuntu-latest
-    env:
-      UV_PYTHON: "3.12"
+    name: Test (${{ matrix.platform }}, Python ${{ matrix.python }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: Ubuntu
+            runner: ubuntu-latest
+            python: "3.12"
+          - platform: Windows
+            runner: windows-latest
+            python: "3.14"
     steps:
       # pi-python-core stays a local path dependency (../pi-agent-core-python).
       # actions/checkout rejects paths outside GITHUB_WORKSPACE, so both
@@ -39,13 +47,14 @@ jobs:
         uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
           activate-environment: false
-          python-version: "3.12"
+          version: "0.11.28"
+          python-version: ${{ matrix.python }}
           working-directory: personal-agent
 
       - name: Install dependencies
         working-directory: personal-agent
-        run: uv sync --group dev
+        run: uv sync --locked --group dev
 
       - name: Run tests
         working-directory: personal-agent
-        run: uv run pytest -q
+        run: uv run --no-sync pytest -q
