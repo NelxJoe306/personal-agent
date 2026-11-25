@@ -36,6 +36,10 @@ class AgentPaths:
         return self.home / "personal_agent.db"
 
     @property
+    def orchestrator_db_path(self) -> Path:
+        return self.home / "orchestrator.db"
+
+    @property
     def extensions_dir(self) -> Path:
         return self.home / "extensions"
 
