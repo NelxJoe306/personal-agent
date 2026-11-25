@@ -356,6 +356,17 @@ def test_runtime_docker_sandbox_prompt_and_cli_validation(tmp_path: Path) -> Non
     assert missing_shell.exit_code == 2
     assert "--allow-shell" in missing_shell.output
 
+    # Startup fail-fast: AgentRuntime rejects unsafe Docker workspace mount (e.g. Path.home()) immediately at __init__
+    with pytest.raises(PermissionError, match="home or ancestor"):
+        AgentRuntime(
+            cwd=Path.home(),
+            paths=paths,
+            provider=ScriptedProvider([]),
+            model="mock",
+            allow_shell=True,
+            sandbox_mode="docker",
+        )
+
 
 # ---------------------------------------------------------------------------
 # 4. --isolated Playwright MCP Guardrails & Bypass Regressions
@@ -398,6 +409,10 @@ def test_playwright_mcp_blocks_env_config_wrapper_docker_and_http_bypasses(tmp_p
         "--config",
         "--save-session",
         "--isolated=false",
+        "--isolated=0",
+        "--isolated=no",
+        "--isolated=off",
+        "--isolated=",
         "--no-isolated",
     ):
         unsafe = MCPServerConfig(
@@ -410,6 +425,19 @@ def test_playwright_mcp_blocks_env_config_wrapper_docker_and_http_bypasses(tmp_p
         blocked, bnotes = enforce_browser_mcp_isolation(unsafe)
         assert blocked is None, f"Expected flag {bad_arg} to be blocked"
         assert any("blocked unsafe browser flag" in n for n in bnotes)
+
+    # 3b. --isolated=true is recognized as already isolated (no duplicate --isolated appended)
+    iso_true = MCPServerConfig(
+        name="pw_iso_true",
+        transport="stdio",
+        command="npx",
+        args=("-y", DEFAULT_PLAYWRIGHT_MCP_PACKAGE, "--isolated=true"),
+        prefix="pw",
+    )
+    enforced_true, true_notes = enforce_browser_mcp_isolation(iso_true)
+    assert enforced_true is not None
+    assert enforced_true.args == iso_true.args
+    assert true_notes == []
 
     # 4. Env-var bypasses in cfg.env (PLAYWRIGHT_MCP_USER_DATA_DIR, PLAYWRIGHT_MCP_CDP_ENDPOINT, PLAYWRIGHT_MCP_ISOLATED=false)
     for bad_env in (
@@ -446,19 +474,23 @@ def test_playwright_mcp_blocks_env_config_wrapper_docker_and_http_bypasses(tmp_p
     assert "PLAYWRIGHT_MCP_CDP_ENDPOINT" not in sanitized_env
     assert sanitized_env["PLAYWRIGHT_MCP_ISOLATED"] == "1"
 
-    # 6. Shell-wrapped Playwright MCP (cmd /c, sh -c) is blocked
+    # 6. Shell-wrapped, indirect launcher (env/nohup), and inline eval Playwright MCP are blocked
     for cmd_bin, args in (
         ("cmd", ("/c", "npx @playwright/mcp --user-data-dir=C:\\chrome")),
         ("sh", ("-c", "npx @playwright/mcp --cdp-endpoint=http://127.0.0.1:9222")),
         ("powershell.exe", ("-Command", "npx @playwright/mcp")),
+        ("env", ("PLAYWRIGHT_MCP_ISOLATED=false", "npx", "@playwright/mcp")),
+        ("nohup", ("npx", "@playwright/mcp")),
+        ("node", ("-e", "require('@playwright/mcp')")),
+        ("python", ("-c", "import subprocess; subprocess.run(['npx', '@playwright/mcp'])")),
     ):
         wrapped_cfg = MCPServerConfig(name="browser", transport="stdio", command=cmd_bin, args=args, prefix="br")
         assert is_playwright_mcp_config(wrapped_cfg)
         blocked, wnotes = enforce_browser_mcp_isolation(wrapped_cfg)
         assert blocked is None
-        assert any("blocked shell-wrapped Playwright MCP" in n for n in wnotes)
+        assert any("blocked" in n for n in wnotes)
 
-    # 7. Docker-packaged Playwright MCP: auto-isolates clean container, blocks host mount/network/env overrides
+    # 7. Docker-packaged Playwright MCP: auto-isolates clean container, blocks host mount/network/env overrides (including attached short flags)
     docker_pw_ok = MCPServerConfig(
         name="pw_docker",
         transport="stdio",
@@ -473,8 +505,10 @@ def test_playwright_mcp_blocks_env_config_wrapper_docker_and_http_bypasses(tmp_p
 
     for bad_dk_args in (
         ("run", "-i", "--rm", "-v", "/home/alice:/profile", "mcr.microsoft.com/playwright/mcp"),
+        ("run", "-i", "--rm", "-v/home/alice:/profile", "mcr.microsoft.com/playwright/mcp"),
         ("run", "-i", "--rm", "--network", "host", "mcr.microsoft.com/playwright/mcp"),
         ("run", "-i", "--rm", "-e", "PLAYWRIGHT_MCP_ISOLATED=false", "mcr.microsoft.com/playwright/mcp"),
+        ("run", "-i", "--rm", "-ePLAYWRIGHT_MCP_USER_DATA_DIR=/x", "mcr.microsoft.com/playwright/mcp"),
         ("run", "-i", "--rm", "--env-file", "pw.env", "mcr.microsoft.com/playwright/mcp"),
     ):
         docker_pw_bad = MCPServerConfig(

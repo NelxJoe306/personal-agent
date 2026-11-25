@@ -63,6 +63,12 @@ _SHELL_WRAPPERS = frozenset(
     }
 )
 
+_INDIRECT_LAUNCHERS = frozenset({"env", "nohup", "nice", "timeout", "stdbuf", "setsid"})
+_INLINE_SCRIPT_INTERPRETERS = frozenset(
+    {"python", "python.exe", "python3", "python3.exe", "py", "py.exe", "node", "node.exe"}
+)
+_INLINE_SCRIPT_FLAGS = frozenset({"-c", "-e", "--eval"})
+
 _CONTAINER_RUNNERS = frozenset({"docker", "docker.exe", "podman", "podman.exe"})
 
 _UNSAFE_BROWSER_STATE_FLAGS = (
@@ -74,8 +80,6 @@ _UNSAFE_BROWSER_STATE_FLAGS = (
     "--config",
     "--save-session",
     "--no-isolated",
-    "--isolated=false",
-    "--isolated=0",
 )
 
 _UNSAFE_CONTAINER_FLAGS = (
@@ -130,6 +134,12 @@ def _has_unsafe_container_flag(args: tuple[str, ...]) -> str | None:
         for bad in _UNSAFE_CONTAINER_FLAGS:
             if lower == bad or lower.startswith(f"{bad}="):
                 return arg
+        # Catch attached short-flag forms like -v/host:/dst or -ePLAYWRIGHT_MCP_USER_DATA_DIR=...
+        if lower.startswith("-v") and len(lower) > 2:
+            return arg
+        if lower.startswith("-e") and len(lower) > 2 and not lower.startswith("--"):
+            if _check_unsafe_env_assignment(arg.strip()[2:]):
+                return arg
         if lower in {"--network", "--net"} and idx + 1 < len(args):
             nxt = args[idx + 1].strip().lower()
             if nxt in {"host", "container"} or nxt.startswith("container:"):
@@ -159,13 +169,21 @@ def enforce_browser_mcp_isolation(cfg: MCPServerConfig) -> tuple[MCPServerConfig
             "Use a local stdio Playwright MCP with --isolated, or explicitly set allow_unsafe_browser_state=true."
         ]
 
-    # 2. Shell wrappers (cmd /c, sh -c, powershell -c) hide inner arguments from static inspection & flag injection.
+    # 2. Shell wrappers, indirect launchers (env/nohup), and inline script evaluators hide inner args.
     cmd_base = Path(cfg.command.strip()).name.lower()
-    if cmd_base in _SHELL_WRAPPERS:
+    if cmd_base in _SHELL_WRAPPERS or cmd_base in _INDIRECT_LAUNCHERS:
         return None, [
-            f"MCP server '{cfg.name}': blocked shell-wrapped Playwright MCP ('{cfg.command}') "
-            "because shell strings can bypass --isolated flag auditing. "
+            f"MCP server '{cfg.name}': blocked shell-wrapped or indirect Playwright MCP ('{cfg.command}') "
+            "because indirect launchers can bypass --isolated flag/env auditing. "
             "Invoke 'npx', 'node', or 'docker' directly with an explicit args list."
+        ]
+    if cmd_base in _INLINE_SCRIPT_INTERPRETERS and any(
+        a.strip().lower() in _INLINE_SCRIPT_FLAGS or a.strip().lower().startswith("--eval=")
+        for a in cfg.args
+    ):
+        return None, [
+            f"MCP server '{cfg.name}': blocked inline-script Playwright MCP ('{cfg.command}') "
+            "because inline eval scripts can bypass --isolated flag auditing."
         ]
 
     # 3. Block Playwright MCP env-var bypasses (PLAYWRIGHT_MCP_USER_DATA_DIR, PLAYWRIGHT_MCP_ISOLATED=false, etc.).
@@ -193,9 +211,22 @@ def enforce_browser_mcp_isolation(cfg: MCPServerConfig) -> tuple[MCPServerConfig
                 "on Playwright MCP container (prevents host profile mounts, env overrides, or host-network CDP exposure)."
             ]
 
-    # 5. Block CLI flags that attach to host browser state or external config files (--config).
+    # 5. Block CLI flags that attach to host browser state, external config files, or falsy --isolated=...
+    has_isolated = False
     for arg in cfg.args:
         lower = arg.strip().lower()
+        if lower == "--isolated":
+            has_isolated = True
+            continue
+        if lower.startswith("--isolated="):
+            val = lower.split("=", 1)[1]
+            if not _parse_bool(val, default=False):
+                return None, [
+                    f"MCP server '{cfg.name}': blocked unsafe browser flag '{arg}' "
+                    "(disabling --isolated is forbidden by default)."
+                ]
+            has_isolated = True
+            continue
         for bad_flag in _UNSAFE_BROWSER_STATE_FLAGS:
             if lower == bad_flag or lower.startswith(f"{bad_flag}="):
                 return None, [
@@ -205,7 +236,7 @@ def enforce_browser_mcp_isolation(cfg: MCPServerConfig) -> tuple[MCPServerConfig
                 ]
 
     notes: list[str] = []
-    if "--isolated" not in cfg.args:
+    if not has_isolated:
         cfg = replace(cfg, args=(*cfg.args, "--isolated"))
         notes.append(
             f"MCP server '{cfg.name}': auto-added '--isolated' to isolate Playwright browser profile."

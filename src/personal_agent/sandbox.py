@@ -13,7 +13,7 @@ SandboxMode = Literal["host", "docker"]
 
 DEFAULT_DOCKER_IMAGE = "python:3.12.10-slim"
 MAX_DOCKER_RAW_BYTES = 2 * 1024 * 1024  # 2 MiB stdout/stderr read cap to prevent host OOM
-DOCKER_CLEANUP_TIMEOUT_SECONDS = 5.0
+DOCKER_CLEANUP_TIMEOUT_SECONDS = 2.0  # Fits comfortably within RuntimeTimeouts.shutdown_grace_timeout (3s)
 
 _VALID_IMAGE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,255}$")
 _VALID_MEMORY_RE = re.compile(r"^[1-9][0-9]{0,5}[bkmgBKMG]?$")
@@ -398,9 +398,13 @@ class DockerSandboxRunner:
                 proc.kill()
             except ProcessLookupError:
                 pass
-            await self._force_remove_container(container_name)
+            cleanup_task = asyncio.create_task(self._force_remove_container(container_name))
             try:
-                await asyncio.wait_for(proc.wait(), timeout=2.0)
+                await asyncio.shield(cleanup_task)
+            except asyncio.CancelledError:
+                pass
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=0.8)
             except Exception:
                 pass
             if isinstance(exc, asyncio.CancelledError):

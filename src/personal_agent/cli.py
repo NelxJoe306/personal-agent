@@ -39,7 +39,7 @@ async def _run_print(
             sandbox_mode=sandbox_mode,
             docker_image=docker_image,
         )
-    except (KeyError, ValueError) as exc:
+    except (KeyError, ValueError, PermissionError, FileNotFoundError) as exc:
         typer.echo(f"错误：{exc}", err=True)
         return 1
     try:
@@ -120,7 +120,7 @@ def main(
             sandbox_mode=sandbox_mode,
             docker_image=docker_image,
         )
-    except (KeyError, ValueError) as exc:
+    except (KeyError, ValueError, PermissionError, FileNotFoundError) as exc:
         typer.echo(f"错误：{exc}", err=True)
         raise typer.Exit(code=1)
     PersonalAgentApp(runtime).run()

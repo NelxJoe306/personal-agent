@@ -60,6 +60,7 @@ from .sandbox import (
     DockerSandboxRunner,
     SandboxMode,
     ShellRunner,
+    validate_docker_workspace_mount,
     validate_sandbox_mode,
 )
 from .storage import (
@@ -200,6 +201,9 @@ class AgentRuntime:
             shell_runner.mode if shell_runner is not None else validate_sandbox_mode(sandbox_mode)
         )
         self.shell_runner: ShellRunner | None = shell_runner
+        if self.sandbox_mode == "docker":
+            # Fail fast on unsafe workspace mounts (root, home/ancestors, system dirs, private state) at startup.
+            validate_docker_workspace_mount(self.cwd, private_dir=self.paths.home)
         if self.shell_runner is None and self.sandbox_mode == "docker":
             self.shell_runner = DockerSandboxRunner(
                 DockerSandboxConfig(image=docker_image or DEFAULT_DOCKER_IMAGE),
