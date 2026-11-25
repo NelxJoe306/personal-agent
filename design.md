@@ -362,7 +362,7 @@ Akashic 的后台学习分为两条独立链路，分别产出长期知识与可
 | 工具分层 | 具体工具 | `default` 模式 | `strict` 模式 | `plan` / `verifier` | 核心隔离与留痕机制 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **L0 只读地基** | `read`, `glob`, `grep`, `search_ledger`, `fetch_messages`, `read_attached_file`, `read_skill` | **allow**（敏感路径 **deny**） | **allow** | **allow** | 先规范化路径防穿越/symlink；支持图片转 `ImageContent`；自动跳过敏感文件 |
-| **L0 只读联网** | `web_search`, `web_fetch` | `web_search` **allow**；`web_fetch` 白名单/默认 **allow**（可配 `ask`） | **ask** | **allow**（只读查资料） | 每跳 DNS 解析防 SSRF（封死 `127.0.0.1:3425` 等内网）；包裹 `DATA` 信封；超长落 `BlobStore` |
+| **L0 只读联网** | `web_search`, `web_fetch` | `web_search` **allow**；`web_fetch` 命中 `WebFetch(domain:...)` 白名单 **allow**，否则 **ask**（`[A]` 按单域名会话级放行） | **ask** | `web_search` **allow**；`web_fetch` 遵循域名规则 | 每跳 DNS 解析防 SSRF（封死 `127.0.0.1:3425` 等内网）；包裹 `<untrusted_web_data>` 信封；超长落 `BlobStore` 分页 |
 | **L1 留痕可撤写** | `write`, `edit`, `save_checkpoint`, `update_plan` | 普通代码 **allow**；控制面/钩子文件强制 **ask** | **ask** | **不挂载 / deny** | 写前旧内容存 `LocalBlobStore(namespace="undo")` + SQLite 审计 + 支持 `/undo` |
 | **L2 受控执行** | `bash` | 单条零副作用只读命令 **allow**；其余一律 **ask** | 一律 **ask** | **deny** | `scrub_subprocess_env` 去凭证 + Windows Job Object + 可选 `--sandbox docker` |
 | **L2 外部扩展** | MCP 工具（高驰 MCP / Playwright 浏览器 MCP 等） | 只读白名单可配 **allow**；默认与写动作一律 **ask** | 一律 **ask** | **deny** | 单 Owner Task 管理生命周期 + `prefix`/`names` 最小暴露 + 浏览器强制 `--isolated` 无登录态 |
@@ -394,7 +394,7 @@ Akashic 的后台学习分为两条独立链路，分别产出长期知识与可
 | **M2-A（已完成）** | 第 1 章确定性 Harness：预算门控与压缩记录、`MEMORY.md` 常驻偏好、跨会话任务检查点、SQLite `FTS5` 全文检索、`BlobStore` 附件身份与**主动撤销** | 通过 1.5 节跨会话接续、全文命中与 `deploy.md` 撤销端到端验收 |
 | **M2-B（已完成）** | 第 1 章概率与后台层：向量直查（`dense`）+ 联想补全图（`completion`）三路汇合去重，后台异步提炼 `topics/` 语义事实（带收据原子提交） | 三路召回各自有效且按消息 ID 严格去重，重启可续跑提炼任务 |
 | **M3（已完成）** | 本地扩展生态：复用 `pi_python.plugins` 接入 `/skills` `/prompts` `/reload`（支持项目根目录 `skills/` 与 `prompts/`），启用 `pi_python.mcp` 挂载本地 MCP（按白名单过滤并接入权限门禁） | TUI 内可查看并调用 Skills、Prompts 与 MCP 工具，按需加载不撑爆上下文 |
-| **M3.5（P0 已完成，P1/P2 待推进）** | 第 6.1 节工具安全地基、联网与多模态闭环：<br>• **P0（已完成）**：先规范化路径再鉴权、新增 `glob`/`grep`、L3 敏感路径/提权硬 `deny` 与控制面写保护 `ask`、基于 `LocalBlobStore` 的 `/undo`、按角色裁剪工具集<br>• **P1**：`web_search` + 防 SSRF 的 `web_fetch`（保护 `:3425` 网关与 `DATA` 隔离）、`read`/`read_attached_file` 原生 `ImageContent` 并联动 `/revoke`<br>• **P2**：`bash` 可选 `DockerSandboxRunner`（`--sandbox docker`）与 `--isolated` 无登录态 Playwright MCP 接入 | 离线单测覆盖路径穿越/敏感文件拦截、`/undo` 回滚、重定向 SSRF 拦截、图片撤销联动、Docker 沙箱与角色裁剪 |
+| **M3.5（P0/P1 已完成，P2 待推进）** | 第 6.1 节工具安全地基、联网与多模态闭环：<br>• **P0（已完成）**：先规范化路径再鉴权、新增 `glob`/`grep`、L3 敏感路径/提权硬 `deny` 与控制面写保护 `ask`、基于 `LocalBlobStore` 的 `/undo`、按角色裁剪工具集<br>• **P1（已完成）**：`web_search`（Tavily API Key / MCP 引导）+ 防 SSRF 域名审批 `web_fetch`（保护 `:3425` 网关与 `<untrusted_web_data>` 信封）、`read`/`read_attached_file` 原生 `ImageContent`（图片 + PDF 按页文本/渲染图 + Word/PPT/Excel 静态转 Markdown 缓存）、SQLite 台账图片压缩并联动 `/revoke`<br>• **P2**：`bash` 可选 `DockerSandboxRunner`（`--sandbox docker`）与 `--isolated` 无登录态 Playwright MCP 接入 | 离线单测覆盖路径穿越/敏感文件拦截、`/undo` 回滚、重定向 SSRF 拦截、图片/文档解析与撤销联动、Docker 沙箱与角色裁剪 |
 | **M4** | 第 5 章本地 Multi-Agent 编排器：`task / run / event` 状态机、租约心跳、`git worktree` 子进程执行、有限返工与三重硬校验 | 单机单 worker 跑通崩溃恢复、2 次返工转 `needs_human` 与独立 `sha256`/单测验收 |
 | **M5** | 第 4 章小号 Gmail 独立邮箱：本地三层存储（`BlobStore` + SQLite WAL + FTS5）、只读检索、摘要简报与 L1 审批发信闸门 | 通过幂等去重、线程回复头、Prompt Injection 清洗与审批闸门测试 |
 | **远期预留（暂搁置）** | HTTP + SSE 服务端（暴露会话历史 / 模型选择 / 工作区 / MCP / Skills 接口）、Next.js / Electron 客户端、签名 Webhook 与阿里云 ECS / Cloudflare 云端部署 | 待本地 M1–M5 核心闭环跑稳后再独立立项推进 |

@@ -5,13 +5,22 @@ import json
 import re
 import sqlite3
 from collections.abc import Iterator, Sequence
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 from uuid import uuid4
 
-from pi_python import Message, SystemMessage, TextContent, decode_messages, encode_messages
+from pi_python import (
+    ImageContent,
+    Message,
+    SystemMessage,
+    TextContent,
+    ToolResultMessage,
+    UserMessage,
+    decode_messages,
+    encode_messages,
+)
 
 SCHEMA_VERSION = 3
 
@@ -21,6 +30,29 @@ REVOKED_FILE_NOTICE = "[REDACTED: attached file source was revoked]"
 
 def _utc_now() -> str:
     return datetime.now(UTC).isoformat(timespec="seconds")
+
+
+def _compact_images_for_ledger(messages: Sequence[Message]) -> list[Message]:
+    """Strip inline base64 ImageContent payloads before persisting to SQLite so the ledger stays lean."""
+    compacted: list[Message] = []
+    for msg in messages:
+        if isinstance(msg, (UserMessage, ToolResultMessage)) and isinstance(msg.content, list):
+            if any(isinstance(block, ImageContent) for block in msg.content):
+                new_blocks: list[Any] = []
+                for block in msg.content:
+                    if isinstance(block, ImageContent):
+                        approx_kb = max(1, round(len(block.data) * 3 / 4096))
+                        new_blocks.append(
+                            TextContent(
+                                f"[image omitted from ledger: {block.mime_type}, ~{approx_kb} KB]"
+                            )
+                        )
+                    else:
+                        new_blocks.append(block)
+                compacted.append(replace(msg, content=new_blocks))
+                continue
+        compacted.append(msg)
+    return compacted
 
 
 def _extract_full_text(message: Any) -> str:
@@ -742,7 +774,9 @@ class SQLiteSessionStore:
         enqueue_memory_distill: bool = False,
     ) -> list[LedgerMessageRecord]:
         """Append ledger records and, when requested, queue their distillation in the same transaction."""
-        filtered = [m for m in messages if not isinstance(m, SystemMessage)]
+        filtered = _compact_images_for_ledger(
+            [m for m in messages if not isinstance(m, SystemMessage)]
+        )
         if not filtered:
             return []
         envelope = json.loads(encode_messages(filtered))

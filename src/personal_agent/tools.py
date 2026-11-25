@@ -20,8 +20,13 @@ from threading import RLock
 from typing import Any
 from uuid import uuid4
 
-from pi_python import tool
+from pi_python import ToolResult, tool
 
+from .documents import (
+    RICH_DOCUMENT_EXTENSIONS,
+    check_rich_document_size,
+    read_rich_document,
+)
 from .permissions import PermissionGate, is_sensitive_workspace_path
 from .storage.blobs import LocalBlobStore
 from .workspace_search import iter_workspace_files
@@ -322,6 +327,7 @@ def create_coding_tools(
     private_dir: Path | None = None,
     permission_gate: PermissionGate | None = None,
     undo_stack: WorkspaceUndoStack | None = None,
+    blobs: LocalBlobStore | None = None,
 ) -> list[Any]:
     workspace = cwd.resolve()
     private = private_dir.resolve() if private_dir is not None else None
@@ -334,8 +340,14 @@ def create_coding_tools(
         return ""
 
     @tool
-    async def read(path: str, offset: int = 1, limit: int = 400) -> str:
-        """Read a UTF-8 text file inside the current workspace with 1-based line offset and line limit."""
+    async def read(
+        path: str,
+        offset: int = 1,
+        limit: int = 400,
+        pages: str = "",
+        as_images: bool = False,
+    ) -> ToolResult | str:
+        """Read a workspace file: UTF-8 text (offset/limit), image (png/jpg/webp/gif as ImageContent), Office (.docx/.pptx/.xlsx -> Markdown), or PDF (pages='1-5', optional as_images=True)."""
         target, rel_posix = _resolve_in_workspace(workspace, path, private)
         if permission_gate is not None:
             await permission_gate.authorize("read", "read-only", {"path": rel_posix})
@@ -350,6 +362,23 @@ def create_coding_tools(
                 )
             )
             return "\n".join(entries) if entries else "(empty directory)"
+        if target.suffix.lower() in RICH_DOCUMENT_EXTENSIONS:
+            check_rich_document_size(target.stat().st_size, filename=target.name, label=rel_posix)
+            raw = await asyncio.to_thread(target.read_bytes)
+            rich = await asyncio.to_thread(
+                read_rich_document,
+                raw,
+                filename=target.name,
+                label=rel_posix,
+                offset=offset,
+                limit=limit,
+                max_chars=MAX_READ_CHARS,
+                pages=pages,
+                as_images=as_images,
+                blobs=blobs,
+            )
+            if rich is not None:
+                return rich
         lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
         start = max(1, offset)
         end = min(len(lines), start + max(1, limit) - 1)

@@ -517,9 +517,9 @@ def test_minor_hardening_size_limit_binary_preview_suffix_id_and_system_cap(tmp_
         safety_margin=450,
     )
     sess = store.create_session(tmp_path, title="hardening")
-    png_file = tmp_path / "icon.png"
-    png_file.write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\xff\xfe")
-    harness.attach_file(png_file, session_id=sess.id)
+    bin_file = tmp_path / "payload.bin"
+    bin_file.write_bytes(b"\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\xff\xfe")
+    harness.attach_file(bin_file, session_id=sess.id)
 
     assembled = harness.build_context(
         [UserMessage("hi")],
@@ -530,7 +530,7 @@ def test_minor_hardening_size_limit_binary_preview_suffix_id_and_system_cap(tmp_
     assert "truncated to fit system token budget" in sys_text
     assert harness.last_budget_decision is not None
     assert harness.last_budget_decision.estimated_tokens <= harness.last_budget_decision.hard_limit
-    assert "[binary file:" in harness.read_bound_file("icon.png", session_id=sess.id)
+    assert "[binary file:" in str(harness.read_bound_file("payload.bin", session_id=sess.id))
 
 
 @pytest.mark.asyncio

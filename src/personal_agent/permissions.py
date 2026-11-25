@@ -433,7 +433,22 @@ def load_permission_rules(
 
 
 def _canonical_tool_label(tool_name: str) -> str:
-    return tool_name.strip().lower()
+    clean = tool_name.strip().lower()
+    if clean in {"webfetch", "web_fetch"}:
+        return "web_fetch"
+    if clean in {"websearch", "web_search"}:
+        return "web_search"
+    return clean
+
+
+def _extract_url_host(raw_url: str) -> str:
+    from urllib.parse import urlsplit
+
+    try:
+        host = urlsplit(raw_url.strip()).hostname or ""
+    except ValueError:
+        return ""
+    return host.strip().lower().rstrip(".")
 
 
 def _extract_subject(tool_name: str, args: dict[str, Any]) -> str:
@@ -444,12 +459,22 @@ def _extract_subject(tool_name: str, args: dict[str, Any]) -> str:
         return str(args.get("path", "")).strip()
     if name == "read_attached_file":
         return str(args.get("ref", "")).strip()
+    if name == "web_fetch":
+        return str(args.get("url", "")).strip()
+    if name == "web_search":
+        return str(args.get("query", "")).strip()
     return json.dumps(args, ensure_ascii=False, sort_keys=True)
 
 
 def _match_single(pattern: str, subject: str) -> bool:
     if not pattern:
         return True
+    if pattern.lower().startswith("domain:"):
+        domain_pat = pattern[7:].strip().lower().rstrip(".")
+        host = _extract_url_host(subject)
+        if not host or not domain_pat:
+            return False
+        return fnmatch.fnmatchcase(host, domain_pat)
     if pattern.endswith(":*"):
         prefix = pattern[:-2].strip()
         return subject == prefix or subject.startswith(prefix + " ") or subject.startswith(prefix + "/")
@@ -484,6 +509,9 @@ def _session_allow_key(tool_name: str, subject: str) -> str:
             return ""
         normalized = " ".join(subject.split())
         return f"bash:{normalized}" if normalized else ""
+    if name == "web_fetch":
+        host = _extract_url_host(subject)
+        return f"web_fetch:domain:{host}" if host else ""
     return f"{name}:*"
 
 
@@ -530,6 +558,12 @@ class PermissionGate:
 
         if tier in {"read-only", "session-state", "memory-write"}:
             return "allow", f"default allow ({tier})"
+        if tier == "web-search":
+            if self.mode == "strict":
+                return "ask", "strict mode requires approval for web search"
+            return "allow", "web search allowed"
+        if tier == "web-fetch":
+            return "ask", "web fetch requires domain approval"
         if tier == "workspace-write":
             if _is_protected_control_plane_path(subject):
                 return "ask", f"ask rule: protected control-plane path ({subject})"
