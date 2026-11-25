@@ -356,10 +356,10 @@ def test_m3_mcp_cross_task_reload_close_string_bool_and_permission_gate(tmp_path
         json.dumps(
             {
                 "mcpServers": {
-                    "web": {
+                    "ext": {
                         "transport": "stdio",
                         "command": "fake-mcp",
-                        "prefix": "web",
+                        "prefix": "ext",
                         "names": ["fetch"],
                         "enabled": True,
                     },
@@ -422,7 +422,7 @@ def test_m3_mcp_cross_task_reload_close_string_bool_and_permission_gate(tmp_path
 
         res_mcp = await registry.execute(rt, "/mcp")
         assert not res_mcp.is_error
-        assert "web" in res_mcp.output
+        assert "ext" in res_mcp.output
         assert "connected" in res_mcp.output
         assert "disabled" in res_mcp.output
         assert "error" in res_mcp.output
@@ -431,18 +431,18 @@ def test_m3_mcp_cross_task_reload_close_string_bool_and_permission_gate(tmp_path
         task_reload = asyncio.create_task(registry.execute(rt, "/reload"))
         res_reload = await task_reload
         assert not res_reload.is_error
-        assert closed_servers == ["web"]  # cleanly exited in same owner task!
+        assert closed_servers == ["ext"]  # cleanly exited in same owner task!
 
-        # 3. Only allowlisted 'web_fetch' is exposed; 'web_secret_admin' is filtered out
+        # 3. Only allowlisted 'ext_fetch' is exposed; 'ext_secret_admin' is filtered out
         tool_map = {t.name: t for t in rt._tools}
-        assert "web_fetch" in tool_map
-        assert "web_secret_admin" not in tool_map
-        assert getattr(tool_map["web_fetch"], "permission_tier") == "mcp"
+        assert "ext_fetch" in tool_map
+        assert "ext_secret_admin" not in tool_map
+        assert getattr(tool_map["ext_fetch"], "permission_tier") == "mcp"
 
         # 4. Plan mode denies MCP calls
         rt.set_permission_mode("plan")
         with pytest.raises(PermissionError, match="plan mode"):
-            await tool_map["web_fetch"].execute({"url": "https://example.com"}, None)
+            await tool_map["ext_fetch"].execute({"url": "https://example.com"}, None)
 
         # 5. Default mode asks for approval -> approving executes underlying MCP session
         rt.set_permission_mode("default")
@@ -453,15 +453,15 @@ def test_m3_mcp_cross_task_reload_close_string_bool_and_permission_gate(tmp_path
             return "allow_once"
 
         rt.set_approval_handler(_approve)
-        out = await tool_map["web_fetch"].execute({"url": "https://example.com"}, None)
-        assert asked == ["web_fetch"]
+        out = await tool_map["ext_fetch"].execute({"url": "https://example.com"}, None)
+        assert asked == ["ext_fetch"]
         assert fake_session.calls == [("fetch", {"url": "https://example.com"})]
         assert "mcp:fetch:https://example.com" in str(out.content[0].text)
 
         # 6. Close runtime from yet another Task D (simulating app shutdown)
         task_close = asyncio.create_task(rt.aclose())
         await task_close
-        assert closed_servers == ["web", "web"]
+        assert closed_servers == ["ext", "ext"]
 
     asyncio.run(_run())
 

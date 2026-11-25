@@ -12,10 +12,12 @@ from typing import Any
 
 from pi_python import (
     AssistantMessage,
+    ImageContent,
     Message,
     SystemMessage,
     TextContent,
     ThinkingContent,
+    ToolResult,
     ToolResultMessage,
     UserMessage,
     tool,
@@ -23,6 +25,7 @@ from pi_python import (
 
 from pi_python.estimate import estimate_message_tokens
 
+from ..documents import read_rich_document
 from ..runtime_ext import ExtensionHealth
 from ..storage.blobs import LocalBlobStore
 from ..storage.sqlite import (
@@ -67,6 +70,8 @@ def _message_text(msg: Any) -> str:
         for block in content:
             if isinstance(block, TextContent):
                 parts.append(block.text)
+            elif isinstance(block, ImageContent):
+                parts.append(f"[image:{block.mime_type}]")
             elif hasattr(block, "text") and isinstance(block.text, str):
                 parts.append(block.text)
             else:
@@ -354,9 +359,13 @@ class ContextHarness:
         ref: str,
         *,
         max_chars: int = 8000,
+        offset: int = 1,
+        limit: int = 400,
+        pages: str = "",
+        as_images: bool = False,
         session_id: str | None = None,
         task_id: str | None = None,
-    ) -> str:
+    ) -> ToolResult | str:
         sess = session_id if session_id is not None else (self.active_session_id or None)
         task = task_id if task_id is not None else (self.active_task_id or None)
         binding = self.store.get_file_binding(ref, session_id=sess, task_id=task)
@@ -369,19 +378,29 @@ class ContextHarness:
             )
         raw = self.blobs.get_bytes(binding.object_key, expected_sha256=binding.sha256)
         self.source_binding_ids.add(binding.id)
+        label = f"{binding.filename} (v{binding.version}, binding={binding.id}, artifact={binding.artifact_id})"
+        rich = read_rich_document(
+            raw,
+            filename=binding.filename,
+            label=label,
+            offset=offset,
+            limit=limit,
+            max_chars=max_chars,
+            pages=pages,
+            as_images=as_images,
+            blobs=self.blobs,
+        )
+        if rich is not None:
+            return rich
         if not _is_probable_text(raw):
             return (
-                f"# Attached File: {binding.filename} (v{binding.version}, "
-                f"binding={binding.id}, artifact={binding.artifact_id})\n"
+                f"# Attached File: {label}\n"
                 f"[binary file: {binding.mime}, {binding.size_bytes} bytes]"
             )
         content = raw.decode("utf-8", errors="replace")
         if len(content) > max_chars:
             content = content[:max_chars] + f"\n... [truncated {len(content) - max_chars} chars] ..."
-        return (
-            f"# Attached File: {binding.filename} (v{binding.version}, "
-            f"binding={binding.id}, artifact={binding.artifact_id})\n{content}"
-        )
+        return f"# Attached File: {label}\n{content}"
 
     # --- 3-Way Recall & Background Distillation ---
 
@@ -743,11 +762,22 @@ class ContextHarness:
             return "\n\n".join(blocks)
 
         @tool
-        async def read_attached_file(ref: str, max_chars: int = 8000) -> str:
-            """Read an active attached file in the current session/task by binding_id, artifact_id, or filename. Revoked files are rejected."""
+        async def read_attached_file(
+            ref: str,
+            max_chars: int = 8000,
+            pages: str = "",
+            as_images: bool = False,
+        ) -> ToolResult | str:
+            """Read an active attached file (text, image as ImageContent, Office .docx/.pptx/.xlsx, or PDF with pages/as_images) by binding_id, artifact_id, or filename. Revoked files are rejected."""
             if permission_gate is not None:
                 await permission_gate.authorize("read_attached_file", "read-only", {"ref": ref})
-            return harness.read_bound_file(ref, max_chars=max(100, min(max_chars, 32_000)))
+            return await asyncio.to_thread(
+                harness.read_bound_file,
+                ref,
+                max_chars=max(100, min(max_chars, 32_000)),
+                pages=pages,
+                as_images=as_images,
+            )
 
         @tool
         async def save_checkpoint(

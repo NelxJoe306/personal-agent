@@ -1,0 +1,341 @@
+from __future__ import annotations
+
+import base64
+import hashlib
+import io
+from pathlib import Path
+
+from pi_python import ImageContent, TextContent, ToolResult
+
+from .storage.blobs import LocalBlobStore
+
+MAX_IMAGE_BYTES = 5 * 1024 * 1024  # 5 MiB cap per image
+MAX_IMAGE_EDGE_PX = 1568  # Anthropic Vision recommended max dimension
+MAX_PDF_TEXT_PAGES_DEFAULT = 5
+MAX_PDF_IMAGE_PAGES = 4
+MAX_XLSX_ROWS_PER_SHEET = 200
+MAX_XLSX_COLS = 30
+MAX_DOC_CHARS = 32_000
+
+IMAGE_EXTENSIONS: frozenset[str] = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif"})
+OFFICE_EXTENSIONS: frozenset[str] = frozenset({".docx", ".pptx", ".xlsx"})
+PDF_EXTENSIONS: frozenset[str] = frozenset({".pdf"})
+RICH_DOCUMENT_EXTENSIONS: frozenset[str] = IMAGE_EXTENSIONS | OFFICE_EXTENSIONS | PDF_EXTENSIONS
+
+
+def detect_image_mime(raw: bytes) -> str | None:
+    """Validate image magic bytes to prevent spoofed file extensions."""
+    if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if raw.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        return "image/webp"
+    if raw.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    return None
+
+
+def _maybe_resize_image(raw: bytes, mime: str) -> tuple[bytes, str]:
+    """Downscale oversized raster images (longest edge > 1568px) to save multimodal tokens."""
+    if mime == "image/gif":
+        return raw, mime
+    try:
+        from PIL import Image
+    except ImportError:
+        return raw, mime
+    try:
+        with Image.open(io.BytesIO(raw)) as img:
+            w, h = img.size
+            if max(w, h) <= MAX_IMAGE_EDGE_PX:
+                return raw, mime
+            scale = MAX_IMAGE_EDGE_PX / float(max(w, h))
+            new_size = (max(1, int(w * scale)), max(1, int(h * scale)))
+            resized = img.resize(new_size, Image.Resampling.LANCZOS)
+            buf = io.BytesIO()
+            if mime == "image/jpeg":
+                if resized.mode not in ("RGB", "L"):
+                    resized = resized.convert("RGB")
+                resized.save(buf, format="JPEG", quality=85)
+                return buf.getvalue(), "image/jpeg"
+            resized.save(buf, format="PNG")
+            return buf.getvalue(), "image/png"
+    except Exception:
+        return raw, mime
+
+
+def build_image_tool_result(raw: bytes, *, label: str) -> ToolResult:
+    if len(raw) > MAX_IMAGE_BYTES:
+        raise ValueError(
+            f"Image '{label}' is too large ({len(raw)} bytes; max {MAX_IMAGE_BYTES} bytes)."
+        )
+    mime = detect_image_mime(raw)
+    if mime is None:
+        raise ValueError(f"File '{label}' does not have valid PNG/JPEG/WEBP/GIF image headers.")
+    optimized, out_mime = _maybe_resize_image(raw, mime)
+    b64 = base64.b64encode(optimized).decode("ascii")
+    size_kb = max(1, round(len(optimized) / 1024))
+    return ToolResult(
+        content=[
+            TextContent(f"# Image: {label} ({out_mime}, {size_kb} KB)"),
+            ImageContent(data=b64, mime_type=out_mime),
+        ]
+    )
+
+
+def parse_page_spec(pages: str, total_pages: int, *, max_pages: int) -> list[int]:
+    """Parse 1-based page specification like '1-5' or '1,3,5-6' into sorted 0-based page indices."""
+    if total_pages <= 0:
+        return []
+    clean = pages.strip()
+    if not clean:
+        end = min(total_pages, max_pages)
+        return list(range(0, end))
+    selected: list[int] = []
+    seen: set[int] = set()
+    for part in clean.split(","):
+        token = part.strip()
+        if not token:
+            continue
+        if "-" in token:
+            start_s, _, end_s = token.partition("-")
+            if not start_s.strip().isdigit() or not end_s.strip().isdigit():
+                raise ValueError(f"Invalid page range '{token}'; use formats like '1-5' or '1,3,5'.")
+            start_p, end_p = int(start_s.strip()), int(end_s.strip())
+            if start_p < 1 or end_p < start_p:
+                raise ValueError(f"Invalid page range '{token}'.")
+            for p in range(start_p, min(end_p, total_pages) + 1):
+                if p - 1 not in seen:
+                    seen.add(p - 1)
+                    selected.append(p - 1)
+        else:
+            if not token.isdigit():
+                raise ValueError(f"Invalid page number '{token}'.")
+            p = int(token)
+            if 1 <= p <= total_pages and (p - 1) not in seen:
+                seen.add(p - 1)
+                selected.append(p - 1)
+    if not selected:
+        raise ValueError(f"Page spec '{pages}' matched no pages (document has {total_pages} page(s)).")
+    if len(selected) > max_pages:
+        raise ValueError(
+            f"Requested {len(selected)} pages, exceeding single-call limit of {max_pages}. Narrow the `pages` range."
+        )
+    return selected
+
+
+def _md_table(rows: list[list[str]]) -> str:
+    if not rows:
+        return ""
+    width = max(len(r) for r in rows)
+    norm = [r + [""] * (width - len(r)) for r in rows]
+    clean_rows = [[" ".join(str(c).split()).replace("|", "\\|") for c in r] for r in norm]
+    header = "| " + " | ".join(clean_rows[0]) + " |"
+    sep = "| " + " | ".join("---" for _ in range(width)) + " |"
+    body = ["| " + " | ".join(r) + " |" for r in clean_rows[1:]]
+    return "\n".join([header, sep, *body])
+
+
+def _extract_docx_markdown(raw: bytes) -> str:
+    import docx  # type: ignore[import-untyped]
+
+    doc = docx.Document(io.BytesIO(raw))
+    blocks: list[str] = []
+    for para in doc.paragraphs:
+        text = para.text.strip()
+        if not text:
+            continue
+        style_name = (para.style.name or "").lower() if para.style else ""
+        if style_name.startswith("heading"):
+            digits = "".join(ch for ch in style_name if ch.isdigit())
+            level = max(1, min(int(digits) if digits else 2, 6))
+            blocks.append(f"{'#' * level} {text}")
+        else:
+            blocks.append(text)
+    for table in doc.tables:
+        rows = [[cell.text.strip() for cell in row.cells] for row in table.rows]
+        if rows:
+            blocks.append(_md_table(rows))
+    return "\n\n".join(blocks).strip() or "(empty Word document)"
+
+
+def _extract_pptx_markdown(raw: bytes) -> str:
+    from pptx import Presentation  # type: ignore[import-untyped]
+
+    prs = Presentation(io.BytesIO(raw))
+    slides_out: list[str] = []
+    for idx, slide in enumerate(prs.slides, start=1):
+        parts: list[str] = [f"## Slide {idx}"]
+        for shape in slide.shapes:
+            if getattr(shape, "has_text_frame", False):
+                text = "\n".join(p.text.strip() for p in shape.text_frame.paragraphs if p.text.strip())
+                if text:
+                    parts.append(text)
+            if getattr(shape, "has_table", False):
+                rows = [[cell.text.strip() for cell in row.cells] for row in shape.table.rows]
+                if rows:
+                    parts.append(_md_table(rows))
+        if getattr(slide, "has_notes_slide", False) and slide.notes_slide.notes_text_frame:
+            notes = slide.notes_slide.notes_text_frame.text.strip()
+            if notes:
+                parts.append(f"> Speaker notes: {notes}")
+        slides_out.append("\n\n".join(parts))
+    return "\n\n---\n\n".join(slides_out).strip() or "(empty PowerPoint presentation)"
+
+
+def _extract_xlsx_markdown(raw: bytes) -> str:
+    import openpyxl  # type: ignore[import-untyped]
+
+    wb = openpyxl.load_workbook(io.BytesIO(raw), read_only=True, data_only=True)
+    try:
+        sheets_out: list[str] = []
+        for sheet_name in wb.sheetnames:
+            ws = wb[sheet_name]
+            rows: list[list[str]] = []
+            truncated_rows = False
+            for r_idx, row in enumerate(ws.iter_rows(values_only=True), start=1):
+                if r_idx > MAX_XLSX_ROWS_PER_SHEET:
+                    truncated_rows = True
+                    break
+                vals = ["" if v is None else str(v) for v in row[:MAX_XLSX_COLS]]
+                if any(v.strip() for v in vals):
+                    rows.append(vals)
+            body = _md_table(rows) if rows else "(empty sheet)"
+            if truncated_rows:
+                body += f"\n\n... [truncated after {MAX_XLSX_ROWS_PER_SHEET} rows]"
+            sheets_out.append(f"## Sheet: {sheet_name}\n\n{body}")
+        return "\n\n".join(sheets_out).strip() or "(empty workbook)"
+    finally:
+        wb.close()
+
+
+def _extract_pdf_text(raw: bytes, *, pages: str) -> str:
+    from pypdf import PdfReader
+
+    reader = PdfReader(io.BytesIO(raw))
+    total = len(reader.pages)
+    if total == 0:
+        return "(empty PDF document)"
+    indices = parse_page_spec(pages, total, max_pages=20 if pages.strip() else MAX_PDF_TEXT_PAGES_DEFAULT)
+    sections: list[str] = []
+    low_text_pages: list[int] = []
+    for idx in indices:
+        txt = (reader.pages[idx].extract_text() or "").strip()
+        if len(txt) < 20:
+            low_text_pages.append(idx + 1)
+        sections.append(f"## Page {idx + 1} of {total}\n\n{txt or '(no extractable text on this page)'}")
+    footer_notes: list[str] = []
+    if not pages.strip() and total > len(indices):
+        footer_notes.append(
+            f"[Showing pages 1-{len(indices)} of {total}. Pass pages='{len(indices) + 1}-{min(total, len(indices) + 5)}' to read more.]"
+        )
+    if low_text_pages:
+        sample = ",".join(str(p) for p in low_text_pages[:4])
+        footer_notes.append(
+            f"[Page(s) {sample} have very little text (possibly scanned/diagram); call again with as_images=True and pages='{sample}' to inspect visually.]"
+        )
+    body = "\n\n".join(sections)
+    if footer_notes:
+        body += "\n\n" + "\n".join(footer_notes)
+    return body
+
+
+def _render_pdf_pages_as_images(raw: bytes, *, label: str, pages: str) -> ToolResult:
+    import pypdfium2 as pdfium  # type: ignore[import-untyped]
+
+    pdf = pdfium.PdfDocument(raw)
+    try:
+        total = len(pdf)
+        if total == 0:
+            return ToolResult(content=[TextContent(f"# PDF: {label} (0 pages)")])
+        indices = parse_page_spec(pages, total, max_pages=MAX_PDF_IMAGE_PAGES)
+        blocks: list[TextContent | ImageContent] = [
+            TextContent(
+                f"# PDF Visual Pages: {label} (pages {', '.join(str(i + 1) for i in indices)} of {total})"
+            )
+        ]
+        for idx in indices:
+            page = pdf[idx]
+            bitmap = page.render(scale=1.5)
+            pil_img = bitmap.to_pil()
+            buf = io.BytesIO()
+            pil_img.save(buf, format="PNG")
+            optimized, out_mime = _maybe_resize_image(buf.getvalue(), "image/png")
+            blocks.append(ImageContent(data=base64.b64encode(optimized).decode("ascii"), mime_type=out_mime))
+        return ToolResult(content=blocks)
+    finally:
+        pdf.close()
+
+
+def _paginate_markdown(markdown_text: str, *, label: str, offset: int = 1, limit: int = 400, max_chars: int = MAX_DOC_CHARS) -> str:
+    lines = markdown_text.splitlines()
+    if not lines:
+        return f'<untrusted_file_data name="{label}">\n(empty)\n</untrusted_file_data>'
+    start = max(1, offset)
+    end = min(len(lines), start + max(1, limit) - 1)
+    numbered = [f"{idx}: {lines[idx - 1]}" for idx in range(start, end + 1)]
+    header = f"# {label} (converted lines {start}-{end} of {len(lines)})\n"
+    content = header + "\n".join(numbered)
+    if len(content) > max_chars:
+        content = content[:max_chars] + f"\n... [truncated {len(content) - max_chars} chars] ..."
+    return f'<untrusted_file_data name="{label}">\n{content}\n</untrusted_file_data>'
+
+
+def read_rich_document(
+    raw: bytes,
+    *,
+    filename: str,
+    label: str,
+    offset: int = 1,
+    limit: int = 400,
+    max_chars: int = MAX_DOC_CHARS,
+    pages: str = "",
+    as_images: bool = False,
+    blobs: LocalBlobStore | None = None,
+) -> ToolResult | str | None:
+    """Handle images (ImageContent), Office docs (.docx/.pptx/.xlsx -> Markdown), and PDFs (text or page images).
+
+    Returns None when filename is not a recognized rich document or image extension (caller handles plain text).
+    """
+    ext = Path(filename).suffix.lower()
+    if ext not in RICH_DOCUMENT_EXTENSIONS:
+        return None
+
+    if ext in IMAGE_EXTENSIONS:
+        return build_image_tool_result(raw, label=label)
+
+    if ext in PDF_EXTENSIONS:
+        if as_images:
+            return _render_pdf_pages_as_images(raw, label=label, pages=pages)
+        extracted = _extract_pdf_text(raw, pages=pages)
+        return _paginate_markdown(extracted, label=label, offset=offset, limit=limit, max_chars=max_chars)
+
+    # Office documents: cache converted Markdown in LocalBlobStore by sha256 to avoid repeated XML parsing
+    cache_key_bytes = hashlib.sha256(f"{ext}\0".encode("utf-8") + raw).hexdigest()
+    cached_key = f"parsed/{cache_key_bytes[:2]}/{cache_key_bytes}.md"
+    markdown_text: str | None = None
+    if blobs is not None and blobs.exists(cached_key):
+        try:
+            markdown_text = blobs.get_text(cached_key)
+        except Exception:
+            markdown_text = None
+
+    if markdown_text is None:
+        if ext == ".docx":
+            markdown_text = _extract_docx_markdown(raw)
+        elif ext == ".pptx":
+            markdown_text = _extract_pptx_markdown(raw)
+        elif ext == ".xlsx":
+            markdown_text = _extract_xlsx_markdown(raw)
+        else:
+            return None
+        if blobs is not None:
+            try:
+                # Deterministic cache key via direct atomic write under blobs/parsed/
+                dest = blobs._resolve_key(cached_key)
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_text(markdown_text, encoding="utf-8")
+            except Exception:
+                pass
+
+    return _paginate_markdown(markdown_text, label=label, offset=offset, limit=limit, max_chars=max_chars)

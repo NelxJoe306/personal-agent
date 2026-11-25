@@ -15,6 +15,7 @@ from pi_python import (
     AssistantMessage,
     Event,
     Hooks,
+    ImageContent,
     Message,
     RunLimits,
     SystemMessage,
@@ -65,6 +66,7 @@ from .storage import (
     TaskCheckpointRecord,
 )
 from .tools import UndoEntry, WorkspaceUndoStack, create_coding_tools
+from .web_tools import create_web_tools
 
 ToolRole = Literal["interactive", "coding_worker", "verifier"]
 
@@ -125,6 +127,8 @@ def _estimate_messages_tokens(messages: list[Message]) -> int:
             for block in content:
                 if isinstance(block, TextContent):
                     total_chars += len(block.text)
+                elif isinstance(block, ImageContent):
+                    total_chars += 4_000
                 elif hasattr(block, "text") and isinstance(block.text, str):
                     total_chars += len(block.text)
                 else:
@@ -151,11 +155,17 @@ class AgentRuntime:
         permission_mode: PermissionMode = "default",
         mcp_connector: MCPConnector | None = None,
         trust_workspace_skills: bool = False,
+        web_transport: Any | None = None,
+        web_dns_resolver: Any | None = None,
+        tavily_api_key: str | None = None,
     ) -> None:
         self.cwd = cwd.resolve()
         self.paths = paths or AgentPaths()
         self.system_prompt = system_prompt
         self.allow_shell = allow_shell
+        self._web_transport = web_transport
+        self._web_dns_resolver = web_dns_resolver
+        self._tavily_api_key = tavily_api_key
         self.config: AppConfig = load_config(self.paths)
         self.timeouts: RuntimeTimeouts = self.config.timeouts
         self.store = SQLiteSessionStore(self.paths.database_path, workspace=self.cwd)
@@ -486,6 +496,14 @@ class AgentRuntime:
             private_dir=self.paths.home,
             permission_gate=self.permissions,
             undo_stack=self.undo_stack,
+            blobs=self.blobs,
+        )
+        web_tools = create_web_tools(
+            permission_gate=self.permissions,
+            blobs=self.blobs,
+            transport=self._web_transport,
+            dns_resolver=self._web_dns_resolver,
+            tavily_api_key=self._tavily_api_key,
         )
         if active_role == "verifier":
             readonly_coding = [t for t in coding if getattr(t, "permission_tier", "") == "read-only"]
@@ -496,6 +514,7 @@ class AgentRuntime:
             ]
             return [
                 *readonly_coding,
+                *web_tools,
                 *readonly_harness,
                 self.skills_ext.create_skill_tool(permission_gate=self.permissions),
                 self._create_plan_tool(),
@@ -504,6 +523,7 @@ class AgentRuntime:
             return [t for t in coding if self.allow_shell or t.name != "bash"]
         return [
             *(t for t in coding if self.allow_shell or t.name != "bash"),
+            *web_tools,
             *self.harness.create_harness_tools(permission_gate=self.permissions),
             self.skills_ext.create_skill_tool(permission_gate=self.permissions),
             self._create_plan_tool(),
