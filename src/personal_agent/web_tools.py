@@ -7,6 +7,7 @@ import ipaddress
 import os
 import re
 import socket
+import time
 from collections.abc import Awaitable, Callable, Iterable, Sequence
 from dataclasses import dataclass
 from html.parser import HTMLParser
@@ -278,7 +279,7 @@ def decode_web_bytes(raw: bytes, content_type: str = "") -> str:
 class _HTMLToMarkdownParser(HTMLParser):
     """Lightweight stdlib HTML -> Markdown converter that drops scripts/styles without swallowing body text."""
 
-    _SKIP_TAGS = frozenset({"script", "style", "noscript", "svg", "template", "iframe", "title"})
+    _SKIP_TAGS = frozenset({"script", "style", "noscript", "svg", "template", "title"})
     _BLOCK_TAGS = frozenset({"p", "div", "section", "article", "header", "footer", "tr", "blockquote", "pre"})
     _HEADING_LEVELS = {"h1": "#", "h2": "##", "h3": "###", "h4": "####", "h5": "#####", "h6": "######"}
 
@@ -382,9 +383,14 @@ class _HTMLToMarkdownParser(HTMLParser):
         return re.sub(r"\n{3,}", "\n\n", cleaned).strip()
 
 
+_PAIRED_IFRAME_RE = re.compile(r"<iframe\b[^>]*>.*?</iframe>", re.IGNORECASE | re.DOTALL)
+_STRAY_IFRAME_RE = re.compile(r"</?iframe\b[^>]*>", re.IGNORECASE)
+
+
 def html_to_markdown(html_text: str) -> str:
+    cleaned = _STRAY_IFRAME_RE.sub("", _PAIRED_IFRAME_RE.sub("", html_text))
     parser = _HTMLToMarkdownParser()
-    parser.feed(html_text)
+    parser.feed(cleaned)
     parser.close()
     return parser.get_markdown()
 
@@ -418,6 +424,11 @@ def create_web_tools(
 ) -> list[Any]:
     """Create SSRF-safe (DNS-pinned, no-proxy, total-timeout) web_fetch and Tavily-backed web_search tools."""
 
+    # Bounded per-session pagination cache: url -> (monotonic_ts, final_url, markdown_text, blob_artifact_id)
+    _page_cache: dict[str, tuple[float, str, str, str | None]] = {}
+    _PAGE_CACHE_TTL_SECONDS = 300.0
+    _PAGE_CACHE_MAX_ENTRIES = 16
+
     @tool
     async def web_fetch(
         url: str,
@@ -437,91 +448,106 @@ def create_web_tools(
         if permission_gate is not None:
             await permission_gate.authorize("web_fetch", "web-fetch", {"url": validated.url})
 
-        pinned_backend = _PinnedDnsBackend(inner=network_backend)
-        pinned_backend.set_pin(validated.host, validated.port, validated.ips)
-
-        active_transport: httpx.AsyncBaseTransport = (
-            transport if transport is not None else _PinnedAsyncHTTPTransport(pinned_backend)
-        )
-
-        final_url = validated.url
-        content_type = ""
-        body_bytes = bytearray()
-
-        async with asyncio.timeout(total_timeout_seconds):
-            async with httpx.AsyncClient(
-                transport=active_transport,
-                follow_redirects=False,
-                trust_env=False,
-                timeout=httpx.Timeout(WEB_TIMEOUT_SECONDS),
-                headers={
-                    "User-Agent": USER_AGENT,
-                    "Accept": "text/html,text/plain,application/json,*/*;q=0.5",
-                },
-            ) as client:
-                for hop in range(MAX_WEB_REDIRECTS + 1):
-                    async with client.stream("GET", final_url) as resp:
-                        if resp.status_code in {301, 302, 303, 307, 308}:
-                            location = resp.headers.get("location", "").strip()
-                            if not location:
-                                raise ValueError(
-                                    f"Redirect response ({resp.status_code}) missing Location header."
-                                )
-                            if hop >= MAX_WEB_REDIRECTS:
-                                raise ValueError(
-                                    f"Too many redirects (>{MAX_WEB_REDIRECTS}) while fetching {url}"
-                                )
-                            next_url = urljoin(final_url, location)
-                            prev_parts = urlsplit(final_url)
-                            next_parts = urlsplit(next_url)
-                            prev_host = (prev_parts.hostname or "").lower().rstrip(".")
-                            next_validated = await validate_public_url(
-                                next_url,
-                                dns_resolver=dns_resolver,
-                                allow_fake_ip=allow_fake_ip,
-                            )
-                            if prev_parts.scheme.lower() == "https" and next_parts.scheme.lower() == "http":
-                                raise PermissionError(
-                                    f"Refused insecure redirect downgrade from https to http: {final_url} -> {next_url}"
-                                )
-                            if permission_gate is not None and next_validated.host != prev_host:
-                                await permission_gate.authorize(
-                                    "web_fetch", "web-fetch", {"url": next_validated.url}
-                                )
-                            pinned_backend.set_pin(
-                                next_validated.host, next_validated.port, next_validated.ips
-                            )
-                            final_url = next_validated.url
-                            continue
-
-                        resp.raise_for_status()
-                        content_type = resp.headers.get("content-type", "")
-                        if not _is_supported_text_content_type(content_type):
-                            raise ValueError(
-                                f"Unsupported binary content-type '{content_type}' from {final_url}; "
-                                "web_fetch only reads text/HTML/JSON."
-                            )
-                        async for chunk in resp.aiter_bytes():
-                            body_bytes.extend(chunk)
-                            if len(body_bytes) > MAX_WEB_DOWNLOAD_BYTES:
-                                break
-                        break
-
-        decoded = decode_web_bytes(bytes(body_bytes[:MAX_WEB_DOWNLOAD_BYTES]), content_type)
-        mime = content_type.split(";", 1)[0].strip().lower()
-        text = (
-            html_to_markdown(decoded)
-            if mime in {"", "text/html", "application/xhtml+xml"}
-            else decoded.strip()
-        )
-
         cap = max(500, min(max_chars, 32_000))
         offset = max(0, start_index)
+
+        cached = _page_cache.get(validated.url) if offset > 0 else None
+        if cached is not None and (time.monotonic() - cached[0]) <= _PAGE_CACHE_TTL_SECONDS:
+            _ts, final_url, text, cached_blob_id = cached
+        else:
+            pinned_backend = _PinnedDnsBackend(inner=network_backend)
+            pinned_backend.set_pin(validated.host, validated.port, validated.ips)
+
+            active_transport: httpx.AsyncBaseTransport = (
+                transport if transport is not None else _PinnedAsyncHTTPTransport(pinned_backend)
+            )
+
+            final_url = validated.url
+            content_type = ""
+            body_bytes = bytearray()
+
+            async with asyncio.timeout(total_timeout_seconds):
+                async with httpx.AsyncClient(
+                    transport=active_transport,
+                    follow_redirects=False,
+                    trust_env=False,
+                    timeout=httpx.Timeout(WEB_TIMEOUT_SECONDS),
+                    headers={
+                        "User-Agent": USER_AGENT,
+                        "Accept": "text/html,text/plain,application/json,*/*;q=0.5",
+                    },
+                ) as client:
+                    for hop in range(MAX_WEB_REDIRECTS + 1):
+                        async with client.stream("GET", final_url) as resp:
+                            if resp.status_code in {301, 302, 303, 307, 308}:
+                                location = resp.headers.get("location", "").strip()
+                                if not location:
+                                    raise ValueError(
+                                        f"Redirect response ({resp.status_code}) missing Location header."
+                                    )
+                                if hop >= MAX_WEB_REDIRECTS:
+                                    raise ValueError(
+                                        f"Too many redirects (>{MAX_WEB_REDIRECTS}) while fetching {url}"
+                                    )
+                                next_url = urljoin(final_url, location)
+                                prev_parts = urlsplit(final_url)
+                                next_parts = urlsplit(next_url)
+                                prev_host = (prev_parts.hostname or "").lower().rstrip(".")
+                                next_validated = await validate_public_url(
+                                    next_url,
+                                    dns_resolver=dns_resolver,
+                                    allow_fake_ip=allow_fake_ip,
+                                )
+                                if prev_parts.scheme.lower() == "https" and next_parts.scheme.lower() == "http":
+                                    raise PermissionError(
+                                        f"Refused insecure redirect downgrade from https to http: {final_url} -> {next_url}"
+                                    )
+                                if permission_gate is not None and next_validated.host != prev_host:
+                                    await permission_gate.authorize(
+                                        "web_fetch", "web-fetch", {"url": next_validated.url}
+                                    )
+                                pinned_backend.set_pin(
+                                    next_validated.host, next_validated.port, next_validated.ips
+                                )
+                                final_url = next_validated.url
+                                continue
+
+                            resp.raise_for_status()
+                            content_type = resp.headers.get("content-type", "")
+                            if not _is_supported_text_content_type(content_type):
+                                raise ValueError(
+                                    f"Unsupported binary content-type '{content_type}' from {final_url}; "
+                                    "web_fetch only reads text/HTML/JSON."
+                                )
+                            async for chunk in resp.aiter_bytes():
+                                body_bytes.extend(chunk)
+                                if len(body_bytes) > MAX_WEB_DOWNLOAD_BYTES:
+                                    break
+                            break
+
+            decoded = decode_web_bytes(bytes(body_bytes[:MAX_WEB_DOWNLOAD_BYTES]), content_type)
+            mime = content_type.split(";", 1)[0].strip().lower()
+            text = (
+                html_to_markdown(decoded)
+                if mime in {"", "text/html", "application/xhtml+xml"}
+                else decoded.strip()
+            )
+            cached_blob_id = None
+            if blobs is not None and len(text) > cap:
+                stored = blobs.put_bytes(text.encode("utf-8"), namespace="web", suffix=".md")
+                cached_blob_id = stored.artifact_id
+
+            if len(_page_cache) >= _PAGE_CACHE_MAX_ENTRIES:
+                oldest_key = min(_page_cache, key=lambda k: _page_cache[k][0])
+                _page_cache.pop(oldest_key, None)
+            _page_cache[validated.url] = (time.monotonic(), final_url, text, cached_blob_id)
+
         total_len = len(text)
-        blob_note = ""
-        if blobs is not None and total_len > cap:
-            stored = blobs.put_bytes(text.encode("utf-8"), namespace="web", suffix=".md")
-            blob_note = f"\n[Full page cached in BlobStore: {stored.artifact_id} ({total_len} chars)]"
+        blob_note = (
+            f"\n[Full page cached in BlobStore: {cached_blob_id} ({total_len} chars)]"
+            if cached_blob_id and total_len > cap
+            else ""
+        )
 
         sliced = text[offset : offset + cap]
         more_note = ""
@@ -557,6 +583,7 @@ def create_web_tools(
             )
 
         client_kwargs: dict[str, Any] = {
+            "trust_env": False,
             "timeout": httpx.Timeout(WEB_TIMEOUT_SECONDS),
             "headers": {"User-Agent": USER_AGENT},
         }

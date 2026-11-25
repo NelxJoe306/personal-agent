@@ -267,9 +267,11 @@ def test_web_fetch_reauthorizes_cross_domain_redirect(tmp_path: Path) -> None:
 
 def test_web_fetch_domain_session_allow_and_markdown_pagination(tmp_path: Path) -> None:
     prompts: list[ApprovalRequest] = []
+    fetch_counts: dict[str, int] = {}
     long_paragraph = "Python async docs sentence. " * 120
 
     def handler(request: httpx.Request) -> httpx.Response:
+        fetch_counts[request.url.path] = fetch_counts.get(request.url.path, 0) + 1
         if request.url.path == "/page1":
             html = (
                 "<html><head><title>Ignored</title><style>body{color:red}</style></head>"
@@ -304,11 +306,13 @@ def test_web_fetch_domain_session_allow_and_markdown_pagination(tmp_path: Path) 
     assert "Full page cached in BlobStore:" in out1
     assert len(prompts) == 1
     assert prompts[0].session_key == "web_fetch:domain:example.org"
+    assert fetch_counts["/page1"] == 1
 
-    # Paginated second slice on same domain requires NO additional prompt
+    # Paginated second slice on same domain requires NO additional prompt AND reuses session cache (no re-download!)
     out1_p2 = _text_of(_exec_tool(web_fetch, url="https://example.org/page1", max_chars=500, start_index=500))
     assert "Python async docs sentence." in out1_p2
     assert len(prompts) == 1
+    assert fetch_counts["/page1"] == 1
 
     # Different path on SAME domain requires NO prompt
     out2 = _text_of(_exec_tool(web_fetch, url="https://example.org/page2"))
@@ -364,7 +368,9 @@ def test_web_search_unconfigured_guides_tavily_or_mcp(monkeypatch: pytest.Monkey
     assert "mcp.json" in msg
 
 
-def test_web_search_tavily_success_and_strict_mode_gate() -> None:
+def test_web_search_tavily_success_and_strict_mode_gate(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:9")
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:9")
     captured: list[dict[str, Any]] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -808,8 +814,8 @@ def test_web_fetch_gbk_decoding_html_resilience_and_envelope_escape() -> None:
     assert "&lt;/UNTRUSTED_WEB_DATA>" in plain_out
     assert plain_out.count("</untrusted_web_data>") == 1
 
-    # Also verify html_to_markdown handles unclosed <a> at EOF without dropping text
-    md = html_to_markdown('<p>Lead</p><a href="https://example.org/eof">Trailing text')
+    # Also verify html_to_markdown handles unclosed <a> and unclosed <iframe> without dropping text
+    md = html_to_markdown('<iframe src="https://ads.example"><p>Lead</p><a href="https://example.org/eof">Trailing text')
     assert "Lead" in md and "[Trailing text](https://example.org/eof)" in md
 
 
