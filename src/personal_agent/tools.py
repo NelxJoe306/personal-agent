@@ -22,7 +22,11 @@ from uuid import uuid4
 
 from pi_python import ToolResult, tool
 
-from .documents import RICH_DOCUMENT_EXTENSIONS, read_rich_document
+from .documents import (
+    RICH_DOCUMENT_EXTENSIONS,
+    check_rich_document_size,
+    read_rich_document,
+)
 from .permissions import PermissionGate, is_sensitive_workspace_path
 from .storage.blobs import LocalBlobStore
 from .workspace_search import iter_workspace_files
@@ -359,6 +363,7 @@ def create_coding_tools(
             )
             return "\n".join(entries) if entries else "(empty directory)"
         if target.suffix.lower() in RICH_DOCUMENT_EXTENSIONS:
+            check_rich_document_size(target.stat().st_size, filename=target.name, label=rel_posix)
             raw = await asyncio.to_thread(target.read_bytes)
             rich = await asyncio.to_thread(
                 read_rich_document,

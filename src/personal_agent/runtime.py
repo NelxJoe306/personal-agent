@@ -70,6 +70,25 @@ from .web_tools import create_web_tools
 
 ToolRole = Literal["interactive", "coding_worker", "verifier"]
 
+BUILTIN_TOOL_NAMES: frozenset[str] = frozenset(
+    {
+        "read",
+        "glob",
+        "grep",
+        "write",
+        "edit",
+        "bash",
+        "web_search",
+        "web_fetch",
+        "search_ledger",
+        "fetch_messages",
+        "read_attached_file",
+        "save_checkpoint",
+        "read_skill",
+        "update_plan",
+    }
+)
+
 logger = logging.getLogger(__name__)
 
 DEFAULT_SYSTEM_PROMPT = (
@@ -198,7 +217,7 @@ class AgentRuntime:
         builtin_tools = self._assemble_builtin_tools()
         self.mcp_ext = MCPManagerExtension(
             config_path=self.paths.mcp_config_path,
-            reserved_tool_names={"bash", *(tool.name for tool in builtin_tools)},
+            reserved_tool_names=BUILTIN_TOOL_NAMES | {tool.name for tool in builtin_tools},
             permission_gate=self.permissions,
             connector=mcp_connector,
         )
@@ -534,7 +553,14 @@ class AgentRuntime:
         builtin = self._assemble_builtin_tools(role=active_role)
         if active_role in {"verifier", "coding_worker"}:
             return builtin
-        return [*builtin, *self.mcp_ext.tools]
+        builtin_names = {t.name for t in builtin}
+        mcp_tools: list[Any] = []
+        for tool_obj in self.mcp_ext.tools:
+            if tool_obj.name in builtin_names:
+                logger.warning("Skipping MCP tool '%s': collides with builtin tool", tool_obj.name)
+                continue
+            mcp_tools.append(tool_obj)
+        return [*builtin, *mcp_tools]
 
     def _rebuild_agent_tools(self) -> None:
         self._tools = self._assemble_tools()

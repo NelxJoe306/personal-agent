@@ -3,16 +3,28 @@ from __future__ import annotations
 import base64
 import hashlib
 import io
+import math
+import zipfile
 from pathlib import Path
 
 from pi_python import ImageContent, TextContent, ToolResult
 
 from .storage.blobs import LocalBlobStore
+from .web_tools import wrap_untrusted_envelope
 
 MAX_IMAGE_BYTES = 5 * 1024 * 1024  # 5 MiB cap per image
+MAX_OFFICE_BYTES = 15 * 1024 * 1024  # 15 MiB cap for .docx/.pptx/.xlsx
+MAX_PDF_BYTES = 20 * 1024 * 1024  # 20 MiB cap for .pdf
+MAX_ZIP_ENTRIES = 2_000
+MAX_ZIP_SINGLE_ENTRY_BYTES = 25 * 1024 * 1024  # 25 MiB per zip entry
+MAX_ZIP_UNCOMPRESSED_BYTES = 50 * 1024 * 1024  # 50 MiB total uncompressed XML
+MAX_ZIP_COMPRESSION_RATIO = 100.0  # Reject extreme expansion ratios on >1 MiB entries
+
 MAX_IMAGE_EDGE_PX = 1568  # Anthropic Vision recommended max dimension
 MAX_PDF_TEXT_PAGES_DEFAULT = 5
 MAX_PDF_IMAGE_PAGES = 4
+MAX_PDF_PAGE_PIXELS = 4_000_000  # ~16 MiB RGBA max per rendered PDF page
+MAX_PDF_TOTAL_PIXELS = 12_000_000  # ~48 MiB RGBA max across all pages in one call
 MAX_XLSX_ROWS_PER_SHEET = 200
 MAX_XLSX_COLS = 30
 MAX_DOC_CHARS = 32_000
@@ -21,6 +33,58 @@ IMAGE_EXTENSIONS: frozenset[str] = frozenset({".png", ".jpg", ".jpeg", ".webp", 
 OFFICE_EXTENSIONS: frozenset[str] = frozenset({".docx", ".pptx", ".xlsx"})
 PDF_EXTENSIONS: frozenset[str] = frozenset({".pdf"})
 RICH_DOCUMENT_EXTENSIONS: frozenset[str] = IMAGE_EXTENSIONS | OFFICE_EXTENSIONS | PDF_EXTENSIONS
+
+
+def max_bytes_for_extension(ext: str) -> int | None:
+    lower = ext.lower()
+    if lower in IMAGE_EXTENSIONS:
+        return MAX_IMAGE_BYTES
+    if lower in OFFICE_EXTENSIONS:
+        return MAX_OFFICE_BYTES
+    if lower in PDF_EXTENSIONS:
+        return MAX_PDF_BYTES
+    return None
+
+
+def check_rich_document_size(size_bytes: int, *, filename: str, label: str) -> None:
+    limit = max_bytes_for_extension(Path(filename).suffix)
+    if limit is not None and size_bytes > limit:
+        raise ValueError(
+            f"Document '{label}' is too large ({size_bytes} bytes; max {limit} bytes)."
+        )
+
+
+def _validate_office_zip(raw: bytes, *, label: str) -> None:
+    """Inspect Office OOXML archive metadata before parsing to block ZIP bombs."""
+    try:
+        with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+            infos = zf.infolist()
+            if len(infos) > MAX_ZIP_ENTRIES:
+                raise ValueError(
+                    f"Office archive '{label}' has too many ZIP entries ({len(infos)} > {MAX_ZIP_ENTRIES})."
+                )
+            total_uncompressed = 0
+            for info in infos:
+                if info.file_size > MAX_ZIP_SINGLE_ENTRY_BYTES:
+                    raise ValueError(
+                        f"Office archive '{label}' entry '{info.filename}' uncompressed size "
+                        f"({info.file_size} bytes) exceeds limit ({MAX_ZIP_SINGLE_ENTRY_BYTES} bytes)."
+                    )
+                if info.file_size > 1024 * 1024 and info.compress_size > 0:
+                    ratio = info.file_size / float(info.compress_size)
+                    if ratio > MAX_ZIP_COMPRESSION_RATIO:
+                        raise ValueError(
+                            f"Office archive '{label}' rejected as suspected ZIP bomb "
+                            f"(entry '{info.filename}' expansion ratio {ratio:.1f}x > {MAX_ZIP_COMPRESSION_RATIO:.0f}x)."
+                        )
+                total_uncompressed += info.file_size
+                if total_uncompressed > MAX_ZIP_UNCOMPRESSED_BYTES:
+                    raise ValueError(
+                        f"Office archive '{label}' total uncompressed size exceeds limit "
+                        f"({MAX_ZIP_UNCOMPRESSED_BYTES} bytes)."
+                    )
+    except zipfile.BadZipFile as exc:
+        raise ValueError(f"Office document '{label}' is not a valid ZIP/OOXML archive.") from exc
 
 
 def detect_image_mime(raw: bytes) -> str | None:
@@ -240,6 +304,28 @@ def _extract_pdf_text(raw: bytes, *, pages: str) -> str:
     return body
 
 
+def compute_safe_pdf_render_scale(
+    width_pt: float,
+    height_pt: float,
+    *,
+    max_edge_px: int = MAX_IMAGE_EDGE_PX,
+    max_page_pixels: int = MAX_PDF_PAGE_PIXELS,
+    default_scale: float = 1.5,
+) -> tuple[float, int, int]:
+    """Compute a memory-safe pypdfium2 render scale bounded by longest edge and total pixel count."""
+    if not (math.isfinite(width_pt) and math.isfinite(height_pt)) or width_pt <= 0 or height_pt <= 0:
+        raise ValueError(f"Invalid PDF page dimensions: {width_pt}x{height_pt} pt.")
+    longest = max(width_pt, height_pt)
+    scale = min(default_scale, max_edge_px / float(longest))
+    est_w = max(1, math.ceil(width_pt * scale))
+    est_h = max(1, math.ceil(height_pt * scale))
+    if est_w * est_h > max_page_pixels:
+        scale *= math.sqrt(max_page_pixels / float(est_w * est_h))
+        est_w = max(1, math.ceil(width_pt * scale))
+        est_h = max(1, math.ceil(height_pt * scale))
+    return scale, est_w, est_h
+
+
 def _render_pdf_pages_as_images(raw: bytes, *, label: str, pages: str) -> ToolResult:
     import pypdfium2 as pdfium  # type: ignore[import-untyped]
 
@@ -254,12 +340,28 @@ def _render_pdf_pages_as_images(raw: bytes, *, label: str, pages: str) -> ToolRe
                 f"# PDF Visual Pages: {label} (pages {', '.join(str(i + 1) for i in indices)} of {total})"
             )
         ]
+        total_pixels = 0
         for idx in indices:
             page = pdf[idx]
-            bitmap = page.render(scale=1.5)
-            pil_img = bitmap.to_pil()
-            buf = io.BytesIO()
-            pil_img.save(buf, format="PNG")
+            try:
+                w_pt, h_pt = page.get_size()
+                scale, est_w, est_h = compute_safe_pdf_render_scale(w_pt, h_pt)
+                page_pixels = est_w * est_h
+                if page_pixels > MAX_PDF_PAGE_PIXELS or (total_pixels + page_pixels) > MAX_PDF_TOTAL_PIXELS:
+                    raise ValueError(
+                        f"PDF '{label}' page {idx + 1} exceeds safe rendering pixel budget "
+                        f"({est_w}x{est_h} px)."
+                    )
+                total_pixels += page_pixels
+                bitmap = page.render(scale=scale)
+                try:
+                    pil_img = bitmap.to_pil()
+                    buf = io.BytesIO()
+                    pil_img.save(buf, format="PNG")
+                finally:
+                    bitmap.close()
+            finally:
+                page.close()
             optimized, out_mime = _maybe_resize_image(buf.getvalue(), "image/png")
             blocks.append(ImageContent(data=base64.b64encode(optimized).decode("ascii"), mime_type=out_mime))
         return ToolResult(content=blocks)
@@ -267,10 +369,17 @@ def _render_pdf_pages_as_images(raw: bytes, *, label: str, pages: str) -> ToolRe
         pdf.close()
 
 
-def _paginate_markdown(markdown_text: str, *, label: str, offset: int = 1, limit: int = 400, max_chars: int = MAX_DOC_CHARS) -> str:
+def _paginate_markdown(
+    markdown_text: str,
+    *,
+    label: str,
+    offset: int = 1,
+    limit: int = 400,
+    max_chars: int = MAX_DOC_CHARS,
+) -> str:
     lines = markdown_text.splitlines()
     if not lines:
-        return f'<untrusted_file_data name="{label}">\n(empty)\n</untrusted_file_data>'
+        return wrap_untrusted_envelope("untrusted_file_data", "(empty)", name=label)
     start = max(1, offset)
     end = min(len(lines), start + max(1, limit) - 1)
     numbered = [f"{idx}: {lines[idx - 1]}" for idx in range(start, end + 1)]
@@ -278,7 +387,7 @@ def _paginate_markdown(markdown_text: str, *, label: str, offset: int = 1, limit
     content = header + "\n".join(numbered)
     if len(content) > max_chars:
         content = content[:max_chars] + f"\n... [truncated {len(content) - max_chars} chars] ..."
-    return f'<untrusted_file_data name="{label}">\n{content}\n</untrusted_file_data>'
+    return wrap_untrusted_envelope("untrusted_file_data", content, name=label)
 
 
 def read_rich_document(
@@ -301,6 +410,8 @@ def read_rich_document(
     if ext not in RICH_DOCUMENT_EXTENSIONS:
         return None
 
+    check_rich_document_size(len(raw), filename=filename, label=label)
+
     if ext in IMAGE_EXTENSIONS:
         return build_image_tool_result(raw, label=label)
 
@@ -310,7 +421,10 @@ def read_rich_document(
         extracted = _extract_pdf_text(raw, pages=pages)
         return _paginate_markdown(extracted, label=label, offset=offset, limit=limit, max_chars=max_chars)
 
-    # Office documents: cache converted Markdown in LocalBlobStore by sha256 to avoid repeated XML parsing
+    # Office documents: pre-validate OOXML ZIP structure against ZIP bombs before XML parsing
+    _validate_office_zip(raw, label=label)
+
+    # Cache converted Markdown in LocalBlobStore by sha256 to avoid repeated XML parsing
     cache_key_bytes = hashlib.sha256(f"{ext}\0".encode("utf-8") + raw).hexdigest()
     cached_key = f"parsed/{cache_key_bytes[:2]}/{cache_key_bytes}.md"
     markdown_text: str | None = None
@@ -331,7 +445,6 @@ def read_rich_document(
             return None
         if blobs is not None:
             try:
-                # Deterministic cache key via direct atomic write under blobs/parsed/
                 dest = blobs._resolve_key(cached_key)
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 dest.write_text(markdown_text, encoding="utf-8")
