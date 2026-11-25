@@ -10,6 +10,7 @@ from pi_python import AssistantMessage, TextContent
 from .extensions.skills import SkillCommandError
 from .paths import AgentPaths
 from .runtime import AgentRuntime
+from .sandbox import SandboxMode, validate_sandbox_mode
 from .tui import PersonalAgentApp
 
 app = typer.Typer(
@@ -19,7 +20,15 @@ app = typer.Typer(
 )
 
 
-async def _run_print(prompt_text: str, cwd: Path, session_id: str | None, *, allow_shell: bool = False) -> int:
+async def _run_print(
+    prompt_text: str,
+    cwd: Path,
+    session_id: str | None,
+    *,
+    allow_shell: bool = False,
+    sandbox_mode: SandboxMode = "host",
+    docker_image: str | None = None,
+) -> int:
     try:
         runtime = AgentRuntime(
             cwd=cwd,
@@ -27,8 +36,10 @@ async def _run_print(prompt_text: str, cwd: Path, session_id: str | None, *, all
             session_id=session_id,
             require_existing_session=session_id is not None,
             allow_shell=allow_shell,
+            sandbox_mode=sandbox_mode,
+            docker_image=docker_image,
         )
-    except KeyError as exc:
+    except (KeyError, ValueError) as exc:
         typer.echo(f"错误：{exc}", err=True)
         return 1
     try:
@@ -68,10 +79,32 @@ def main(
         bool,
         typer.Option("--allow-shell", help="Allow model-requested shell commands with your local user permissions."),
     ] = False,
+    sandbox: Annotated[
+        str,
+        typer.Option("--sandbox", help="Shell execution sandbox: 'host' (default) or 'docker' (networkless container)."),
+    ] = "host",
+    docker_image: Annotated[
+        str | None,
+        typer.Option("--docker-image", help="Docker image used when --sandbox docker is enabled."),
+    ] = None,
 ) -> None:
+    try:
+        sandbox_mode = validate_sandbox_mode(sandbox)
+    except ValueError as exc:
+        typer.echo(f"错误：{exc}", err=True)
+        raise typer.Exit(code=2)
     workspace = (cwd or Path.cwd()).resolve()
     if prompt is not None:
-        code = asyncio.run(_run_print(prompt, workspace, resume, allow_shell=allow_shell))
+        code = asyncio.run(
+            _run_print(
+                prompt,
+                workspace,
+                resume,
+                allow_shell=allow_shell,
+                sandbox_mode=sandbox_mode,
+                docker_image=docker_image,
+            )
+        )
         raise typer.Exit(code=code)
     try:
         # Interactive TUI registers bash by default and gates every non-readonly command via [Y]/[A]/[N] approval
@@ -81,8 +114,10 @@ def main(
             session_id=resume,
             require_existing_session=resume is not None,
             allow_shell=True,
+            sandbox_mode=sandbox_mode,
+            docker_image=docker_image,
         )
-    except KeyError as exc:
+    except (KeyError, ValueError) as exc:
         typer.echo(f"错误：{exc}", err=True)
         raise typer.Exit(code=1)
     PersonalAgentApp(runtime).run()

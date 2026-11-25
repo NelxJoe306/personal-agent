@@ -54,6 +54,14 @@ from .permissions import (
 )
 from .provider_router import FailoverProvider
 from .runtime_ext import BoundedWorkQueue, ExtensionRegistry, QueueFullError, RuntimeTimeouts
+from .sandbox import (
+    DEFAULT_DOCKER_IMAGE,
+    DockerSandboxConfig,
+    DockerSandboxRunner,
+    SandboxMode,
+    ShellRunner,
+    validate_sandbox_mode,
+)
 from .storage import (
     CheckpointItem,
     FileBindingRecord,
@@ -177,6 +185,9 @@ class AgentRuntime:
         web_transport: Any | None = None,
         web_dns_resolver: Any | None = None,
         tavily_api_key: str | None = None,
+        sandbox_mode: SandboxMode = "host",
+        docker_image: str | None = None,
+        shell_runner: ShellRunner | None = None,
     ) -> None:
         self.cwd = cwd.resolve()
         self.paths = paths or AgentPaths()
@@ -185,6 +196,15 @@ class AgentRuntime:
         self._web_transport = web_transport
         self._web_dns_resolver = web_dns_resolver
         self._tavily_api_key = tavily_api_key
+        self.sandbox_mode: SandboxMode = (
+            shell_runner.mode if shell_runner is not None else validate_sandbox_mode(sandbox_mode)
+        )
+        self.shell_runner: ShellRunner | None = shell_runner
+        if self.shell_runner is None and self.sandbox_mode == "docker":
+            self.shell_runner = DockerSandboxRunner(
+                DockerSandboxConfig(image=docker_image or DEFAULT_DOCKER_IMAGE),
+                private_dir=self.paths.home,
+            )
         self.config: AppConfig = load_config(self.paths)
         self.timeouts: RuntimeTimeouts = self.config.timeouts
         self.store = SQLiteSessionStore(self.paths.database_path, workspace=self.cwd)
@@ -481,7 +501,8 @@ class AgentRuntime:
             f"- Configured Model: {configured}\n"
             f"- Active Model (API): {active_display}\n"
             f"- Thinking Level: {self._thinking_level}\n"
-            f"- Permission Mode: {self.permissions.mode}\n\n"
+            f"- Permission Mode: {self.permissions.mode}\n"
+            f"- Shell Sandbox: {self.sandbox_mode}\n\n"
             f"Available Tools & Permission Tiers:\n"
             f"{tools_block}{skills_section}\n\n"
             f"Security & Memory Rules:\n"
@@ -516,6 +537,7 @@ class AgentRuntime:
             permission_gate=self.permissions,
             undo_stack=self.undo_stack,
             blobs=self.blobs,
+            shell_runner=self.shell_runner,
         )
         web_tools = create_web_tools(
             permission_gate=self.permissions,
@@ -1256,6 +1278,7 @@ class AgentRuntime:
             lock_error = f"{type(exc).__name__}: {exc}"
         return {
             "recovery_notice": self.config.recovery_notice,
+            "sandbox_mode": self.sandbox_mode,
             "timeouts": self.timeouts,
             "provider_health": provider_health,
             "skipped_fallbacks": skipped_fallbacks,

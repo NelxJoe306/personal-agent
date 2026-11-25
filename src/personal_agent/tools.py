@@ -28,6 +28,7 @@ from .documents import (
     read_rich_document,
 )
 from .permissions import PermissionGate, is_sensitive_workspace_path
+from .sandbox import ShellRunner
 from .storage.blobs import LocalBlobStore
 from .workspace_search import iter_workspace_files
 
@@ -328,6 +329,7 @@ def create_coding_tools(
     permission_gate: PermissionGate | None = None,
     undo_stack: WorkspaceUndoStack | None = None,
     blobs: LocalBlobStore | None = None,
+    shell_runner: ShellRunner | None = None,
 ) -> list[Any]:
     workspace = cwd.resolve()
     private = private_dir.resolve() if private_dir is not None else None
@@ -470,9 +472,19 @@ def create_coding_tools(
 
     @tool
     async def bash(command: str, timeout_seconds: int = 60) -> str:
-        """Run a shell command in the workspace root (scrubbed env, Job Object/process-group cleanup, governed by PermissionGate)."""
+        """Run a shell command in the workspace root (scrubbed env, Job Object/process-group or optional Docker sandbox, governed by PermissionGate)."""
         if permission_gate is not None:
             await permission_gate.authorize("bash", "shell-exec", {"command": command})
+        if shell_runner is not None:
+            res = await shell_runner.run(
+                command,
+                workspace=workspace,
+                timeout_seconds=max(1, timeout_seconds),
+            )
+            if res.timed_out:
+                return f"exit_code=timeout ({timeout_seconds}s)"
+            body = _truncate(res.output, MAX_BASH_CHARS, tail=True) if res.output else "(no output)"
+            return f"exit_code={res.exit_code}\n{body}"
         options = {
             "cwd": str(workspace),
             "env": scrub_subprocess_env(),

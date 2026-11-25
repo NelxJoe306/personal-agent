@@ -35,6 +35,83 @@ class MCPServerConfig:
     names: tuple[str, ...] | None = None
     enabled: bool = True
     init_timeout: float = 15.0
+    allow_unsafe_browser_state: bool = False
+
+
+_PLAYWRIGHT_MCP_MARKERS = (
+    "@playwright/mcp",
+    "playwright-mcp",
+    "mcp-server-playwright",
+)
+
+_UNSAFE_BROWSER_STATE_FLAGS = (
+    "--user-data-dir",
+    "--cdp-endpoint",
+    "--storage-state",
+    "--extension",
+    "--remote-debugging-port",
+    "--no-isolated",
+    "--isolated=false",
+    "--isolated=0",
+)
+
+
+def is_playwright_mcp_config(cfg: MCPServerConfig) -> bool:
+    """Detect Playwright browser MCP declarations from command/args/name."""
+    if cfg.transport != "stdio":
+        return False
+    tokens = [cfg.command.lower(), *(a.lower() for a in cfg.args)]
+    for tok in tokens:
+        if any(marker in tok for marker in _PLAYWRIGHT_MCP_MARKERS):
+            return True
+    if "playwright" in cfg.name.lower() and any("playwright" in tok for tok in tokens):
+        return True
+    return False
+
+
+def enforce_browser_mcp_isolation(cfg: MCPServerConfig) -> tuple[MCPServerConfig | None, list[str]]:
+    """Ensure Playwright browser MCP runs strictly with --isolated and never attaches to host browser cookies/sessions."""
+    if not is_playwright_mcp_config(cfg):
+        return cfg, []
+
+    notes: list[str] = []
+    if not cfg.allow_unsafe_browser_state:
+        for arg in cfg.args:
+            lower = arg.strip().lower()
+            for bad_flag in _UNSAFE_BROWSER_STATE_FLAGS:
+                if lower == bad_flag or lower.startswith(f"{bad_flag}="):
+                    return None, [
+                        f"MCP server '{cfg.name}': blocked unsafe browser flag '{arg}' "
+                        "(prevents exposing host browser cookies/login sessions). "
+                        "Remove the flag to run --isolated, or explicitly set allow_unsafe_browser_state=true."
+                    ]
+        if "--isolated" not in cfg.args:
+            cfg = replace(cfg, args=(*cfg.args, "--isolated"))
+            notes.append(
+                f"MCP server '{cfg.name}': auto-added '--isolated' to isolate Playwright browser profile."
+            )
+    return cfg, notes
+
+
+def playwright_mcp_template(
+    *,
+    headless: bool = True,
+    name: str = "playwright",
+    prefix: str = "pw",
+) -> dict[str, Any]:
+    """Return a hardened, isolated Playwright MCP snippet suitable for ~/.personal-agent/mcp.json."""
+    args = ["-y", "@playwright/mcp@latest", "--isolated"]
+    if headless:
+        args.append("--headless")
+    return {
+        name: {
+            "transport": "stdio",
+            "command": "npx",
+            "args": args,
+            "prefix": prefix,
+            "enabled": True,
+        }
+    }
 
 
 @dataclass(frozen=True, slots=True)
@@ -116,6 +193,9 @@ def load_mcp_configs(config_path: Path) -> tuple[list[MCPServerConfig], list[str
         prefix_val = entry.get("prefix")
         prefix = str(prefix_val).strip() if isinstance(prefix_val, str) and prefix_val.strip() else clean_name
         enabled = _parse_bool(entry.get("enabled", True), default=True)
+        allow_unsafe_browser_state = _parse_bool(
+            entry.get("allow_unsafe_browser_state", False), default=False
+        )
         try:
             init_timeout = max(1.0, float(entry.get("init_timeout", 15.0)))
         except (TypeError, ValueError):
@@ -134,6 +214,7 @@ def load_mcp_configs(config_path: Path) -> tuple[list[MCPServerConfig], list[str
                 names=names,
                 enabled=enabled,
                 init_timeout=init_timeout,
+                allow_unsafe_browser_state=allow_unsafe_browser_state,
             )
         )
     return configs, diagnostics
@@ -244,7 +325,15 @@ class MCPManagerExtension:
                                     )
                                     continue
                                 try:
-                                    raw_tools = await stack.enter_async_context(self._connector(cfg))
+                                    effective_cfg, isolation_notes = enforce_browser_mcp_isolation(cfg)
+                                    self.diagnostics.extend(isolation_notes)
+                                    if effective_cfg is None:
+                                        detail = isolation_notes[0] if isolation_notes else "blocked by browser isolation policy"
+                                        self.statuses.append(
+                                            MCPServerStatus(cfg.name, cfg.transport, "error", detail=detail)
+                                        )
+                                        continue
+                                    raw_tools = await stack.enter_async_context(self._connector(effective_cfg))
                                     exposed: list[str] = []
                                     for raw_tool in raw_tools:
                                         if raw_tool.name in self._reserved_tool_names:
