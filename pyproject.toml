@@ -12,6 +12,7 @@ dependencies = [
     "openpyxl>=3.1",
     "pi-python-core[mcp]",
     "pillow>=10.0",
+    "pydantic>=2.8",
     "pypdf>=5.0",
     "pypdfium2>=4.30",
     "python-docx>=1.1",
