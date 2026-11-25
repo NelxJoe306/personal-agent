@@ -95,6 +95,9 @@ def main(
         raise typer.Exit(code=2)
     workspace = (cwd or Path.cwd()).resolve()
     if prompt is not None:
+        if sandbox_mode == "docker" and not allow_shell:
+            typer.echo("错误：--print 模式下使用 --sandbox docker 时必须同时传入 --allow-shell。", err=True)
+            raise typer.Exit(code=2)
         code = asyncio.run(
             _run_print(
                 prompt,

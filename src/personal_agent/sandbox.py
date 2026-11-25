@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import re
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
@@ -10,7 +11,7 @@ from uuid import uuid4
 
 SandboxMode = Literal["host", "docker"]
 
-DEFAULT_DOCKER_IMAGE = "python:3.12-slim"
+DEFAULT_DOCKER_IMAGE = "python:3.12.10-slim"
 MAX_DOCKER_RAW_BYTES = 2 * 1024 * 1024  # 2 MiB stdout/stderr read cap to prevent host OOM
 DOCKER_CLEANUP_TIMEOUT_SECONDS = 5.0
 
@@ -20,6 +21,52 @@ _VALID_CPU_RE = re.compile(r"^(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)$")
 _VALID_USER_RE = re.compile(r"^[A-Za-z0-9_.-]+(?::[A-Za-z0-9_.-]+)?$")
 _VALID_BIN_RE = re.compile(r"^[A-Za-z0-9_./\\:-]+$")
 
+# Workspace control-plane paths mounted read-only over the rw /workspace bind mount
+# so sandboxed commands cannot plant git hooks, IDE tasks, workflows, or agent config.
+_CONTROL_PLANE_RO_SUBPATHS: tuple[str, ...] = (
+    ".git/hooks",
+    ".git/config",
+    ".vscode",
+    ".idea",
+    ".github/workflows",
+    ".personal-agent",
+    ".mcp.json",
+    "mcp.json",
+    "skills",
+    "prompts",
+)
+
+_POSIX_SENSITIVE_TOP_DIRS: frozenset[str] = frozenset(
+    {
+        "etc",
+        "root",
+        "usr",
+        "bin",
+        "sbin",
+        "lib",
+        "lib64",
+        "boot",
+        "dev",
+        "proc",
+        "sys",
+        "opt",
+        "system",
+        "library",
+    }
+)
+_POSIX_SENSITIVE_VAR_SUBDIRS: frozenset[str] = frozenset(
+    {"run", "lib", "log", "spool", "db", "backups", "cache"}
+)
+_WINDOWS_SENSITIVE_TOP_DIRS: frozenset[str] = frozenset(
+    {
+        "windows",
+        "program files",
+        "program files (x86)",
+        "programdata",
+        "system volume information",
+    }
+)
+
 
 def validate_sandbox_mode(raw: str) -> SandboxMode:
     norm = raw.strip().lower()
@@ -28,6 +75,23 @@ def validate_sandbox_mode(raw: str) -> SandboxMode:
     if norm == "docker":
         return "docker"
     raise ValueError(f"Unsupported sandbox mode '{raw}'; expected 'host' or 'docker'.")
+
+
+def default_docker_user() -> str:
+    """Use the current non-root host UID:GID on POSIX so bind-mounted workspace stays writable; fallback to 65534:65534."""
+    getuid = getattr(os, "getuid", None)
+    getgid = getattr(os, "getgid", None)
+    if callable(getuid) and callable(getgid):
+        uid = int(getuid())
+        gid = int(getgid())
+        if uid != 0:
+            return f"{uid}:{gid}"
+    return "65534:65534"
+
+
+def _is_root_user_spec(user: str) -> bool:
+    head = user.split(":", 1)[0].strip().lower()
+    return head in {"0", "root"}
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,7 +126,9 @@ class DockerSandboxConfig:
     pids_limit: int = 128
     network_mode: Literal["none"] = "none"
     read_only_root: bool = True
-    user: str = "65534:65534"
+    read_only_workspace: bool = False
+    pull_policy: Literal["never", "missing"] = "never"
+    user: str | None = None
     docker_bin: str = "docker"
 
     def __post_init__(self) -> None:
@@ -76,16 +142,53 @@ class DockerSandboxConfig:
             raise ValueError(f"Invalid Docker pids_limit ({self.pids_limit}); must be between 8 and 4096.")
         if self.network_mode != "none":
             raise ValueError("DockerSandboxConfig only permits network_mode='none'.")
-        if not _VALID_USER_RE.fullmatch(self.user) or self.user.startswith("-"):
-            raise ValueError(f"Invalid Docker user specification: {self.user!r}")
+        if self.pull_policy not in {"never", "missing"}:
+            raise ValueError(f"Invalid Docker pull_policy: {self.pull_policy!r}")
+        if self.user is not None:
+            if not _VALID_USER_RE.fullmatch(self.user) or self.user.startswith("-"):
+                raise ValueError(f"Invalid Docker user specification: {self.user!r}")
+            if _is_root_user_spec(self.user):
+                raise ValueError("DockerSandboxConfig refuses root container user ('0'/'root').")
         if not _VALID_BIN_RE.fullmatch(self.docker_bin) or self.docker_bin.startswith("-"):
             raise ValueError(f"Invalid Docker binary path: {self.docker_bin!r}")
+
+    @property
+    def effective_user(self) -> str:
+        return self.user if self.user is not None else default_docker_user()
+
+
+def _is_sensitive_system_path(resolved: Path) -> bool:
+    """Detect OS system directories (POSIX /etc, /usr, /var, /System; Windows C:\\Windows, Program Files, etc.)."""
+    parts = [p.lower() for p in resolved.parts if p not in {"", "/", "\\"}]
+    # Strip Windows drive root like 'c:\\'
+    if parts and re.fullmatch(r"[a-z]:[/\\]?", parts[0]):
+        rel_parts = parts[1:]
+        if not rel_parts:
+            return True
+        return rel_parts[0] in _WINDOWS_SENSITIVE_TOP_DIRS
+
+    if not parts:
+        return True
+    first = parts[0]
+    if first == "private" and len(parts) >= 2:
+        first = parts[1]
+        sub = parts[2] if len(parts) >= 3 else ""
+    else:
+        sub = parts[1] if len(parts) >= 2 else ""
+
+    if first in _POSIX_SENSITIVE_TOP_DIRS:
+        return True
+    if first == "var":
+        # Allow /var/folders (macOS temp dirs) and /var/tmp, block /var itself and system subdirs.
+        return not sub or sub in _POSIX_SENSITIVE_VAR_SUBDIRS
+    return False
 
 
 def validate_docker_workspace_mount(
     workspace: Path,
     *,
     private_dir: Path | None = None,
+    home_dir: Path | None = None,
 ) -> Path:
     """Ensure only a safe, concrete project workspace directory is bind-mounted into Docker."""
     resolved = workspace.resolve()
@@ -93,9 +196,15 @@ def validate_docker_workspace_mount(
         raise FileNotFoundError(f"Workspace directory not found: {workspace}")
     if resolved == resolved.parent:
         raise PermissionError(f"Refusing to mount filesystem root '{resolved}' into Docker sandbox.")
-    home = Path.home().resolve()
-    if resolved == home:
-        raise PermissionError(f"Refusing to mount user home directory '{resolved}' into Docker sandbox.")
+    home = (home_dir or Path.home()).resolve()
+    if resolved == home or resolved in home.parents:
+        raise PermissionError(
+            f"Refusing to mount user home or ancestor directory '{resolved}' into Docker sandbox."
+        )
+    if _is_sensitive_system_path(resolved):
+        raise PermissionError(
+            f"Refusing to mount sensitive host system directory '{resolved}' into Docker sandbox."
+        )
     if private_dir is not None:
         priv = private_dir.resolve()
         if resolved == priv or priv in resolved.parents or resolved in priv.parents:
@@ -162,11 +271,17 @@ class DockerSandboxRunner:
     ) -> list[str]:
         safe_ws = validate_docker_workspace_mount(workspace, private_dir=self.private_dir)
         cfg = self.config
+        ws_mount = f"type=bind,source={safe_ws},target=/workspace"
+        if cfg.read_only_workspace:
+            ws_mount += ",readonly"
+
         argv: list[str] = [
             cfg.docker_bin,
             "run",
             "--rm",
             "--init",
+            "--pull",
+            cfg.pull_policy,
             "--name",
             container_name,
             "--network",
@@ -187,9 +302,36 @@ class DockerSandboxRunner:
                 "--pids-limit",
                 str(cfg.pids_limit),
                 "--user",
-                cfg.user,
+                cfg.effective_user,
                 "--mount",
-                f"type=bind,source={safe_ws},target=/workspace",
+                ws_mount,
+            ]
+        )
+
+        # Overlay read-only mounts over existing control-plane paths so container code
+        # cannot tamper with git hooks, IDE tasks, workflows, or agent/MCP configs.
+        if not cfg.read_only_workspace:
+            for rel in _CONTROL_PLANE_RO_SUBPATHS:
+                candidate = safe_ws / rel
+                if candidate.exists():
+                    try:
+                        resolved_sub = candidate.resolve()
+                        resolved_sub.relative_to(safe_ws)
+                    except ValueError:
+                        continue
+                    sub_str = str(resolved_sub)
+                    if any(ch in sub_str for ch in (",", "\n", "\r", "\x00")):
+                        continue
+                    argv.extend(
+                        ["--mount", f"type=bind,source={sub_str},target=/workspace/{rel},readonly"]
+                    )
+            # If .git exists without .git/hooks yet, shadow /workspace/.git/hooks with a ro tmpfs
+            # so container code cannot create new git hooks (never pollutes working tree).
+            if (safe_ws / ".git").is_dir() and not (safe_ws / ".git" / "hooks").exists():
+                argv.extend(["--tmpfs", "/workspace/.git/hooks:ro,noexec,nosuid,size=1m"])
+
+        argv.extend(
+            [
                 "--workdir",
                 "/workspace",
                 "--env",
@@ -266,6 +408,10 @@ class DockerSandboxRunner:
             return ShellRunResult(exit_code=None, output="", timed_out=True)
 
         decoded = raw_out.decode("utf-8", errors="replace").strip()
+        if exit_code != 0 and any(
+            hint in decoded.lower() for hint in ("unable to find image", "no such image")
+        ):
+            decoded += f"\nHint: pull the pinned sandbox image first with: docker pull {self.config.image}"
         if was_capped:
             decoded += "\n... [container output capped at 2 MiB]"
         return ShellRunResult(exit_code=exit_code, output=decoded, timed_out=False)
