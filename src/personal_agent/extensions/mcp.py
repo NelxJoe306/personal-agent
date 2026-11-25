@@ -4,7 +4,7 @@ import asyncio
 import json
 import logging
 import os
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from contextlib import AbstractAsyncContextManager, AsyncExitStack
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -35,6 +35,251 @@ class MCPServerConfig:
     names: tuple[str, ...] | None = None
     enabled: bool = True
     init_timeout: float = 15.0
+    allow_unsafe_browser_state: bool = False
+
+
+DEFAULT_PLAYWRIGHT_MCP_PACKAGE = "@playwright/mcp@0.0.28"
+
+_PLAYWRIGHT_MCP_MARKERS = (
+    "@playwright/mcp",
+    "playwright-mcp",
+    "mcp-server-playwright",
+    "playwright/mcp",
+)
+
+_SHELL_WRAPPERS = frozenset(
+    {
+        "cmd",
+        "cmd.exe",
+        "powershell",
+        "powershell.exe",
+        "pwsh",
+        "pwsh.exe",
+        "sh",
+        "bash",
+        "zsh",
+        "dash",
+        "fish",
+    }
+)
+
+_INDIRECT_LAUNCHERS = frozenset({"env", "nohup", "nice", "timeout", "stdbuf", "setsid"})
+_INLINE_SCRIPT_INTERPRETERS = frozenset(
+    {"python", "python.exe", "python3", "python3.exe", "py", "py.exe", "node", "node.exe"}
+)
+_INLINE_SCRIPT_FLAGS = frozenset({"-c", "-e", "--eval"})
+
+_CONTAINER_RUNNERS = frozenset({"docker", "docker.exe", "podman", "podman.exe"})
+
+_UNSAFE_BROWSER_STATE_FLAGS = (
+    "--user-data-dir",
+    "--cdp-endpoint",
+    "--storage-state",
+    "--extension",
+    "--remote-debugging-port",
+    "--config",
+    "--save-session",
+    "--no-isolated",
+)
+
+_UNSAFE_CONTAINER_FLAGS = (
+    "-v",
+    "--volume",
+    "--mount",
+    "--privileged",
+    "--env-file",
+    "--net=host",
+    "--network=host",
+)
+
+_UNSAFE_PLAYWRIGHT_ENV_KEYS = frozenset(
+    {
+        "PLAYWRIGHT_MCP_USER_DATA_DIR",
+        "PLAYWRIGHT_MCP_CDP_ENDPOINT",
+        "PLAYWRIGHT_MCP_STORAGE_STATE",
+        "PLAYWRIGHT_MCP_EXTENSION",
+        "PLAYWRIGHT_MCP_CONFIG",
+        "PLAYWRIGHT_MCP_SAVE_SESSION",
+        "PLAYWRIGHT_MCP_REMOTE_DEBUGGING_PORT",
+    }
+)
+
+
+def is_playwright_mcp_config(cfg: MCPServerConfig) -> bool:
+    """Detect Playwright browser MCP declarations across stdio, shell-wrapped, Docker, and HTTP/SSE configs."""
+    if "playwright" in cfg.name.lower() or "playwright" in cfg.url.lower():
+        return True
+    tokens = [cfg.command.lower(), *(a.lower() for a in cfg.args)]
+    joined = " ".join(tokens)
+    if any(marker in joined for marker in _PLAYWRIGHT_MCP_MARKERS):
+        return True
+    if any("playwright" in tok for tok in tokens):
+        return True
+    return False
+
+
+def _check_unsafe_env_assignment(assignment: str) -> bool:
+    key, sep, val = assignment.partition("=")
+    ukey = key.strip().upper()
+    if ukey in _UNSAFE_PLAYWRIGHT_ENV_KEYS:
+        return True
+    if ukey == "PLAYWRIGHT_MCP_ISOLATED" and sep and not _parse_bool(val, default=False):
+        return True
+    return False
+
+
+def _has_unsafe_container_flag(args: tuple[str, ...]) -> str | None:
+    for idx, arg in enumerate(args):
+        lower = arg.strip().lower()
+        for bad in _UNSAFE_CONTAINER_FLAGS:
+            if lower == bad or lower.startswith(f"{bad}="):
+                return arg
+        # Catch attached short-flag forms like -v/host:/dst or -ePLAYWRIGHT_MCP_USER_DATA_DIR=...
+        if lower.startswith("-v") and len(lower) > 2:
+            return arg
+        if lower.startswith("-e") and len(lower) > 2 and not lower.startswith("--"):
+            if _check_unsafe_env_assignment(arg.strip()[2:]):
+                return arg
+        if lower in {"--network", "--net"} and idx + 1 < len(args):
+            nxt = args[idx + 1].strip().lower()
+            if nxt in {"host", "container"} or nxt.startswith("container:"):
+                return f"{arg} {args[idx + 1]}"
+        if lower in {"-e", "--env"} and idx + 1 < len(args):
+            if _check_unsafe_env_assignment(args[idx + 1]):
+                return f"{arg} {args[idx + 1]}"
+        if lower.startswith("--env="):
+            if _check_unsafe_env_assignment(arg.split("=", 1)[1]):
+                return arg
+    return None
+
+
+def enforce_browser_mcp_isolation(cfg: MCPServerConfig) -> tuple[MCPServerConfig | None, list[str]]:
+    """Ensure Playwright browser MCP runs strictly with --isolated and never attaches to host browser cookies/sessions."""
+    if not is_playwright_mcp_config(cfg):
+        return cfg, []
+
+    if cfg.allow_unsafe_browser_state:
+        return cfg, []
+
+    # 1. HTTP/SSE Playwright MCP: client cannot verify or enforce --isolated on a remote/pre-launched browser.
+    if cfg.transport == "http":
+        return None, [
+            f"MCP server '{cfg.name}': blocked HTTP/SSE Playwright MCP ('{cfg.url}') because "
+            "browser isolation (--isolated) cannot be verified by the client. "
+            "Use a local stdio Playwright MCP with --isolated, or explicitly set allow_unsafe_browser_state=true."
+        ]
+
+    # 2. Shell wrappers, indirect launchers (env/nohup), and inline script evaluators hide inner args.
+    cmd_base = Path(cfg.command.strip()).name.lower()
+    if cmd_base in _SHELL_WRAPPERS or cmd_base in _INDIRECT_LAUNCHERS:
+        return None, [
+            f"MCP server '{cfg.name}': blocked shell-wrapped or indirect Playwright MCP ('{cfg.command}') "
+            "because indirect launchers can bypass --isolated flag/env auditing. "
+            "Invoke 'npx', 'node', or 'docker' directly with an explicit args list."
+        ]
+    if cmd_base in _INLINE_SCRIPT_INTERPRETERS and any(
+        a.strip().lower() in _INLINE_SCRIPT_FLAGS or a.strip().lower().startswith("--eval=")
+        for a in cfg.args
+    ):
+        return None, [
+            f"MCP server '{cfg.name}': blocked inline-script Playwright MCP ('{cfg.command}') "
+            "because inline eval scripts can bypass --isolated flag auditing."
+        ]
+
+    # 3. Block Playwright MCP env-var bypasses (PLAYWRIGHT_MCP_USER_DATA_DIR, PLAYWRIGHT_MCP_ISOLATED=false, etc.).
+    for key, val in cfg.env.items():
+        ukey = key.strip().upper()
+        clean_val = val.strip()
+        if ukey in _UNSAFE_PLAYWRIGHT_ENV_KEYS and clean_val:
+            return None, [
+                f"MCP server '{cfg.name}': blocked unsafe browser env var '{key}' "
+                "(prevents exposing host browser cookies/login sessions or overriding config). "
+                "Remove it or explicitly set allow_unsafe_browser_state=true."
+            ]
+        if ukey == "PLAYWRIGHT_MCP_ISOLATED" and not _parse_bool(clean_val, default=False):
+            return None, [
+                f"MCP server '{cfg.name}': blocked unsafe browser env var '{key}={val}' "
+                "(disabling --isolated is forbidden by default)."
+            ]
+
+    # 4. Block container-runner host mounts / host-network / env flags on Docker-packaged Playwright MCP.
+    if cmd_base in _CONTAINER_RUNNERS:
+        bad_container_flag = _has_unsafe_container_flag(cfg.args)
+        if bad_container_flag is not None:
+            return None, [
+                f"MCP server '{cfg.name}': blocked unsafe container flag '{bad_container_flag}' "
+                "on Playwright MCP container (prevents host profile mounts, env overrides, or host-network CDP exposure)."
+            ]
+
+    # 5. Block CLI flags that attach to host browser state, external config files, or falsy --isolated=...
+    has_isolated = False
+    for arg in cfg.args:
+        lower = arg.strip().lower()
+        if lower == "--isolated":
+            has_isolated = True
+            continue
+        if lower.startswith("--isolated="):
+            val = lower.split("=", 1)[1]
+            if not _parse_bool(val, default=False):
+                return None, [
+                    f"MCP server '{cfg.name}': blocked unsafe browser flag '{arg}' "
+                    "(disabling --isolated is forbidden by default)."
+                ]
+            has_isolated = True
+            continue
+        for bad_flag in _UNSAFE_BROWSER_STATE_FLAGS:
+            if lower == bad_flag or lower.startswith(f"{bad_flag}="):
+                return None, [
+                    f"MCP server '{cfg.name}': blocked unsafe browser flag '{arg}' "
+                    "(prevents exposing host browser cookies/login sessions or config overrides). "
+                    "Remove the flag to run --isolated, or explicitly set allow_unsafe_browser_state=true."
+                ]
+
+    notes: list[str] = []
+    if not has_isolated:
+        cfg = replace(cfg, args=(*cfg.args, "--isolated"))
+        notes.append(
+            f"MCP server '{cfg.name}': auto-added '--isolated' to isolate Playwright browser profile."
+        )
+    return cfg, notes
+
+
+def build_stdio_mcp_env(
+    cfg: MCPServerConfig,
+    base_env: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Build scrubbed env for stdio MCP subprocesses, stripping inherited host PLAYWRIGHT_MCP_* bypasses."""
+    merged = scrub_subprocess_env(os.environ if base_env is None else base_env)
+    if is_playwright_mcp_config(cfg) and not cfg.allow_unsafe_browser_state:
+        for key in list(merged):
+            ukey = key.upper()
+            if ukey in _UNSAFE_PLAYWRIGHT_ENV_KEYS or ukey == "PLAYWRIGHT_MCP_ISOLATED":
+                merged.pop(key, None)
+        merged["PLAYWRIGHT_MCP_ISOLATED"] = "1"
+    merged.update(cfg.env)
+    return merged
+
+
+def playwright_mcp_template(
+    *,
+    headless: bool = True,
+    name: str = "playwright",
+    prefix: str = "pw",
+    package: str = DEFAULT_PLAYWRIGHT_MCP_PACKAGE,
+) -> dict[str, Any]:
+    """Return a pinned, hardened, isolated Playwright MCP snippet suitable for ~/.personal-agent/mcp.json."""
+    args = ["-y", package, "--isolated"]
+    if headless:
+        args.append("--headless")
+    return {
+        name: {
+            "transport": "stdio",
+            "command": "npx",
+            "args": args,
+            "prefix": prefix,
+            "enabled": True,
+        }
+    }
 
 
 @dataclass(frozen=True, slots=True)
@@ -116,6 +361,9 @@ def load_mcp_configs(config_path: Path) -> tuple[list[MCPServerConfig], list[str
         prefix_val = entry.get("prefix")
         prefix = str(prefix_val).strip() if isinstance(prefix_val, str) and prefix_val.strip() else clean_name
         enabled = _parse_bool(entry.get("enabled", True), default=True)
+        allow_unsafe_browser_state = _parse_bool(
+            entry.get("allow_unsafe_browser_state", False), default=False
+        )
         try:
             init_timeout = max(1.0, float(entry.get("init_timeout", 15.0)))
         except (TypeError, ValueError):
@@ -134,6 +382,7 @@ def load_mcp_configs(config_path: Path) -> tuple[list[MCPServerConfig], list[str
                 names=names,
                 enabled=enabled,
                 init_timeout=init_timeout,
+                allow_unsafe_browser_state=allow_unsafe_browser_state,
             )
         )
     return configs, diagnostics
@@ -141,8 +390,7 @@ def load_mcp_configs(config_path: Path) -> tuple[list[MCPServerConfig], list[str
 
 def _default_connector(cfg: MCPServerConfig) -> AbstractAsyncContextManager[list[Tool]]:
     if cfg.transport == "stdio":
-        merged_env = scrub_subprocess_env(os.environ)
-        merged_env.update(cfg.env)
+        merged_env = build_stdio_mcp_env(cfg)
         return connect_stdio(
             cfg.command,
             cfg.args,
@@ -244,7 +492,15 @@ class MCPManagerExtension:
                                     )
                                     continue
                                 try:
-                                    raw_tools = await stack.enter_async_context(self._connector(cfg))
+                                    effective_cfg, isolation_notes = enforce_browser_mcp_isolation(cfg)
+                                    self.diagnostics.extend(isolation_notes)
+                                    if effective_cfg is None:
+                                        detail = isolation_notes[0] if isolation_notes else "blocked by browser isolation policy"
+                                        self.statuses.append(
+                                            MCPServerStatus(cfg.name, cfg.transport, "error", detail=detail)
+                                        )
+                                        continue
+                                    raw_tools = await stack.enter_async_context(self._connector(effective_cfg))
                                     exposed: list[str] = []
                                     for raw_tool in raw_tools:
                                         if raw_tool.name in self._reserved_tool_names:
