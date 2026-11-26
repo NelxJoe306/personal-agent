@@ -344,30 +344,41 @@ class ImapSmtpMailAdapter:
             raise MailError(f"IMAP IDLE continuation rejected: {cont!r}")
 
         sock = conn.socket()
+        pending_fn = getattr(sock, "pending", None)
         deadline = time.monotonic() + float(self.account.idle_renew_seconds)
         notified = False
+        eof_detected = False
         try:
             while time.monotonic() < deadline and not stop_check():
-                step = min(0.5, max(0.05, deadline - time.monotonic()))
-                readable, _, _ = select.select([sock], [], [], step)
-                if readable:
-                    line = conn._get_line()
-                    if b"EXISTS" in line.upper() or b"RECENT" in line.upper():
-                        notified = True
-                        break
-                    if b"BYE" in line.upper():
-                        raise MailError("IMAP server sent BYE during IDLE")
+                has_buffered = bool(callable(pending_fn) and pending_fn() > 0)
+                if not has_buffered:
+                    step = min(0.5, max(0.05, deadline - time.monotonic()))
+                    readable, _, _ = select.select([sock], [], [], step)
+                    if not readable:
+                        continue
+                line = conn._get_line()
+                if not line:
+                    eof_detected = True
+                    raise MailError("IMAP connection closed (EOF) during IDLE")
+                upper = line.upper()
+                if b"EXISTS" in upper or b"RECENT" in upper:
+                    notified = True
+                    break
+                if b"BYE" in upper:
+                    eof_detected = True
+                    raise MailError("IMAP server sent BYE during IDLE")
         finally:
-            try:
-                conn.send(b"DONE\r\n")
-                # Drain until tagged completion line
-                end_deadline = time.monotonic() + 10.0
-                while time.monotonic() < end_deadline:
-                    resp = conn._get_line()
-                    if resp.startswith(tag):
-                        break
-            except Exception:
-                pass
+            if not eof_detected:
+                try:
+                    conn.send(b"DONE\r\n")
+                    # Drain until tagged completion line (exit immediately on EOF)
+                    end_deadline = time.monotonic() + 10.0
+                    while time.monotonic() < end_deadline:
+                        resp = conn._get_line()
+                        if not resp or resp.startswith(tag):
+                            break
+                except Exception:
+                    pass
         return notified
 
     async def watch_and_enqueue(

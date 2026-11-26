@@ -421,14 +421,24 @@ class MailStore:
             if existing is not None:
                 return self._row_to_message(conn, existing), False
 
-        # Layer 1 (Raw Evidence Plane): persist raw .eml, sanitized plain text, and detached attachments in BlobStore
-        raw_blob = self.blobs.put_bytes(
-            raw.raw_eml,
-            namespace=f"mail/{account_id}/raw",
-            suffix=".eml",
-        )
+        # Layer 1 (Raw Evidence Plane): persist raw .eml, sanitized plain text, and detached attachments in BlobStore.
+        # Guard against oversized raw .eml or body exceeding LocalBlobStore.max_bytes so a single large email
+        # can NEVER poison-pill the IMAP sync cursor.
+        try:
+            raw_blob = self.blobs.put_bytes(
+                raw.raw_eml,
+                namespace=f"mail/{account_id}/raw",
+                suffix=".eml",
+            )
+            raw_ref, raw_artifact_id = raw_blob.object_key, raw_blob.artifact_id
+        except ValueError:
+            raw_ref, raw_artifact_id = "", ""
+
+        body_bytes = parsed.body_text.encode("utf-8")
+        if len(body_bytes) > self.blobs.max_bytes:
+            body_bytes = body_bytes[: self.blobs.max_bytes].decode("utf-8", errors="ignore").encode("utf-8")
         body_blob = self.blobs.put_bytes(
-            parsed.body_text.encode("utf-8"),
+            body_bytes,
             namespace=f"mail/{account_id}/body",
             suffix=".txt",
         )
@@ -514,8 +524,8 @@ class MailStore:
                         len(raw.raw_eml),
                         1 if stored_attachments else 0,
                         body_blob.object_key,
-                        raw_blob.object_key,
-                        raw_blob.artifact_id,
+                        raw_ref,
+                        raw_artifact_id,
                         parsed.snippet,
                         1 if is_outbound else 0,
                         now_iso,

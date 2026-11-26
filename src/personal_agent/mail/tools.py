@@ -27,12 +27,16 @@ def create_mail_tools(
     daemon_store: DaemonStore,
     *,
     mail_config: MailConfig | None = None,
+    mail_config_getter: Callable[[], MailConfig] | None = None,
     permission_gate: PermissionGate | None = None,
     include_drafts: bool = True,
     session_id_getter: Callable[[], str] | None = None,
 ) -> list[Any]:
     """Create L0 read-only mail tools and L1 mandatory-approval outbound draft tools (NEVER direct send)."""
-    cfg = mail_config or MailConfig()
+    default_cfg = mail_config or MailConfig()
+
+    def _cfg() -> MailConfig:
+        return mail_config_getter() if mail_config_getter is not None else default_cfg
 
     @tool
     async def search_emails(query: str, account_id: str = "", limit: int = 10) -> str:
@@ -73,7 +77,7 @@ def create_mail_tools(
         rows = await asyncio.to_thread(_query)
         if not rows:
             return "No matching emails found."
-        return wrap_untrusted_email_data(rows, max_chars=cfg.max_body_inject_chars)
+        return wrap_untrusted_email_data(rows, max_chars=_cfg().max_body_inject_chars)
 
     @tool
     async def get_email(message_id: str, include_thread: bool = False) -> str:
@@ -86,7 +90,7 @@ def create_mail_tools(
             msg = mail_store.get_message(clean_id)
             if msg is None:
                 return None
-            body = mail_store.get_message_body(msg.id, max_chars=cfg.max_body_inject_chars)
+            body = mail_store.get_message_body(msg.id, max_chars=_cfg().max_body_inject_chars)
             dig = mail_store.get_digest(msg.id)
             data: dict[str, Any] = {
                 "message_id": msg.id,
@@ -132,7 +136,7 @@ def create_mail_tools(
         detail = await asyncio.to_thread(_fetch)
         if detail is None:
             return f"Email not found: {clean_id}"
-        return wrap_untrusted_email_data(detail, max_chars=cfg.max_body_inject_chars + 2000)
+        return wrap_untrusted_email_data(detail, max_chars=_cfg().max_body_inject_chars + 2000)
 
     @tool
     async def list_threads(account_id: str = "", status: str = "open", limit: int = 15) -> str:
@@ -158,7 +162,7 @@ def create_mail_tools(
         rows = await asyncio.to_thread(_list)
         if not rows:
             return "No email threads found."
-        return wrap_untrusted_email_data(rows, max_chars=cfg.max_body_inject_chars)
+        return wrap_untrusted_email_data(rows, max_chars=_cfg().max_body_inject_chars)
 
     setattr(search_emails, "permission_tier", "read-only")
     setattr(get_email, "permission_tier", "read-only")
@@ -177,6 +181,7 @@ def create_mail_tools(
         cc: str = "",
     ) -> str:
         """Queue a new outbound email draft into pending_approvals (L1 approval gate; NEVER sends without human /approve yes)."""
+        cfg = _cfg()
         account = cfg.get_account(account_id)
         resolved_account_id = account.id if account is not None else account_id.strip()
         if not resolved_account_id:
@@ -235,6 +240,7 @@ def create_mail_tools(
         if orig is None:
             raise KeyError(f"Original email not found: {clean_id}")
 
+        cfg = _cfg()
         account = cfg.get_account(orig.account_id)
         own_lower = account.email_address.lower() if account is not None else ""
 

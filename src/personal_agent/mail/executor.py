@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Mapping
+from datetime import UTC, datetime
 
 from ..daemon.models import ApprovalRecord
+from ..daemon.store import _is_expired, _now_utc
 from .adapters import GmailApiMailAdapter, ImapSmtpMailAdapter, MailAdapter
 from .models import MailConfig, MailError, OutboundEmailDraft, RawInboundMessage
 from .store import MailStore
@@ -36,7 +38,11 @@ class MailSendApprovalExecutor:
         self.adapters = dict(adapters)
         self.mail_store = mail_store
 
-    async def execute(self, approval: ApprovalRecord) -> str:
+    async def execute(self, approval: ApprovalRecord, *, now: datetime | None = None) -> str:
+        if approval.expires_at and _is_expired(approval.expires_at, _now_utc(now)):
+            raise MailError(
+                f"Refusing to send expired mail_send approval {approval.id} (expired at {approval.expires_at})."
+            )
         draft = OutboundEmailDraft.model_validate(approval.payload)
         adapter = self.adapters.get(draft.account_id)
         if adapter is None:

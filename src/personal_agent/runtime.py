@@ -265,6 +265,7 @@ class AgentRuntime:
         self._orchestrator_stop: asyncio.Event | None = None
         self._orchestrator_task: asyncio.Task[None] | None = None
         self.blobs = LocalBlobStore(self.paths.blobs_dir)
+        self._mail_config_injected = mail_config is not None
         self.mail_config: MailConfig = mail_config or load_mail_config(self.paths.mail_config_path)
         self.mail_store: MailStore = mail_store or MailStore(self.paths.mail_db_path, blobs=self.blobs)
         self._mail_adapters: dict[str, MailAdapter] | None = dict(mail_adapters) if mail_adapters is not None else None
@@ -722,10 +723,16 @@ class AgentRuntime:
             result_tools.append(propose_approval)
         return result_tools
 
+    def reload_mail_config(self) -> MailConfig:
+        """Hot-reload ~/.personal-agent/mail.json unless a MailConfig was explicitly injected."""
+        if not self._mail_config_injected:
+            self.mail_config = load_mail_config(self.paths.mail_config_path)
+        return self.mail_config
+
     def get_mail_adapters(self) -> dict[str, MailAdapter]:
         if self._mail_adapters is not None:
             return dict(self._mail_adapters)
-        return build_mail_adapters_from_config(self.mail_config)
+        return build_mail_adapters_from_config(self.reload_mail_config())
 
     def _assemble_builtin_tools(self, *, role: ToolRole | None = None) -> list[Any]:
         active_role = role or self.effective_tool_role
@@ -756,6 +763,7 @@ class AgentRuntime:
                 self.mail_store,
                 self.daemon_store,
                 mail_config=self.mail_config,
+                mail_config_getter=self.reload_mail_config,
                 permission_gate=self.permissions,
                 include_drafts=False,
                 session_id_getter=session_id_getter,
@@ -797,6 +805,7 @@ class AgentRuntime:
             self.mail_store,
             self.daemon_store,
             mail_config=self.mail_config,
+            mail_config_getter=self.reload_mail_config,
             permission_gate=self.permissions,
             include_drafts=True,
             session_id_getter=session_id_getter,

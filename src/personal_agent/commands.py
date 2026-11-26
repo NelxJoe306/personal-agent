@@ -705,8 +705,9 @@ def create_default_command_registry() -> CommandRegistry:
         sub = parts[0].lower() if parts else "status"
         rest = parts[1].strip() if len(parts) > 1 else ""
         if sub == "status":
+            mail_cfg = runtime.reload_mail_config()
             counts = await asyncio.to_thread(runtime.mail_store.summary_counts)
-            accs = runtime.mail_config.accounts
+            accs = mail_cfg.accounts
             acc_lines = (
                 [
                     f"    • {escape_markup(a.id)} ({escape_markup(a.email_address)}) [{escape_markup(a.adapter)}, "

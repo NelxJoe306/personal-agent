@@ -687,3 +687,172 @@ async def test_l0_readonly_and_l1_approval_send_gate_with_daemon_and_role_isolat
         assert len(sent_log) == 2
     finally:
         await rt.aclose()
+
+
+@pytest.mark.asyncio
+async def test_pr27_review_fixes_idle_ssl_pending_eof_oversized_eml_executor_expiry_and_hot_reload(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import select as _select
+    from personal_agent.daemon.models import ApprovalRecord
+    from personal_agent.mail import MailError
+
+    account = MailAccountConfig(
+        id="ssl_box",
+        adapter="imap_smtp",
+        email_address="ssl@mybox.example",
+        imap_host="imap.example.com",
+        smtp_host="smtp.example.com",
+        password="secret",
+        idle_renew_seconds=60,
+    )
+    sent_log: list[dict[str, Any]] = []
+    adapter = ImapSmtpMailAdapter(account, smtp_factory=lambda _acc: _FakeSMTPClient(sent_log))
+
+    # 1a. _idle_wait_once_sync reads buffered SSLSocket.pending() bytes immediately without select() blocking
+    class _FakeSSLSocket:
+        def __init__(self, pending_bytes: int) -> None:
+            self._pending = pending_bytes
+
+        def pending(self) -> int:
+            val = self._pending
+            self._pending = 0
+            return val
+
+    class _RawIdleConn:
+        def __init__(self, sock: Any, lines: list[bytes]) -> None:
+            self._sock = sock
+            self._lines = list(lines)
+            self.sent: list[bytes] = []
+
+        def _new_tag(self) -> bytes:
+            return b"A001"
+
+        def send(self, data: bytes) -> None:
+            self.sent.append(data)
+
+        def _get_line(self) -> bytes:
+            return self._lines.pop(0) if self._lines else b""
+
+        def socket(self) -> Any:
+            return self._sock
+
+    select_called = False
+
+    def _fail_if_select_called(*_args: Any, **_kwargs: Any) -> Any:
+        nonlocal select_called
+        select_called = True
+        return ([], [], [])
+
+    monkeypatch.setattr(_select, "select", _fail_if_select_called)
+    ssl_conn = _RawIdleConn(
+        _FakeSSLSocket(pending_bytes=16),
+        [b"+ idling", b"* 7 EXISTS", b"A001 OK IDLE terminated"],
+    )
+    notified = adapter._idle_wait_once_sync(ssl_conn, lambda: False)
+    assert notified is True
+    assert not select_called
+    assert b"DONE\r\n" in ssl_conn.sent
+
+    # 1b. _idle_wait_once_sync immediately raises MailError on remote EOF (b"") instead of 100% CPU spin
+    monkeypatch.setattr(_select, "select", lambda r, _w, _e, _t: (r, [], []))
+    eof_conn = _RawIdleConn(_FakeSSLSocket(pending_bytes=0), [b"+ idling", b""])
+    with pytest.raises(MailError, match="EOF"):
+        adapter._idle_wait_once_sync(eof_conn, lambda: False)
+    assert b"DONE\r\n" not in eof_conn.sent
+
+    # 2. MailSendApprovalExecutor defense-in-depth rejects expired ApprovalRecord even if already approved
+    expired_rec = ApprovalRecord(
+        id="apr_exp_exec",
+        kind="mail_send",
+        title="Stale pre-approved draft",
+        summary="",
+        payload=OutboundEmailDraft(
+            account_id="ssl_box",
+            to_addrs=("friend@example.org",),
+            subject="Too late",
+            body_text="Should never send",
+        ).model_dump(mode="json"),
+        status=ApprovalStatus.EXECUTING,
+        expires_at="2020-01-01T00:00:00+00:00",
+        created_at="2020-01-01T00:00:00+00:00",
+        updated_at="2020-01-01T00:00:00+00:00",
+    )
+    executor = MailSendApprovalExecutor({"ssl_box": adapter})
+    with pytest.raises(MailError, match="expired"):
+        await executor.execute(expired_rec)
+    assert len(sent_log) == 0
+
+    # 3. Oversized raw .eml (> LocalBlobStore.max_bytes) must NOT poison-pill sync cursor
+    tiny_blobs = LocalBlobStore(tmp_path / "tiny_blobs", max_bytes=1024)
+    tiny_store = MailStore(tmp_path / "tiny_mail.db", blobs=tiny_blobs)
+    daemon_store = DaemonStore(tmp_path / "tiny_daemon.db")
+
+    huge_attachment = b"X" * 2048  # Makes raw .eml > 3KB (> 1024 max_bytes)
+    mailbox: dict[int, bytes] = {
+        1: _make_raw_eml(
+            message_id="<huge-1@sender.example>",
+            from_addr="big@sender.example",
+            to_addr="ssl@mybox.example",
+            subject="Huge Attachment Email",
+            body_text="Important summary text even with huge attachment.",
+            attachments=[("archive.bin", "application/octet-stream", huge_attachment)],
+        ),
+        2: _make_raw_eml(
+            message_id="<normal-2@sender.example>",
+            from_addr="small@sender.example",
+            to_addr="ssl@mybox.example",
+            subject="Followup After Huge",
+            body_text="This email MUST still sync!",
+        ),
+    }
+    sync_adapter = ImapSmtpMailAdapter(
+        account,
+        imap_factory=lambda _acc: _FakeIMAPConnection(mailbox, uid_validity=777),
+    )
+    synced = await sync_adapter.sync_and_enqueue(tiny_store, daemon_store.enqueue_event)
+    assert len(synced) == 2
+    assert synced[0].raw_ref == "" and synced[0].raw_artifact_id == ""
+    assert synced[0].attachments[0].sha256 == hashlib.sha256(huge_attachment).hexdigest()
+    assert synced[0].attachments[0].object_key == ""
+    assert "Important summary text" in tiny_store.get_message_body(synced[0].id)
+    assert tiny_store.get_sync_cursor("ssl_box", "INBOX")["last_seen_uid"] == 2
+    assert len(daemon_store.list_events()) == 2
+
+    # 4. Hot-reload ~/.personal-agent/mail.json during live AgentRuntime session
+    paths = AgentPaths(home=tmp_path / "hot_home")
+    rt = AgentRuntime(
+        cwd=tmp_path,
+        paths=paths,
+        provider=ScriptedProvider([]),
+        model="mock",
+        auto_start_orchestrator=False,
+    )
+    try:
+        cmds = create_default_command_registry()
+        before = await cmds.execute(rt, "/mail status")
+        assert "尚未配置邮箱账号" in before.output
+
+        paths.mail_config_path.write_text(
+            json.dumps(
+                {
+                    "accounts": [
+                        {
+                            "id": "hot_box",
+                            "adapter": "imap_smtp",
+                            "email_address": "hot@mybox.example",
+                            "imap_host": "imap.example.com",
+                            "smtp_host": "smtp.example.com",
+                        }
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        after = await cmds.execute(rt, "/mail status")
+        assert "hot_box" in after.output and "hot@mybox.example" in after.output
+        assert "hot_box" in rt.get_mail_adapters()
+    finally:
+        await rt.aclose()
+
