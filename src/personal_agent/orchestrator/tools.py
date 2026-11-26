@@ -170,7 +170,9 @@ def create_orchestrator_tools(
 
     @tool
     async def resume_task(task_id: str, guidance: str = "", extra_attempts: int = 1) -> str:
-        """Resume a background task currently in `needs_human` state with optional human guidance and extra attempt quota."""
+        """Resume a background task currently in `needs_human` state with optional human guidance and extra attempt quota (1..5)."""
+        if isinstance(extra_attempts, bool) or not isinstance(extra_attempts, int) or not (1 <= extra_attempts <= 5):
+            raise ValueError("extra_attempts must be an integer between 1 and 5")
         if permission_gate is not None:
             await permission_gate.authorize(
                 "resume_task",

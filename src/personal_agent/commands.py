@@ -585,6 +585,7 @@ def create_default_command_registry() -> CommandRegistry:
     async def _approve(runtime: AgentRuntime, args: str) -> CommandResult:
         parts = args.strip().split(maxsplit=2)
         if not parts or parts[0].lower() == "list":
+            await asyncio.to_thread(runtime.daemon_store.expire_stale_approvals)
             rows = await asyncio.to_thread(
                 runtime.daemon_store.list_approvals,
                 status=ApprovalStatus.PENDING,
@@ -595,9 +596,10 @@ def create_default_command_registry() -> CommandRegistry:
             lines = [f"[bold #f59e0b]待人工审批队列（{len(rows)} 条）[/]"]
             for r in rows:
                 sess = f" · session:{r.session_id}" if r.session_id else ""
+                exp = f" · expires:{r.expires_at}" if r.expires_at else ""
                 lines.append(
                     f"  [#a7f3f0]{escape_markup(r.id)}[/] [[#fde68a]{escape_markup(r.kind)}[/]] "
-                    f"[bold #e5e7eb]{escape_markup(r.title)}[/][#667085]{escape_markup(sess)}[/]"
+                    f"[bold #e5e7eb]{escape_markup(r.title)}[/][#667085]{escape_markup(sess)}{escape_markup(exp)}[/]"
                 )
                 if r.summary:
                     lines.append(f"      [#aab4c2]{escape_markup(' '.join(r.summary.split())[:160])}[/]")

@@ -24,6 +24,7 @@ from .models import (
     NotificationLevel,
     RouteAction,
     load_daemon_config,
+    validate_extra_attempts,
 )
 from .notifiers import Notifier, build_notifiers_from_config
 from .router import ApprovalExecutor, EventIngestor, EventRouter, RouterDecision, RouterSessionHandler
@@ -45,13 +46,13 @@ class TaskResumeApprovalExecutor:
         task_id = str(approval.payload.get("task_id", "")).strip()
         if not task_id:
             raise ValueError("task_resume approval missing payload['task_id']")
-        extra_attempts = int(approval.payload.get("extra_attempts", 1))
+        extra_attempts = validate_extra_attempts(approval.payload.get("extra_attempts", 1))
         guidance = approval.decision_note or str(approval.payload.get("guidance", ""))
         resumed = await asyncio.to_thread(
             self.orchestrator_store.resume_task,
             task_id,
             note=guidance,
-            extra_attempts=max(1, extra_attempts),
+            extra_attempts=extra_attempts,
         )
         return f"Resumed task {resumed.id} (status={resumed.status.value}, max_attempts={resumed.max_attempts})"
 
@@ -342,8 +343,9 @@ class PersonalAgentDaemon:
         return True
 
     async def run_once(self) -> int:
-        """Run one deterministic tick: cron -> route pending events -> execute approved items."""
+        """Run one deterministic tick: expire stale approvals -> cron -> route pending events -> execute approved items."""
         handled = 0
+        await asyncio.to_thread(self.store.expire_stale_approvals)
         await asyncio.to_thread(self.scheduler.tick)
         while await self.process_one_event():
             handled += 1
