@@ -143,7 +143,10 @@ async def test_run_subagents_executes_concurrently_streams_tui_cards_and_isolate
         composer = app.query_one("#composer", Input)
         composer.value = "请派发 3 个子 agent 跟我说你好喵"
         await pilot.press("enter")
-        await pilot.pause(0.5)
+        await pilot.pause(0.05)
+        async with asyncio.timeout(10):
+            await app.workers.wait_for_complete()
+        await pilot.pause(0.1)
 
         # True concurrency proven (all 3 overlapped)
         assert max_concurrent_children >= 2
