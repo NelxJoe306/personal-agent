@@ -448,3 +448,25 @@ async def test_rework_emits_rework_status_redacts_cli_events_and_flushes_on_expa
         assert state.thinking_dirty is False
         assert "deep reasoning..." in str(state.thinking_widget.render())
 
+        # PR #25 fix: finishing a standalone background subagent stops the activity timer so idle time is NOT counted
+        app._on_subagent_event(
+            SubagentEvent(
+                subagent_index=1,
+                task_id="t1",
+                run_id="r1",
+                attempt=1,
+                title="Demo",
+                kind="finished",
+                status="done",
+            )
+        )
+        await pilot.pause(0.05)
+        assert app._active_activity_started_at is None
+        title_at_finish = app._active_activity_group.title  # type: ignore[union-attr]
+        # Simulate long idle time before next prompt finalizes the previous group
+        await asyncio.sleep(0.25)
+        app._finalize_activity_group()
+        assert app._last_activity_group is not None
+        assert app._last_activity_group.title == title_at_finish
+
+

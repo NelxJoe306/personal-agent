@@ -386,6 +386,7 @@ class PersonalAgentApp(App[None]):
         self._active_activity_group: Collapsible | None = None
         self._active_activity_steps: Vertical | None = None
         self._active_activity_started_at: float | None = None
+        self._active_activity_elapsed: float = 0.0
         self._active_activity_thoughts: int = 0
         self._active_activity_tools: int = 0
         self._active_activity_subagents: int = 0
@@ -485,6 +486,7 @@ class PersonalAgentApp(App[None]):
         """Group all thoughts, tool steps, and subagent cards for the current turn into ONE default-collapsed container."""
         if self._active_activity_group is None or self._active_activity_steps is None:
             self._active_activity_started_at = time.monotonic()
+            self._active_activity_elapsed = 0.0
             self._active_activity_thoughts = 0
             self._active_activity_tools = 0
             self._active_activity_subagents = 0
@@ -501,7 +503,16 @@ class PersonalAgentApp(App[None]):
             self._active_activity_steps = steps
             self._last_activity_group = group
             self._scroll_bottom()
+        elif self._active_activity_started_at is None:
+            # Resuming a paused standalone background-subagent group without counting idle time.
+            self._active_activity_started_at = time.monotonic()
         return self._active_activity_group, self._active_activity_steps
+
+    def _pause_activity_timer(self) -> float:
+        if self._active_activity_started_at is not None:
+            self._active_activity_elapsed += max(0.0, time.monotonic() - self._active_activity_started_at)
+            self._active_activity_started_at = None
+        return max(0.1, self._active_activity_elapsed)
 
     def _update_activity_group_title(self, *, finished: bool = False) -> None:
         if self._active_activity_group is None:
@@ -518,11 +529,7 @@ class PersonalAgentApp(App[None]):
             parts.append(f"{n} subagent" if n == 1 else f"{n} subagents")
         counts = ", ".join(parts) if parts else "steps"
         if finished:
-            elapsed = (
-                max(0.1, time.monotonic() - self._active_activity_started_at)
-                if self._active_activity_started_at is not None
-                else 0.1
-            )
+            elapsed = self._pause_activity_timer()
             self._active_activity_group.title = (
                 f"Worked for {elapsed:.1f}s · {counts} (click or Ctrl+O to expand)"
             )
@@ -539,6 +546,7 @@ class PersonalAgentApp(App[None]):
         self._active_activity_group = None
         self._active_activity_steps = None
         self._active_activity_started_at = None
+        self._active_activity_elapsed = 0.0
         self._active_activity_thoughts = 0
         self._active_activity_tools = 0
         self._active_activity_subagents = 0
@@ -1302,6 +1310,7 @@ class PersonalAgentApp(App[None]):
         self._active_activity_group = None
         self._active_activity_steps = None
         self._active_activity_started_at = None
+        self._active_activity_elapsed = 0.0
         self._active_activity_thoughts = 0
         self._active_activity_tools = 0
         self._active_activity_subagents = 0
