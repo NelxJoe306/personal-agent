@@ -1,0 +1,302 @@
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+from .executor import CodingExecutor, DEFAULT_EXEC_TIMEOUT_SECONDS, build_coding_worker_prompt
+from .models import LeaseLostError, RunStatus, TaskStatus
+from .store import DEFAULT_LEASE_SECONDS, OrchestratorStore
+from .verifier import ArtifactDeliverer, ArtifactVerifier, IndependentVerifier, PatchDeliverer
+from .worktree import WorktreeHandle, WorktreeManager
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True, slots=True)
+class RunOutcome:
+    task_id: str
+    run_id: str
+    attempt: int
+    task_status: TaskStatus
+    run_status: RunStatus
+    detail: str = ""
+
+
+class OrchestratorWorker:
+    """Single-machine resident orchestrator loop: atomic claim -> heartbeat -> worktree exec -> triple verification -> delivery."""
+
+    def __init__(
+        self,
+        *,
+        worker_id: str,
+        store: OrchestratorStore,
+        executor: CodingExecutor,
+        verifier: ArtifactVerifier | None = None,
+        deliverer: ArtifactDeliverer | None = None,
+        deliveries_dir: Path | None = None,
+        worktrees_root: Path | None = None,
+        lease_seconds: int = DEFAULT_LEASE_SECONDS,
+        heartbeat_interval_seconds: float = 30.0,
+        exec_timeout_seconds: int = DEFAULT_EXEC_TIMEOUT_SECONDS,
+        poll_interval_seconds: float = 1.0,
+        cleanup_on_failure: bool = True,
+        cleanup_on_done: bool = True,
+    ) -> None:
+        self.worker_id = worker_id
+        self.store = store
+        self.executor = executor
+        self.verifier: ArtifactVerifier = verifier or IndependentVerifier()
+        if deliverer is not None:
+            self.deliverer: ArtifactDeliverer = deliverer
+        else:
+            default_deliveries = deliveries_dir or (store.db_path.parent / "deliveries")
+            self.deliverer = PatchDeliverer(default_deliveries)
+        self.worktrees_root = worktrees_root
+        self.lease_seconds = lease_seconds
+        self.heartbeat_interval_seconds = max(0.05, heartbeat_interval_seconds)
+        self.exec_timeout_seconds = exec_timeout_seconds
+        self.poll_interval_seconds = max(0.05, poll_interval_seconds)
+        self.cleanup_on_failure = cleanup_on_failure
+        self.cleanup_on_done = cleanup_on_done
+
+    async def _heartbeat_loop(
+        self,
+        run_id: str,
+        exec_task: asyncio.Task[object],
+        lease_lost: asyncio.Event,
+        stop_heartbeat: asyncio.Event,
+    ) -> None:
+        while not stop_heartbeat.is_set():
+            try:
+                await asyncio.wait_for(stop_heartbeat.wait(), timeout=self.heartbeat_interval_seconds)
+                return
+            except TimeoutError:
+                pass
+            renewed = await asyncio.to_thread(
+                self.store.renew_lease,
+                run_id,
+                self.worker_id,
+                lease_seconds=self.lease_seconds,
+            )
+            if not renewed:
+                logger.warning("Lease lost for run %s (worker=%s); aborting execution immediately.", run_id, self.worker_id)
+                lease_lost.set()
+                if not exec_task.done():
+                    exec_task.cancel()
+                return
+
+    async def run_once(self) -> RunOutcome | None:
+        claimed = await asyncio.to_thread(
+            self.store.claim_next_run,
+            self.worker_id,
+            lease_seconds=self.lease_seconds,
+        )
+        if claimed is None:
+            return None
+        task, run = claimed
+        repo_path = Path(task.spec.repo_path)
+        mgr = WorktreeManager(repo_path, worktrees_root=self.worktrees_root)
+        handle: WorktreeHandle | None = None
+        started_epoch = time.time()
+
+        try:
+            handle = await mgr.create_worktree(
+                run_id=run.id,
+                task_id=task.id,
+                attempt=run.attempt,
+                base_ref=task.spec.base_ref,
+            )
+            run = await asyncio.to_thread(
+                self.store.mark_run_executing,
+                run.id,
+                self.worker_id,
+                worktree_path=str(handle.path),
+                branch=handle.branch,
+                base_commit=handle.base_commit,
+            )
+        except LeaseLostError as exc:
+            if handle is not None and self.cleanup_on_failure:
+                await mgr.cleanup_worktree(handle.path, branch=handle.branch, delete_branch=True)
+            return RunOutcome(task.id, run.id, run.attempt, task.status, RunStatus.ABANDONED, str(exc))
+        except Exception as exc:
+            if handle is not None and self.cleanup_on_failure:
+                await mgr.cleanup_worktree(handle.path, branch=handle.branch, delete_branch=True)
+            t_after, r_after = await asyncio.to_thread(
+                self.store.mark_run_failed,
+                run.id,
+                self.worker_id,
+                error=f"Worktree setup failed: {type(exc).__name__}: {exc}",
+            )
+            return RunOutcome(t_after.id, r_after.id, r_after.attempt, t_after.status, r_after.status, r_after.error)
+
+        prompt = build_coding_worker_prompt(task, handle)
+        lease_lost = asyncio.Event()
+        stop_heartbeat = asyncio.Event()
+        exec_task = asyncio.create_task(
+            self.executor.execute(
+                task,
+                run,
+                handle,
+                prompt,
+                timeout_seconds=self.exec_timeout_seconds,
+            )
+        )
+        hb_task = asyncio.create_task(self._heartbeat_loop(run.id, exec_task, lease_lost, stop_heartbeat))
+        try:
+            exec_res = await exec_task
+        except asyncio.CancelledError:
+            if lease_lost.is_set():
+                if self.cleanup_on_failure:
+                    await mgr.cleanup_worktree(handle.path, branch=handle.branch, delete_branch=True)
+                latest_task = await asyncio.to_thread(self.store.get_task, task.id)
+                return RunOutcome(
+                    task.id,
+                    run.id,
+                    run.attempt,
+                    latest_task.status if latest_task is not None else task.status,
+                    RunStatus.ABANDONED,
+                    "Lease lost during execution; self-stopped without committing.",
+                )
+            raise
+        except Exception as exc:
+            if self.cleanup_on_failure:
+                await mgr.cleanup_worktree(handle.path, branch=handle.branch, delete_branch=True)
+            try:
+                t_after, r_after = await asyncio.to_thread(
+                    self.store.mark_run_failed,
+                    run.id,
+                    self.worker_id,
+                    error=f"Coding executor crashed: {type(exc).__name__}: {exc}",
+                )
+                return RunOutcome(t_after.id, r_after.id, r_after.attempt, t_after.status, r_after.status, r_after.error)
+            except LeaseLostError as lease_exc:
+                return RunOutcome(task.id, run.id, run.attempt, task.status, RunStatus.ABANDONED, str(lease_exc))
+        finally:
+            stop_heartbeat.set()
+            await asyncio.gather(hb_task, return_exceptions=True)
+
+        if lease_lost.is_set():
+            if self.cleanup_on_failure:
+                await mgr.cleanup_worktree(handle.path, branch=handle.branch, delete_branch=True)
+            return RunOutcome(task.id, run.id, run.attempt, task.status, RunStatus.ABANDONED, "Lease lost before artifact submission.")
+
+        # Coding worker timed out or exited non-zero -> record failure & allow bounded rework
+        if exec_res.timed_out or exec_res.exit_code != 0:
+            err_msg = (
+                f"Coding worker timed out after {self.exec_timeout_seconds}s"
+                if exec_res.timed_out
+                else f"Coding worker exited with code {exec_res.exit_code}: {exec_res.output[:400]}"
+            )
+            if self.cleanup_on_failure:
+                await mgr.cleanup_worktree(handle.path, branch=handle.branch, delete_branch=True)
+            try:
+                t_after, r_after = await asyncio.to_thread(
+                    self.store.mark_run_failed,
+                    run.id,
+                    self.worker_id,
+                    error=err_msg,
+                )
+                return RunOutcome(t_after.id, r_after.id, r_after.attempt, t_after.status, r_after.status, err_msg)
+            except LeaseLostError as lease_exc:
+                return RunOutcome(task.id, run.id, run.attempt, task.status, RunStatus.ABANDONED, str(lease_exc))
+
+        # Hard rule: exit code 0 maps ONLY to artifact_ready -> verifying (NEVER directly to done!)
+        evidence = await mgr.inspect_artifacts(
+            handle.path,
+            started_at_epoch=started_epoch,
+            base_ref=handle.base_commit,
+            exit_code=0,
+        )
+        try:
+            task, run = await asyncio.to_thread(
+                self.store.mark_run_artifact_ready,
+                run.id,
+                self.worker_id,
+                evidence=evidence,
+            )
+        except LeaseLostError as lease_exc:
+            if self.cleanup_on_failure:
+                await mgr.cleanup_worktree(handle.path, branch=handle.branch, delete_branch=True)
+            return RunOutcome(task.id, run.id, run.attempt, task.status, RunStatus.ABANDONED, str(lease_exc))
+
+        # Independent read-only verification (Stage 2 of Triple Hard Checks)
+        try:
+            verdict = await self.verifier.verify(task, run, handle, started_at_epoch=started_epoch)
+            task, run = await asyncio.to_thread(
+                self.store.record_verification_and_route,
+                run.id,
+                verdict,
+            )
+        except Exception as exc:
+            err_detail = f"Independent verifier failed: {type(exc).__name__}: {exc}"
+            task = await asyncio.to_thread(
+                self.store.transition_task,
+                task.id,
+                TaskStatus.NEEDS_HUMAN,
+                event_type="verification.error",
+                payload={"error": err_detail, "run_id": run.id},
+                idempotency_key=f"{run.id}:verification.error",
+            )
+            return RunOutcome(task.id, run.id, run.attempt, task.status, RunStatus.ABANDONED, err_detail)
+
+        if not verdict.passed:
+            if self.cleanup_on_failure:
+                await mgr.cleanup_worktree(handle.path, branch=handle.branch, delete_branch=True)
+            return RunOutcome(task.id, run.id, run.attempt, task.status, run.status, verdict.summary)
+
+        # Delivery check & external receipt (Stage 3 of Triple Hard Checks)
+        if task.acceptance.require_delivery_receipt:
+            try:
+                receipt, conflict_detail = await self.deliverer.deliver(task, run, handle, verdict)
+            except Exception as exc:
+                receipt, conflict_detail = None, f"Delivery error: {type(exc).__name__}: {exc}"
+            if receipt is None:
+                # Merge/patch conflict or delivery error: NEVER force-overwrite main; escalate to needs_human and keep branch!
+                task = await asyncio.to_thread(
+                    self.store.transition_task,
+                    task.id,
+                    TaskStatus.NEEDS_HUMAN,
+                    event_type="delivery.conflict",
+                    payload={"detail": conflict_detail, "branch": handle.branch},
+                    idempotency_key=f"{run.id}:delivery.conflict",
+                )
+                return RunOutcome(task.id, run.id, run.attempt, task.status, run.status, conflict_detail)
+            task = await asyncio.to_thread(self.store.record_delivery_receipt, task.id, receipt)
+
+        if self.cleanup_on_done:
+            await mgr.cleanup_worktree(handle.path, branch=handle.branch, delete_branch=False)
+        return RunOutcome(
+            task.id,
+            run.id,
+            run.attempt,
+            task.status,
+            run.status,
+            task.receipt.ref if task.receipt is not None else verdict.summary,
+        )
+
+    async def run_until_idle(self, *, max_steps: int = 20) -> list[RunOutcome]:
+        outcomes: list[RunOutcome] = []
+        for _ in range(max(1, max_steps)):
+            outcome = await self.run_once()
+            if outcome is None:
+                break
+            outcomes.append(outcome)
+        return outcomes
+
+    async def run_forever(self, stop_event: asyncio.Event) -> None:
+        while not stop_event.is_set():
+            try:
+                outcome = await self.run_once()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("Orchestrator worker loop iteration error: %s", exc)
+                outcome = None
+            if outcome is None:
+                try:
+                    await asyncio.wait_for(stop_event.wait(), timeout=self.poll_interval_seconds)
+                except TimeoutError:
+                    pass

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import sys
 from pathlib import Path
 from typing import Annotated
 
@@ -9,9 +10,20 @@ from pi_python import AssistantMessage, TextContent
 
 from .extensions.skills import SkillCommandError
 from .paths import AgentPaths
-from .runtime import AgentRuntime
+from .runtime import AgentRuntime, ToolRole
 from .sandbox import SandboxMode, validate_sandbox_mode
 from .tui import PersonalAgentApp
+
+_VALID_ROLES: frozenset[str] = frozenset({"interactive", "coding_worker", "verifier"})
+
+
+def _validate_role(raw: str | None) -> ToolRole | None:
+    if raw is None or not raw.strip():
+        return None
+    norm = raw.strip().lower()
+    if norm not in _VALID_ROLES:
+        raise ValueError(f"Unsupported tool role '{raw}'; expected one of: interactive, coding_worker, verifier.")
+    return norm  # type: ignore[return-value]
 
 app = typer.Typer(
     name="personal-agent",
@@ -28,6 +40,7 @@ async def _run_print(
     allow_shell: bool = False,
     sandbox_mode: SandboxMode = "host",
     docker_image: str | None = None,
+    tool_role: ToolRole | None = None,
 ) -> int:
     try:
         runtime = AgentRuntime(
@@ -38,6 +51,7 @@ async def _run_print(
             allow_shell=allow_shell,
             sandbox_mode=sandbox_mode,
             docker_image=docker_image,
+            tool_role=tool_role,
         )
     except (KeyError, ValueError, PermissionError, FileNotFoundError) as exc:
         typer.echo(f"错误：{exc}", err=True)
@@ -87,9 +101,14 @@ def main(
         str | None,
         typer.Option("--docker-image", help="Docker image used when --sandbox docker is enabled."),
     ] = None,
+    role: Annotated[
+        str | None,
+        typer.Option("--role", help="Optional tool role override: 'interactive', 'coding_worker', or 'verifier'."),
+    ] = None,
 ) -> None:
     try:
         sandbox_mode = validate_sandbox_mode(sandbox)
+        tool_role = _validate_role(role)
     except ValueError as exc:
         typer.echo(f"错误：{exc}", err=True)
         raise typer.Exit(code=2)
@@ -98,14 +117,19 @@ def main(
         if sandbox_mode == "docker" and not allow_shell:
             typer.echo("错误：--print 模式下使用 --sandbox docker 时必须同时传入 --allow-shell。", err=True)
             raise typer.Exit(code=2)
+        resolved_prompt = sys.stdin.read() if prompt == "-" else prompt
+        if not resolved_prompt.strip():
+            typer.echo("错误：输入提示词为空。", err=True)
+            raise typer.Exit(code=2)
         code = asyncio.run(
             _run_print(
-                prompt,
+                resolved_prompt,
                 workspace,
                 resume,
                 allow_shell=allow_shell,
                 sandbox_mode=sandbox_mode,
                 docker_image=docker_image,
+                tool_role=tool_role,
             )
         )
         raise typer.Exit(code=code)
@@ -119,6 +143,8 @@ def main(
             allow_shell=True,
             sandbox_mode=sandbox_mode,
             docker_image=docker_image,
+            tool_role=tool_role,
+            auto_start_orchestrator=True,
         )
     except (KeyError, ValueError, PermissionError, FileNotFoundError) as exc:
         typer.echo(f"错误：{exc}", err=True)
