@@ -85,7 +85,9 @@ def create_orchestrator_tools(
     ) -> str:
         """Dispatch a well-scoped, independently verifiable coding task to a background Coding Agent in an isolated git worktree.
 
-        Only use when the task is multi-step/long-running, parallelizable, or requires worktree isolation + independent verification.
+        Use for multi-step or parallelizable code edits requiring worktree isolation, deterministic verification, and patch delivery.
+        For parallel read-only research, review, or lightweight reasoning tasks without code edits, use `run_subagents` instead.
+        Live subagent thinking & tool progress stream directly to the user's TUI as numbered collapsible cards (Subagent #1, #2, ...).
         Requires at least one deterministic check (`[{"name": "pytest", "command": "pytest -q"}]`) or `required_artifacts`.
         """
         parsed_checks = tuple(
