@@ -123,12 +123,17 @@ class PersistentRouterSessionHandler:
         self._runtime: Any | None = None
         self._lock = asyncio.Lock()
 
-    def _ensure_runtime(self) -> Any:
+    async def _ensure_runtime(self) -> Any:
         saved_sid = self.daemon_store.get_state("router_session_id").strip() or None
         if self._runtime is not None:
-            # If user ran `/router reset`, router_session_id in DB changed/cleared -> re-initialize cleanly
+            # If user ran `/router reset`, close old AgentRuntime cleanly before creating a fresh one.
             if saved_sid != self._runtime.session.id:
+                old_rt = self._runtime
                 self._runtime = None
+                try:
+                    await old_rt.aclose()
+                except Exception:
+                    logger.debug("Failed to close old router runtime on reset", exc_info=True)
         if self._runtime is None:
             rt = self._runtime_factory(saved_sid)
             if not saved_sid or rt.session.id != saved_sid:
@@ -146,7 +151,7 @@ class PersistentRouterSessionHandler:
 
     async def handle_event(self, event: EventRecord) -> RouterDecision:
         async with self._lock:
-            rt = self._ensure_runtime()
+            rt = await self._ensure_runtime()
             if not rt.is_ready:
                 # Graceful deterministic fallback when no LLM profile is configured
                 return RouterDecision(

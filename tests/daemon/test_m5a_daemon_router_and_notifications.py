@@ -517,3 +517,157 @@ async def test_dedicated_ses_router_role_isolation_pause_reset_and_m4_approval_l
 
     await rt_router.aclose()
     await rt_ui.aclose()
+
+
+@pytest.mark.asyncio
+async def test_pr24_review_fixes_connection_close_exact_id_cas_router_reset_aclose_regex_and_toast_kill(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PR #24 fixes #1-#5: SQLite close, exact-ID approval CAS, /router reset aclose, regex validation, toast kill."""
+    import sqlite3
+    import sys
+
+    from personal_agent.daemon.notifiers import WindowsToastNotifier
+    from personal_agent.daemon.models import NotificationRecord
+
+    # 1. DaemonStore._connect() closes SQLite connection cleanly on context exit
+    store = DaemonStore(tmp_path / "daemon.db")
+    with store._connect() as conn:
+        assert conn.execute("SELECT 1;").fetchone()[0] == 1
+    with pytest.raises(sqlite3.ProgrammingError):
+        conn.execute("SELECT 1;")
+
+    # 2. Exact-ID CAS in /approve yes does NOT hijack an earlier approved mail_send item
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    paths = AgentPaths(home=tmp_path / "pa-home")
+    daemon_store = DaemonStore(paths.daemon_db_path)
+    orch_store = OrchestratorStore(paths.orchestrator_db_path)
+    task = orch_store.create_task(
+        spec=TaskSpec(title="T", goal="G", repo_path=str(repo), scope_paths=("a.txt",), max_attempts=1),
+        acceptance=AcceptanceCriteria(required_artifacts=("a.txt",)),
+        auto_plan_done=True,
+    )
+    orch_store.claim_next_run("w1")
+    orch_store.transition_task(
+        task.id,
+        TaskStatus.NEEDS_HUMAN,
+        event_type="manual.escalate",
+        payload={},
+        idempotency_key=f"{task.id}:esc",
+    )
+    apr_mail, _ = daemon_store.create_approval(
+        kind="mail_send",
+        title="Earlier mail draft",
+        summary="send to bob",
+        payload={"to": "bob@example.com"},
+    )
+    daemon_store.decide_approval(apr_mail.id, approve=True)
+
+    apr_resume, _ = daemon_store.create_approval(
+        kind="task_resume",
+        title="Resume task",
+        summary="resume",
+        payload={"task_id": task.id, "extra_attempts": 1},
+    )
+    rt_ui = AgentRuntime(
+        cwd=repo,
+        paths=paths,
+        provider=ScriptedProvider([]),
+        model="mock",
+        orchestrator_store=orch_store,
+        auto_start_orchestrator=False,
+    )
+    cmds = create_default_command_registry()
+    res = await cmds.execute(rt_ui, f"/approve yes {apr_resume.id} go ahead")
+    assert not res.is_error
+    # Earlier mail_send MUST remain untouched in APPROVED (never stuck in EXECUTING!)
+    assert daemon_store.get_approval(apr_mail.id).status == ApprovalStatus.APPROVED  # type: ignore[union-attr]
+    assert daemon_store.get_approval(apr_resume.id).status == ApprovalStatus.EXECUTED  # type: ignore[union-attr]
+    await rt_ui.aclose()
+
+    # 3. PersistentRouterSessionHandler awaits old_rt.aclose() when /router reset clears router_session_id
+    closed_ids: list[str] = []
+
+    class _FakeRouterRT:
+        def __init__(self, sid: str) -> None:
+            self.session = type("S", (), {"id": sid})()
+            self.is_ready = False
+
+        def rename_session(self, _title: str) -> None:
+            pass
+
+        async def aclose(self) -> None:
+            closed_ids.append(self.session.id)
+
+    created_counter = [0]
+
+    def _factory(_sid: str | None) -> _FakeRouterRT:
+        created_counter[0] += 1
+        return _FakeRouterRT(f"ses_fake_{created_counter[0]}")
+
+    handler = PersistentRouterSessionHandler(daemon_store=store, runtime_factory=_factory)
+    ev1, _ = store.enqueue_event(
+        InboundEventSpec(source="mail", event_type="e", dedupe_key="k1", title="T1", requires_router_llm=True)
+    )
+    await handler.handle_event(ev1)
+    assert store.get_state("router_session_id") == "ses_fake_1"
+    # Simulate `/router reset`
+    store.set_state("router_session_id", "")
+    ev2, _ = store.enqueue_event(
+        InboundEventSpec(source="mail", event_type="e", dedupe_key="k2", title="T2", requires_router_llm=True)
+    )
+    await handler.handle_event(ev2)
+    assert closed_ids == ["ses_fake_1"]
+    assert store.get_state("router_session_id") == "ses_fake_2"
+    await handler.aclose()
+    assert closed_ids == ["ses_fake_1", "ses_fake_2"]
+
+    # 4. RouterRule rejects invalid regex at config load / validation time
+    with pytest.raises(ValueError, match="Invalid regex"):
+        RouterRule(source="mail", match_text="[unclosed", action=RouteAction.ARCHIVE)
+
+    # 5. WindowsToastNotifier kills & reaps subprocess on timeout
+    killed = [False]
+    waited = [False]
+
+    class _SlowProc:
+        returncode = None
+
+        async def communicate(self) -> tuple[bytes, bytes]:
+            await asyncio.sleep(10.0)
+            return b"", b""
+
+        def kill(self) -> None:
+            killed[0] = True
+
+        async def wait(self) -> int:
+            waited[0] = True
+            self.returncode = -9
+            return -9
+
+    async def _fake_exec(*_args: Any, **_kwargs: Any) -> _SlowProc:
+        return _SlowProc()
+
+    async def _fast_wait_for(coro: Any, timeout: float | None = None) -> Any:
+        if timeout == 5.0:
+            coro.close()
+            raise TimeoutError()
+        return await coro
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _fake_exec)
+    monkeypatch.setattr(asyncio, "wait_for", _fast_wait_for)
+    toast = WindowsToastNotifier()
+    res_toast = await toast.send(
+        NotificationRecord(
+            id="ntf_t",
+            level=NotificationLevel.INFO,
+            title="Hello",
+            body="World",
+            created_at="2026-11-26T10:00:00+00:00",
+        )
+    )
+    assert res_toast.ok is False
+    assert killed[0] is True and waited[0] is True
+

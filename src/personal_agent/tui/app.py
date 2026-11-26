@@ -381,6 +381,8 @@ class PersonalAgentApp(App[None]):
         self._last_activity_group: Collapsible | None = None
         self._subagent_cards: dict[int, _SubagentCardState] = {}
         self._subagent_flush_timer: Timer | None = None
+        self._daemon_badge_cache: tuple[int, int] = (0, 0)
+        self._daemon_badge_checked_at: float = 0.0
         self._pending_approval: asyncio.Future[ApprovalOutcome] | None = None
         self._pending_approval_session_key: str = ""
         self._activity_phase = "Working"
@@ -445,11 +447,19 @@ class PersonalAgentApp(App[None]):
         )
         badge_parts: list[str] = []
         try:
-            counts = self.runtime.daemon_store.summary_counts()
-            if counts["unread_notifications"]:
-                badge_parts.append(f"[#a7f3f0]inbox:{counts['unread_notifications']}[/]")
-            if counts["pending_approvals"]:
-                badge_parts.append(f"[#f59e0b]approve:{counts['pending_approvals']}[/]")
+            now_mono = time.monotonic()
+            if state == "ready" or (now_mono - self._daemon_badge_checked_at) >= 1.5:
+                counts = self.runtime.daemon_store.summary_counts()
+                self._daemon_badge_cache = (
+                    int(counts["unread_notifications"]),
+                    int(counts["pending_approvals"]),
+                )
+                self._daemon_badge_checked_at = now_mono
+            unread_cnt, approve_cnt = self._daemon_badge_cache
+            if unread_cnt:
+                badge_parts.append(f"[#a7f3f0]inbox:{unread_cnt}[/]")
+            if approve_cnt:
+                badge_parts.append(f"[#f59e0b]approve:{approve_cnt}[/]")
         except Exception:
             pass
         badge_suffix = f"  [#526070]|[/]  {' · '.join(badge_parts)}" if badge_parts else ""

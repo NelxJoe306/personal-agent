@@ -10,7 +10,13 @@ from typing import Any, Protocol
 import httpx
 
 from ..permissions import redact_audit_text
-from ..web_tools import DnsResolver, USER_AGENT, validate_public_url
+from ..web_tools import (
+    USER_AGENT,
+    DnsResolver,
+    _PinnedAsyncHTTPTransport,
+    _PinnedDnsBackend,
+    validate_public_url,
+)
 from .models import (
     NOTIFICATION_LEVEL_ORDER,
     NotificationLevel,
@@ -138,9 +144,14 @@ class WebhookNotifier:
 
         json_body, raw_bytes, extra_headers = _format_webhook_request(self.target, notification)
         headers = {"User-Agent": USER_AGENT, **extra_headers}
+        transport = self._transport
+        if transport is None:
+            backend = _PinnedDnsBackend()
+            backend.set_pin(validated.host, validated.port, validated.ips)
+            transport = _PinnedAsyncHTTPTransport(backend)
         try:
             async with httpx.AsyncClient(
-                transport=self._transport,
+                transport=transport,
                 timeout=self.target.timeout_seconds,
                 follow_redirects=False,
             ) as client:
@@ -189,6 +200,7 @@ class WindowsToastNotifier:
         env = dict(os.environ)
         env["PA_TOAST_TITLE"] = f"Personal Agent · {notification.title}"[:120]
         env["PA_TOAST_BODY"] = (notification.body or notification.title)[:240]
+        proc: asyncio.subprocess.Process | None = None
         try:
             proc = await asyncio.create_subprocess_exec(
                 "powershell",
@@ -205,6 +217,19 @@ class WindowsToastNotifier:
                 return DeliveryResult(channel=self.name, ok=True, detail="shown")
             err = stderr.decode("utf-8", errors="replace").strip()[:160]
             return DeliveryResult(channel=self.name, ok=False, detail=err or f"exit={proc.returncode}")
+        except (TimeoutError, asyncio.CancelledError) as exc:
+            if proc is not None and proc.returncode is None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=2.0)
+                except Exception:
+                    pass
+            if isinstance(exc, asyncio.CancelledError):
+                raise
+            return DeliveryResult(channel=self.name, ok=False, detail="TimeoutError: toast timed out")
         except Exception as exc:
             return DeliveryResult(channel=self.name, ok=False, detail=f"{type(exc).__name__}: {exc}"[:160])
 

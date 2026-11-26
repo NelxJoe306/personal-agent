@@ -233,6 +233,16 @@ class RouterRule(BaseModel):
     action: RouteAction
     priority_override: EventPriority | None = None
 
+    @field_validator("match_text")
+    @classmethod
+    def _validate_regex(cls, v: str) -> str:
+        if v:
+            try:
+                re.compile(v)
+            except re.error as exc:
+                raise ValueError(f"Invalid regex in RouterRule.match_text {v!r}: {exc}") from exc
+        return v
+
 
 WebhookKind = Literal["generic", "feishu", "wecom", "bark", "ntfy", "telegram"]
 

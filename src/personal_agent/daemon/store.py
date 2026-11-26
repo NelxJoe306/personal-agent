@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import contextlib
 import json
 import sqlite3
+from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -42,13 +44,17 @@ class DaemonStore:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._init_schema()
 
-    def _connect(self) -> sqlite3.Connection:
+    @contextlib.contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
         conn = sqlite3.connect(str(self.db_path), timeout=10.0, isolation_level=None)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL;")
-        conn.execute("PRAGMA foreign_keys=ON;")
-        conn.execute("PRAGMA busy_timeout=5000;")
-        return conn
+        try:
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("PRAGMA foreign_keys=ON;")
+            conn.execute("PRAGMA busy_timeout=5000;")
+            yield conn
+        finally:
+            conn.close()
 
     def _init_schema(self) -> None:
         with self._connect() as conn:
@@ -605,21 +611,41 @@ class DaemonStore:
                 conn.execute("ROLLBACK;")
                 raise
 
-    def claim_next_approved_for_execution(self, *, now: datetime | None = None) -> ApprovalRecord | None:
+    def claim_approval_for_execution(
+        self,
+        approval_id: str,
+        *,
+        now: datetime | None = None,
+    ) -> ApprovalRecord | None:
+        """Atomically CAS one specific `approved` record by ID to `executing` without touching other approvals."""
+        return self.claim_next_approved_for_execution(approval_id=approval_id, now=now)
+
+    def claim_next_approved_for_execution(
+        self,
+        *,
+        approval_id: str | None = None,
+        now: datetime | None = None,
+    ) -> ApprovalRecord | None:
         """Atomically CAS one `approved` record to `executing` so external side effects run at most once."""
         now_iso = _fmt_ts(_now_utc(now))
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE;")
             try:
-                row = conn.execute(
-                    """
-                    SELECT * FROM pending_approvals
-                    WHERE status = ?
-                    ORDER BY decided_at ASC, created_at ASC
-                    LIMIT 1;
-                    """,
-                    (ApprovalStatus.APPROVED.value,),
-                ).fetchone()
+                if approval_id is not None:
+                    row = conn.execute(
+                        "SELECT * FROM pending_approvals WHERE id = ? AND status = ?;",
+                        (approval_id.strip(), ApprovalStatus.APPROVED.value),
+                    ).fetchone()
+                else:
+                    row = conn.execute(
+                        """
+                        SELECT * FROM pending_approvals
+                        WHERE status = ?
+                        ORDER BY decided_at ASC, created_at ASC
+                        LIMIT 1;
+                        """,
+                        (ApprovalStatus.APPROVED.value,),
+                    ).fetchone()
                 if row is None:
                     conn.execute("COMMIT;")
                     return None

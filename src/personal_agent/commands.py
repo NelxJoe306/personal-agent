@@ -626,11 +626,11 @@ def create_default_command_registry() -> CommandRegistry:
         if not approve:
             return CommandResult(output=f"[#ff4f4f]✖[/] 已拒绝审批项 [#a7f3f0]{escape_markup(decided.id)}[/]。")
 
-        # If daemon is not running separately and this is a local `task_resume`, execute immediately via CAS.
+        # If daemon is not running separately and this is a local `task_resume`, execute immediately via exact-ID CAS.
         running, _pid = probe_daemon_lock(runtime.paths.daemon_lock_path)
         if not running and decided.kind == "task_resume":
-            claimed = await asyncio.to_thread(runtime.daemon_store.claim_next_approved_for_execution)
-            if claimed is not None and claimed.id == decided.id:
+            claimed = await asyncio.to_thread(runtime.daemon_store.claim_approval_for_execution, decided.id)
+            if claimed is not None:
                 try:
                     exec_res = await TaskResumeApprovalExecutor(runtime.orchestrator_store).execute(claimed)
                     await asyncio.to_thread(
