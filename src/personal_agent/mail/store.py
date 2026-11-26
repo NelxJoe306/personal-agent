@@ -96,6 +96,7 @@ class MailStore:
                     thread_id TEXT NOT NULL REFERENCES mail_threads(id) ON DELETE CASCADE,
                     provider_thread_id TEXT NOT NULL DEFAULT '',
                     from_addr TEXT NOT NULL DEFAULT '',
+                    reply_to_addrs_json TEXT NOT NULL DEFAULT '[]',
                     to_addrs_json TEXT NOT NULL DEFAULT '[]',
                     cc_addrs_json TEXT NOT NULL DEFAULT '[]',
                     subject TEXT NOT NULL DEFAULT '',
@@ -167,6 +168,9 @@ class MailStore:
             )
             row = conn.execute("SELECT value FROM mail_meta WHERE key = 'schema_version';").fetchone()
             cur_ver = int(row["value"]) if row is not None and str(row["value"]).isdigit() else 0
+            msg_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(mail_messages);").fetchall()}
+            if "reply_to_addrs_json" not in msg_cols:
+                conn.execute("ALTER TABLE mail_messages ADD COLUMN reply_to_addrs_json TEXT NOT NULL DEFAULT '[]';")
             if cur_ver < MAIL_SCHEMA_VERSION:
                 conn.execute(
                     "INSERT OR REPLACE INTO mail_meta(key, value) VALUES ('schema_version', ?);",
@@ -188,6 +192,7 @@ class MailStore:
             ).fetchone()
             if row is None:
                 return {
+                    "exists": False,
                     "account_id": account_id.strip(),
                     "folder": folder.strip() or "INBOX",
                     "uid_validity": 0,
@@ -196,6 +201,7 @@ class MailStore:
                     "updated_at": "",
                 }
             return {
+                "exists": True,
                 "account_id": str(row["account_id"]),
                 "folder": str(row["folder"]),
                 "uid_validity": int(row["uid_validity"]),
@@ -275,6 +281,11 @@ class MailStore:
             thread_id=str(row["thread_id"]),
             provider_thread_id=str(row["provider_thread_id"]),
             from_addr=str(row["from_addr"]),
+            reply_to_addrs=tuple(
+                json.loads(str(row["reply_to_addrs_json"]) or "[]")
+                if "reply_to_addrs_json" in row.keys()
+                else []
+            ),
             to_addrs=tuple(json.loads(str(row["to_addrs_json"]) or "[]")),
             cc_addrs=tuple(json.loads(str(row["cc_addrs_json"]) or "[]")),
             subject=str(row["subject"]),
@@ -520,11 +531,11 @@ class MailStore:
                     """
                     INSERT INTO mail_messages(
                         id, account_id, provider_msg_id, rfc_message_id, in_reply_to, references_json,
-                        thread_id, provider_thread_id, from_addr, to_addrs_json, cc_addrs_json,
+                        thread_id, provider_thread_id, from_addr, reply_to_addrs_json, to_addrs_json, cc_addrs_json,
                         subject, received_at, size, has_attachments, body_text_ref, raw_ref,
                         raw_artifact_id, snippet, is_outbound, created_at
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
                     """,
                     (
                         mid,
@@ -536,6 +547,7 @@ class MailStore:
                         thread_id,
                         raw.provider_thread_id.strip(),
                         parsed.from_addr,
+                        json.dumps(list(parsed.reply_to_addrs), ensure_ascii=False),
                         json.dumps(list(parsed.to_addrs), ensure_ascii=False),
                         json.dumps(list(parsed.cc_addrs), ensure_ascii=False),
                         parsed.subject,

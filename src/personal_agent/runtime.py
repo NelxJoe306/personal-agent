@@ -759,14 +759,21 @@ class AgentRuntime:
                 for t in self.harness.create_harness_tools(permission_gate=self.permissions)
                 if getattr(t, "permission_tier", "") == "read-only"
             ]
-            readonly_mail = create_mail_tools(
-                self.mail_store,
-                self.daemon_store,
-                mail_config=self.mail_config,
-                mail_config_getter=self.reload_mail_config,
-                permission_gate=self.permissions,
-                include_drafts=False,
-                session_id_getter=session_id_getter,
+            # Headless `--role verifier` is strictly isolated from private personal emails;
+            # interactive `/mode plan` (tool_role is None) keeps L0 read-only mail inspection.
+            is_interactive_plan = role is None and self.tool_role is None and self.permissions.mode == "plan"
+            readonly_mail = (
+                create_mail_tools(
+                    self.mail_store,
+                    self.daemon_store,
+                    mail_config=self.mail_config,
+                    mail_config_getter=self.reload_mail_config,
+                    permission_gate=self.permissions,
+                    include_drafts=False,
+                    session_id_getter=session_id_getter,
+                )
+                if is_interactive_plan
+                else []
             )
             return [
                 *readonly_coding,

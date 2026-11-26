@@ -204,6 +204,7 @@ class ParsedEmail:
     in_reply_to: str
     references: tuple[str, ...]
     from_addr: str
+    reply_to_addrs: tuple[str, ...]
     to_addrs: tuple[str, ...]
     cc_addrs: tuple[str, ...]
     subject: str
@@ -227,6 +228,7 @@ def parse_raw_email(raw_eml: bytes, *, fallback_received_at: str = "") -> Parsed
 
     from_list = _extract_addresses(msg.get_all("From", []))
     from_addr = from_list[0] if from_list else _decode_mime_header(msg.get("From") or "")
+    reply_to_addrs = _extract_addresses(msg.get_all("Reply-To", []))
     to_addrs = _extract_addresses(msg.get_all("To", []))
     cc_addrs = _extract_addresses(msg.get_all("Cc", []))
     subject = _decode_mime_header(msg.get("Subject") or "")
@@ -309,6 +311,7 @@ def parse_raw_email(raw_eml: bytes, *, fallback_received_at: str = "") -> Parsed
         in_reply_to=in_reply_to,
         references=references,
         from_addr=from_addr,
+        reply_to_addrs=reply_to_addrs,
         to_addrs=to_addrs,
         cc_addrs=cc_addrs,
         subject=subject,

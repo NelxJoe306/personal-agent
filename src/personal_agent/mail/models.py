@@ -191,6 +191,7 @@ class MailMessageRecord(BaseModel):
     thread_id: str
     provider_thread_id: str = ""
     from_addr: str = ""
+    reply_to_addrs: tuple[str, ...] = ()
     to_addrs: tuple[str, ...] = ()
     cc_addrs: tuple[str, ...] = ()
     subject: str = ""

@@ -99,6 +99,7 @@ def create_mail_tools(
                 "rfc_message_id": msg.rfc_message_id,
                 "in_reply_to": msg.in_reply_to,
                 "from": msg.from_addr,
+                "reply_to": list(msg.reply_to_addrs),
                 "to": list(msg.to_addrs),
                 "cc": list(msg.cc_addrs),
                 "subject": msg.subject,
@@ -250,10 +251,15 @@ def create_mail_tools(
         own_lower = account.email_address.lower() if account is not None else ""
 
         to_list: list[str] = []
-        if orig.from_addr and orig.from_addr.lower() != own_lower:
-            to_list.append(orig.from_addr)
-        elif orig.to_addrs:
-            to_list.extend(orig.to_addrs)
+        # RFC-5322: prefer explicit Reply-To header addresses over From when replying
+        for addr in orig.reply_to_addrs:
+            if addr and addr.lower() != own_lower and addr.lower() not in {x.lower() for x in to_list}:
+                to_list.append(addr)
+        if not to_list:
+            if orig.from_addr and orig.from_addr.lower() != own_lower:
+                to_list.append(orig.from_addr)
+            elif orig.to_addrs:
+                to_list.extend(orig.to_addrs)
         if not to_list:
             raise ValueError(f"Cannot infer reply recipient for message {clean_id}.")
 

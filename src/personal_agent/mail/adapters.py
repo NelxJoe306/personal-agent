@@ -278,6 +278,19 @@ class ImapSmtpMailAdapter:
                 return bytes(item[1])
         return None
 
+    @staticmethod
+    def _is_uid_still_present(conn: Any, uid: int) -> bool:
+        """Probe whether a UID still exists on the server (distinguishes expunged mail from transient empty fetch)."""
+        try:
+            s_typ, s_data = conn.uid("SEARCH", None, f"UID {uid}:{uid}")
+            if s_typ != "OK":
+                return True  # Treat uncertain search error as still present so we safely hold the cursor
+            raw_ids = s_data[0] if s_data and s_data[0] else b""
+            found = {int(x) for x in raw_ids.split() if x.isdigit()}
+            return uid in found
+        except Exception:
+            return True
+
     def _sync_with_conn_sync(
         self,
         conn: Any,
@@ -291,10 +304,12 @@ class ImapSmtpMailAdapter:
 
         uid_validity = self._extract_uid_validity(conn)
         cursor = store.get_sync_cursor(self.account.id, folder)
+        has_cursor = bool(cursor.get("exists"))
         prev_validity = int(cursor["uid_validity"])
         last_seen_uid = int(cursor["last_seen_uid"])
 
-        if prev_validity == 0 or (uid_validity and prev_validity != uid_validity):
+        validity_changed = bool(has_cursor and uid_validity and prev_validity and prev_validity != uid_validity)
+        if not has_cursor or validity_changed:
             # Initial sync or UIDVALIDITY reset: fetch bounded tail to avoid pulling decades of archive
             s_typ, s_data = conn.uid("SEARCH", None, "ALL")
             if s_typ != "OK":
@@ -310,7 +325,7 @@ class ImapSmtpMailAdapter:
             target_uids = sorted(uid for uid in (int(x) for x in raw_ids.split() if x.isdigit()) if uid > last_seen_uid)
 
         ingested: list[MailMessageRecord] = []
-        max_uid = last_seen_uid if (prev_validity == uid_validity and prev_validity != 0) else 0
+        max_uid = 0 if (not has_cursor or validity_changed) else last_seen_uid
         gap_encountered = False
 
         for uid in target_uids:
@@ -327,8 +342,23 @@ class ImapSmtpMailAdapter:
                 continue
             raw_bytes = self._extract_rfc822_bytes(f_data)
             if not raw_bytes:
+                if not self._is_uid_still_present(conn, uid):
+                    logger.info(
+                        "IMAP UID %d was expunged/deleted on server for %s; advancing cursor past it.",
+                        uid,
+                        self.account.id,
+                    )
+                    if not gap_encountered:
+                        max_uid = max(max_uid, uid)
+                        store.set_sync_cursor(
+                            self.account.id,
+                            folder=folder,
+                            uid_validity=uid_validity,
+                            last_seen_uid=max_uid,
+                        )
+                    continue
                 logger.warning(
-                    "IMAP UID FETCH %d returned empty payload for %s; holding cursor at UID %d for retry.",
+                    "IMAP UID FETCH %d returned empty payload for %s while UID still exists; holding cursor at UID %d.",
                     uid,
                     self.account.id,
                     max_uid,
@@ -363,7 +393,7 @@ class ImapSmtpMailAdapter:
                     last_seen_uid=max_uid,
                 )
 
-        if not target_uids and uid_validity and uid_validity != prev_validity:
+        if not target_uids and (not has_cursor or validity_changed):
             store.set_sync_cursor(
                 self.account.id,
                 folder=folder,

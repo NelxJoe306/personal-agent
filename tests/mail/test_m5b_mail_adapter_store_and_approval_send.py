@@ -569,14 +569,22 @@ async def test_l0_readonly_and_l1_approval_send_gate_with_daemon_and_role_isolat
         mail_adapters={"main_box": adapter},
     )
     try:
-        # Role isolation check: interactive has L0+L1, verifier has L0 only, router & coding_worker have NONE
+        # Role isolation check: interactive has L0+L1, interactive /mode plan has L0 only,
+        # explicit headless verifier, router, and coding_worker have NONE
         interactive_tools = {t.name: t for t in rt.list_tools_objects()} if hasattr(rt, "list_tools_objects") else {t.name: t for t in rt._tools}
         for name in ("search_emails", "get_email", "list_threads", "send_email", "reply_email"):
             assert name in interactive_tools
 
         verifier_names = {t.name for t in rt._assemble_builtin_tools(role="verifier")}
-        assert {"search_emails", "get_email", "list_threads"}.issubset(verifier_names)
-        assert "send_email" not in verifier_names and "reply_email" not in verifier_names
+        for name in ("search_emails", "get_email", "list_threads", "send_email", "reply_email"):
+            assert name not in verifier_names
+
+        # Interactive /mode plan retains L0 read-only mail tools without L1 send/reply
+        rt.set_permission_mode("plan")
+        plan_names = {t.name for t in rt._assemble_builtin_tools()}
+        assert {"search_emails", "get_email", "list_threads"}.issubset(plan_names)
+        assert "send_email" not in plan_names and "reply_email" not in plan_names
+        rt.set_permission_mode("default")
 
         router_names = {t.name for t in rt._assemble_builtin_tools(role="router")}
         for name in ("search_emails", "get_email", "list_threads", "send_email", "reply_email"):
@@ -1117,5 +1125,167 @@ async def test_pr27_round2_approval_show_cc_cursor_gap_tls_threading_archive_fts
         encoding="utf-8",
     )
     assert "new_box" in dyn_exec._resolve_adapters()
+
+
+@pytest.mark.asyncio
+async def test_pr27_round3_reply_to_expunged_uid_missing_uidvalidity_and_verifier_isolation(
+    tmp_path: Path,
+) -> None:
+    # 1. Reply-To header takes precedence over From in reply_email & appears in get_email
+    paths = AgentPaths(home=tmp_path / "reply_to_home")
+    account = MailAccountConfig(
+        id="rt_box",
+        adapter="imap_smtp",
+        email_address="assistant@mybox.example",
+        imap_host="imap.example.com",
+        smtp_host="smtp.example.com",
+        password="secret",
+    )
+    msg_obj = EmailMessage()
+    msg_obj["Message-ID"] = "<ticket-99@saas.example>"
+    msg_obj["From"] = "noreply@saas.example"
+    msg_obj["Reply-To"] = "Support Agent <agent-42@support.saas.example>"
+    msg_obj["To"] = "assistant@mybox.example"
+    msg_obj["Subject"] = "Ticket #99 Update"
+    msg_obj["Date"] = "Thu, 26 Nov 2026 12:00:00 +0000"
+    msg_obj.set_content("Please reply with your account number.")
+
+    rt = AgentRuntime(
+        cwd=tmp_path,
+        paths=paths,
+        provider=ScriptedProvider([]),
+        model="mock",
+        auto_start_orchestrator=False,
+        mail_config=MailConfig(accounts=(account,)),
+    )
+    try:
+        ingested, _ = rt.mail_store.ingest_raw_email(
+            RawInboundMessage(
+                account_id="rt_box",
+                provider_msg_id="<ticket-99@saas.example>",
+                raw_eml=msg_obj.as_bytes(),
+            )
+        )
+        assert ingested.reply_to_addrs == ("agent-42@support.saas.example",)
+
+        tools = {t.name: t for t in rt._tools}
+        get_out = await tools["get_email"].execute({"message_id": ingested.id}, None)
+        assert "agent-42@support.saas.example" in get_out
+
+        reply_out = json.loads(
+            await tools["reply_email"].execute({"message_id": ingested.id, "body": "Here is my ID."}, None)
+        )
+        assert reply_out["to"] == ["agent-42@support.saas.example"]
+        assert "noreply@saas.example" not in reply_out["to"]
+    finally:
+        await rt.aclose()
+
+    # 2. Expunged/deleted UID on server (FETCH OK empty + UID SEARCH confirms UID gone) advances cursor cleanly
+    exp_store = MailStore(tmp_path / "exp_mail.db", blobs=LocalBlobStore(tmp_path / "exp_blobs"))
+    exp_daemon = DaemonStore(tmp_path / "exp_daemon.db")
+    mailbox: dict[int, bytes] = {
+        1: _make_raw_eml(
+            message_id="<exp-1@example.com>",
+            from_addr="a@example.com",
+            to_addr="assistant@mybox.example",
+            subject="Keep 1",
+            body_text="First",
+        ),
+        2: _make_raw_eml(
+            message_id="<exp-2@example.com>",
+            from_addr="b@example.com",
+            to_addr="assistant@mybox.example",
+            subject="Deleted mid-sync",
+            body_text="Gone",
+        ),
+        3: _make_raw_eml(
+            message_id="<exp-3@example.com>",
+            from_addr="c@example.com",
+            to_addr="assistant@mybox.example",
+            subject="Keep 3",
+            body_text="Third",
+        ),
+    }
+
+    class _ExpungedMidSyncIMAP(_FakeIMAPConnection):
+        def uid(self, command: str, *args: Any) -> tuple[str, list[Any]]:
+            if command.upper() == "FETCH" and int(str(args[0])) == 2:
+                # Simulate UID 2 deleted on server right after initial UID SEARCH
+                self.mailbox.pop(2, None)
+                return "OK", [None]
+            if command.upper() == "SEARCH":
+                crit = str(args[-1])
+                m = re.match(r"UID\s+(\d+):(\d+)$", crit, re.IGNORECASE)
+                if m:
+                    lo, hi = int(m.group(1)), int(m.group(2))
+                    matched = [u for u in sorted(self.mailbox.keys()) if lo <= u <= hi]
+                    return "OK", [" ".join(str(u) for u in matched).encode("ascii")]
+            return super().uid(command, *args)
+
+    exp_adapter = ImapSmtpMailAdapter(
+        account,
+        imap_factory=lambda _acc: _ExpungedMidSyncIMAP(mailbox, uid_validity=888),
+    )
+    synced = await exp_adapter.sync_and_enqueue(exp_store, exp_daemon.enqueue_event)
+    assert len(synced) == 2
+    # Cursor MUST advance to 3 (NOT get permanently wedged at 1 by deleted UID 2!)
+    assert exp_store.get_sync_cursor("rt_box", "INBOX")["last_seen_uid"] == 3
+
+    # 3. Missing UIDVALIDITY (0) still uses incremental UID SEARCH after first sync (not SEARCH ALL every time)
+    nv_store = MailStore(tmp_path / "nv_mail.db", blobs=LocalBlobStore(tmp_path / "nv_blobs"))
+    search_criteria: list[str] = []
+    nv_mailbox: dict[int, bytes] = {
+        1: _make_raw_eml(
+            message_id="<nv-1@example.com>",
+            from_addr="a@example.com",
+            to_addr="assistant@mybox.example",
+            subject="No Validity 1",
+            body_text="Body 1",
+        ),
+    }
+
+    class _RecordingNoValidityIMAP(_FakeIMAPConnection):
+        def uid(self, command: str, *args: Any) -> tuple[str, list[Any]]:
+            if command.upper() == "SEARCH":
+                search_criteria.append(str(args[-1]))
+            return super().uid(command, *args)
+
+    nv_adapter = ImapSmtpMailAdapter(
+        account,
+        imap_factory=lambda _acc: _RecordingNoValidityIMAP(nv_mailbox, uid_validity=0),
+    )
+    await nv_adapter.sync_and_enqueue(nv_store)
+    assert nv_store.get_sync_cursor("rt_box", "INBOX")["exists"] is True
+    assert nv_store.get_sync_cursor("rt_box", "INBOX")["last_seen_uid"] == 1
+    assert search_criteria == ["ALL"]
+
+    nv_mailbox[2] = _make_raw_eml(
+        message_id="<nv-2@example.com>",
+        from_addr="b@example.com",
+        to_addr="assistant@mybox.example",
+        subject="No Validity 2",
+        body_text="Body 2",
+    )
+    synced_2 = await nv_adapter.sync_and_enqueue(nv_store)
+    assert len(synced_2) == 1
+    assert search_criteria[-1] == "UID 2:*"
+    assert nv_store.get_sync_cursor("rt_box", "INBOX")["last_seen_uid"] == 2
+
+    # 4. Headless AgentRuntime(tool_role="verifier") has ZERO personal mail tools
+    rt_ver = AgentRuntime(
+        cwd=tmp_path,
+        paths=paths,
+        provider=ScriptedProvider([]),
+        model="mock",
+        tool_role="verifier",
+        auto_start_orchestrator=False,
+    )
+    try:
+        v_tools = {n for n, _ in rt_ver.list_tools()}
+        for mail_tool in ("search_emails", "get_email", "list_threads", "send_email", "reply_email"):
+            assert mail_tool not in v_tools
+    finally:
+        await rt_ver.aclose()
+
 
 
