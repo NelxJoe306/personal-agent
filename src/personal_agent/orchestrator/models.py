@@ -282,6 +282,7 @@ class TaskRecord:
     receipt: DeliveryReceipt | None
     created_at: str
     updated_at: str
+    resume_note: str = ""
 
 
 @dataclass(frozen=True, slots=True)

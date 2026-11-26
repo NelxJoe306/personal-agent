@@ -463,6 +463,15 @@ def _extract_subject(tool_name: str, args: dict[str, Any]) -> str:
         return str(args.get("url", "")).strip()
     if name == "web_search":
         return str(args.get("query", "")).strip()
+    if name == "dispatch_coding_task":
+        title = str(args.get("title", "")).strip()
+        checks = args.get("checks")
+        if isinstance(checks, list) and checks:
+            chk_str = "; ".join(str(c) for c in checks[:4])
+            return f"{title} | checks: {chk_str}"
+        return title
+    if name in {"get_task_status", "resume_task"}:
+        return str(args.get("task_id", "")).strip()
     return json.dumps(args, ensure_ascii=False, sort_keys=True)
 
 
@@ -512,6 +521,9 @@ def _session_allow_key(tool_name: str, subject: str) -> str:
     if name == "web_fetch":
         host = _extract_url_host(subject)
         return f"web_fetch:domain:{host}" if host else ""
+    if name in {"dispatch_coding_task", "resume_task"}:
+        # Never bulk-allow background worker dispatches across a session; require explicit per-dispatch approval.
+        return ""
     return f"{name}:*"
 
 
@@ -539,7 +551,13 @@ class PermissionGate:
         for rule in self.rules.deny:
             if _match_rule(rule, tool_name, subject, per_segment=True):
                 return "deny", f"denied by rule: {rule}"
-        if self.mode == "plan" and tier in {"workspace-write", "shell-exec", "memory-write", "mcp"}:
+        if self.mode == "plan" and tier in {
+            "workspace-write",
+            "shell-exec",
+            "memory-write",
+            "mcp",
+            "orchestrator-write",
+        }:
             return "deny", "denied in plan mode (read-only)"
         for rule in self.rules.ask:
             if _match_rule(rule, tool_name, subject, per_segment=True):

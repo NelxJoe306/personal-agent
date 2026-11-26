@@ -1,5 +1,12 @@
 from __future__ import annotations
 
+from .executor import (
+    DEFAULT_EXEC_TIMEOUT_SECONDS,
+    CodingExecResult,
+    CodingExecutor,
+    SubprocessCodingExecutor,
+    build_coding_worker_prompt,
+)
 from .models import (
     RUN_TRANSITIONS,
     TASK_TRANSITIONS,
@@ -23,24 +30,37 @@ from .models import (
     assert_task_transition,
 )
 from .store import DEFAULT_LEASE_SECONDS, ORCHESTRATOR_SCHEMA_VERSION, OrchestratorStore
+from .tools import create_orchestrator_tools
+from .verifier import ArtifactDeliverer, ArtifactVerifier, IndependentVerifier, PatchDeliverer
+from .worker import OrchestratorWorker, RunOutcome
 from .worktree import WorktreeHandle, WorktreeManager
 
 __all__ = [
     "AcceptanceCheck",
     "AcceptanceCriteria",
+    "ArtifactDeliverer",
+    "ArtifactVerifier",
+    "CodingExecResult",
+    "CodingExecutor",
+    "DEFAULT_EXEC_TIMEOUT_SECONDS",
     "DEFAULT_LEASE_SECONDS",
     "DeliveryReceipt",
     "EventRecord",
     "ExecutionEvidence",
+    "IndependentVerifier",
     "InvalidStateTransitionError",
     "LeaseLostError",
     "ORCHESTRATOR_SCHEMA_VERSION",
     "OrchestratorError",
     "OrchestratorStore",
+    "OrchestratorWorker",
+    "PatchDeliverer",
     "RUN_TRANSITIONS",
     "ReworkFeedback",
+    "RunOutcome",
     "RunRecord",
     "RunStatus",
+    "SubprocessCodingExecutor",
     "TASK_TRANSITIONS",
     "TaskRecord",
     "TaskSpec",
@@ -51,4 +71,6 @@ __all__ = [
     "WorktreeManager",
     "assert_run_transition",
     "assert_task_transition",
+    "build_coding_worker_prompt",
+    "create_orchestrator_tools",
 ]

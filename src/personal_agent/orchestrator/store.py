@@ -95,11 +95,15 @@ class OrchestratorStore:
                         rework_feedback_json TEXT NOT NULL DEFAULT '',
                         verdict_json TEXT NOT NULL DEFAULT '',
                         receipt_json TEXT NOT NULL DEFAULT '',
+                        resume_note TEXT NOT NULL DEFAULT '',
                         created_at TEXT NOT NULL,
                         updated_at TEXT NOT NULL
                     );
                     """
                 )
+                task_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(orch_tasks);").fetchall()}
+                if "resume_note" not in task_cols:
+                    conn.execute("ALTER TABLE orch_tasks ADD COLUMN resume_note TEXT NOT NULL DEFAULT '';")
                 conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_orch_tasks_status_created ON orch_tasks(status, created_at);"
                 )
@@ -192,6 +196,7 @@ class OrchestratorStore:
             ),
             created_at=str(row["created_at"]),
             updated_at=str(row["updated_at"]),
+            resume_note=str(row["resume_note"]),
         )
 
     @staticmethod
@@ -1050,10 +1055,10 @@ class OrchestratorStore:
                 conn.execute(
                     """
                     UPDATE orch_tasks
-                    SET status = ?, max_attempts = ?, verdict_json = '', updated_at = ?
+                    SET status = ?, max_attempts = ?, verdict_json = '', resume_note = ?, updated_at = ?
                     WHERE id = ?;
                     """,
-                    (TaskStatus.PLANNING_DONE.value, new_max, now_iso, task_id),
+                    (TaskStatus.PLANNING_DONE.value, new_max, note.strip()[:2000], now_iso, task_id),
                 )
                 self._insert_event_tx(
                     conn,
