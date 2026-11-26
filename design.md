@@ -251,19 +251,21 @@ Akashic 的后台学习分为两条独立链路，分别产出长期知识与可
 
 为了支撑邮箱、定时巡检、Multi-Agent 后台完成事件以及未来各类外部插件（日历、GitHub 通知、浏览器自动化巡检等）的长期异步运行，本模块分为两层：**先立常驻事件中枢（`EventRouter` + `Notifier`），再将独立邮箱作为第一个业务插件接入**。
 
-### 4.0 常驻守护进程与确定性 EventRouter（M5-A）
-- **前后台解耦**：引入无头常驻入口 `personal-agent daemon`，独立于瞬态 TUI 进程长期运行，通过 SQLite WAL 与 TUI / M6 桌面端协作：
-  - 托管统一持久事件表（`event_queue`，按 `dedupe_key` 幂等去重 + 失败退避）、待审批表（`pending_approvals`）、轻量 Cron 调度器、邮箱增量拉取器以及后台 `OrchestratorWorker`；
-  - 本机休眠期间暂停，唤醒后依靠持久游标（如 `historyId`）与 `dedupe_key` 自动增量补拉，不丢不重；未来迁云主机跑 7×24 无需改核心逻辑。
+### 4.0 常驻守护进程、确定性 EventRouter 与专属 `ses_router` 会话（M5-A）
+- **外层确定性守护进程 + 内层专属低权 `ses_router` 会话**：
+  - **外层（100% 确定性 Python 调度壳）**：`personal-agent daemon` 独立常驻运行，负责单实例内核文件锁（`daemon.lock`：Windows `msvcrt` / POSIX `fcntl.flock`，进程任何异常终止由 OS 内核即时释放锁）、`event_queue` 幂等去重与租约回收、Cron 调度、免打扰（DND）与频控合并、可插拔 `Notifier` 以及后台 `OrchestratorWorker` 托管；
+  - **内层（专属可观测长期会话 `ses_router`）**：为 Router 分配一条唯一持久化会话（`[Router] 长期管家`，存在 `personal_agent.db`），复用 `AgentRuntime` 与 M2-A/B `ContextHarness`（自动滚动压缩 + 检查点防上下文爆炸）。通过固定前缀 + Append-only 追加事件卡片持续命中网关 **KV Prefix Cache**，实现跨事件连续跟踪；
+  - **严格低权角色 `role="router"`**：物理剥离 `bash` / `write` / `edit` / 自动批准权限 / 自动写 `MEMORY.md`（仅挂载只读查询 + 提案工具 `emit_notification` / `propose_approval`），确保爆破半径最小；用户随时可 `/resume ses_router` 查看全部思考并接管对话，或 `/router reset` 一键清空窗口重开；
+  - **优雅启停与崩溃自愈**：捕获 `SIGINT`/`SIGTERM`/`SIGBREAK`（Windows 关窗）优雅落盘；即使强杀/断电，下次启动自动执行 `reclaim_stale_events()` 回收未完成 `processing` 租约，依赖“先写 `event_queue` 再推进游标”与 `UNIQUE(dedupe_key)` 实现零丢失、不重复发信（审批执行走 `approved → executing → executed` 原子 CAS）。
 - **确定性规则优先路由（Rule-First Router）**：
-  - 所有入站事件先过确定性硬规则（去重、黑名单/自动通知过滤、免打扰时段），避免每条垃圾事件都烧模型额度；
-  - 通过初筛的语义事件按需调轻量分类模型评估 `importance` / `needs_action`，映射为三档动作：`archive`（静默归档）、`digest`（聚合进定时简报）、`notify / approval`（立即触达并落待审批队列）。
+  - 所有入站事件先过确定性硬规则（去重、黑名单/广告过滤、免打扰时段），命中 `archive` 直接归档、确定性事件直接分发，绝不让垃圾事件污染 `ses_router` 或浪费模型额度；
+  - 通过初筛且需语义研判的事件，喂入清洗后的紧凑结构化卡片给 `ses_router`（或可插拔分类钩子），映射为四档动作：`archive`（静默归档）、`digest`（聚合进定时简报）、`notify`（立即触达）、`approval`（落 `pending_approvals` 等待人工 `/approve`）。
 - **可插拔出站通知接口（`Notifier`）**：
-  - **零外部依赖通道**：TUI `/inbox` 与顶部未读/待批徽标、Windows 原生桌面弹窗通知（M6 桌面端通过全局 SSE 联动系统托盘与点击直达）；
+  - **零外部依赖通道**：持久化 `notifications` 收件箱（TUI `/inbox` 与状态栏徽标）、Windows 原生桌面弹窗通知（M6 桌面端通过全局 SSE 联动系统托盘与点击直达对应 `session_id`）；
   - **手机实时触达通道**：通用 Webhook Notifier（配置 URL 即可接飞书/企微机器人、Bark、ntfy、Telegram Bot，或转发摘要到用户主邮箱），复用 `web_tools` DNS/SSRF 防护并脱敏凭证。
 - **插件化扩展协议与产物引用预留（面向邮箱、定时巡检与 `ego-lite`）**：
-  - `event_queue`、`pending_approvals`、`notifications` 均原生携带 `artifact_ids: tuple[str, ...]`（仅存 `LocalBlobStore` 对象 ID，严禁裸盘符路径），支持定时网页截图、邮件附件预览直接跨通道透传至桌面端或 Webhook；
-  - 抽象 `EventIngestor`（入站事件源协议：邮箱 M5-B、定时 `ego-browser` 网页巡检、外部 Webhook 等统一入队）与 `ApprovalExecutor`（按 `approval.kind` 分发：`task_resume`、`mail_send`、未来 `browser_action` 等审批后幂等执行，且主 Agent 物理无权自批）。
+  - `event_queue`、`pending_approvals`、`notifications` 均原生携带 `session_id` 与 `artifact_ids: tuple[str, ...]`（仅存 `LocalBlobStore` 对象 ID，严禁裸盘符路径），支持定时网页截图、邮件附件预览直接跨通道透传至桌面端或 Webhook；
+  - 抽象 `EventIngestor`（支持短轮询与长连接异步推送源如 `IMAP IDLE` / `Pub/Sub Pull`）与 `ApprovalExecutor`（按 `approval.kind` 分发：`task_resume`、`mail_send`、未来 `browser_action` 等审批后幂等执行，主 Agent 物理无权自批）。
 
 ### 4.1 独立邮箱三层存储架构（原始层 / 结构层 / 语义层）
 
@@ -277,9 +279,10 @@ Akashic 的后台学习分为两条独立链路，分别产出长期知识与可
 
 ### 4.2 收发适配器与统一事件入队
 - **适配器抽象（`MailAdapter`）**：
-  - **初期（小号 Gmail）**：优先走 **Gmail API**（OAuth2 + `historyId` 增量同步拉取 `format="raw"` 拿完整 MIME；发信与回复走 `users.messages.send`），天然携带 Google 的 SPF/DKIM/DMARC 签名，避免发信进垃圾箱；
-  - **远期扩展**：若切换为自有域名子域（Cloudflare Email Routing 收信 + Resend/SES 发信），仅替换 `MailAdapter`，三层存储、线程归并、摘要与审批流无需改动；自建域发信必须配置完整的 SPF / DKIM / DMARC 记录。
-- **统一事件入队**：邮件到达、外部 Webhook、定时巡检（Cron）统一写入持久事件队列（`event_queue`），按 `dedupe_key`（邮件为 `account_id:provider_msg_id`）去重合并。
+  - **本地第一优先（`ImapSmtpMailAdapter`：IMAP IDLE + SMTP）**：通过 `IMAP IDLE` 长连接实现免公网 IP 的秒级实时推送，零 Google Cloud 配置，用应用专用密码/授权码一套代码通吃 **Gmail 小号（16 位 App Password）、QQ 邮箱、163 邮箱及自建 IMAP**；每 ~20 分钟重发 `IDLE` 防断连，断线重连后按 `UIDVALIDITY + last_seen_uid` 补拉缺口（先写 `event_queue` 再推进游标），支持可选代理；发信走官方 SMTP（465/587 TLS）天然带 SPF/DKIM 签名；
+  - **第二适配器预留（`GmailApiMailAdapter`）**：支持 Gmail API OAuth2 + `history.list` 增量拉取（以及可选的 `users.watch` + Google Cloud Pub/Sub Pull 实时触发），无缝复用同一套三层存储与审批流；
+  - **远期扩展**：自有域名子域（Cloudflare Email Routing + Resend/SES）或 Outlook Graph 订阅留待上云后按需接入，仅替换 `MailAdapter`。
+- **统一事件入队**：邮件到达、外部 Webhook、定时巡检（Cron）统一转成标准 `InboundEvent`（邮件为 `email.received`）写入 `event_queue`，按 `dedupe_key`（`mail:{account_id}:{message_id}`）去重合并。
 - **幂等与线程归并**：
   - **先落库再触发 Agent**：Webhook 或轮询重投时依赖 `UNIQUE(account_id, provider_msg_id)` 拦截重复入队，杜绝重复回复；
   - **线程归并**：优先按 `Message-ID` / `In-Reply-To` / `References` 链归并，次选归一化主题（剥离 `Re:` / `Fwd:` 等前缀）+ 参与者集合兜底；回复邮件时**必须携带 `In-Reply-To` 与 `References`**（Gmail 同时传 `threadId`），防止在对方邮箱断线成新话题。
@@ -298,8 +301,8 @@ Akashic 的后台学习分为两条独立链路，分别产出长期知识与可
    - **L2（禁止自动执行）**：涉及资金、账号改密、删除外部资源等高危动作单独立项，默认拒绝。
 
 ### 4.4 分阶段最小可用交付（M5-A / M5-B）
-- **M5-A（常驻 EventRouter + 通知底座）**：落地 `daemon/` 统一 `event_queue` / `pending_approvals` / `notifications` 表、确定性 `EventRouter`、轻量 Cron、可插拔 `Notifier`（TUI `/inbox` + Windows 桌面通知 + 通用 Webhook 推手机）与 `personal-agent daemon` 常驻入口，并将 `OrchestratorWorker` 完成/人工介入事件接入通知。
-- **M5-B（独立邮箱插件接入）**：接入小号 Gmail API（OAuth2 `historyId` 增量，兼容可选 IMAP/SMTP 应用密码适配器），落地三层存储（`BlobStore` + SQLite WAL + 纯文本 FTS5）、线程归并、HTML 防注入清洗与 `<untrusted_email_data>` 隔离、L0 只读工具（`search_emails` / `get_email` / `list_threads`）、`email_digest` 语义摘要与 L1 审批发信闸门（`send_email` / `reply_email` 强制草稿审批与线程回复头）。
+- **M5-A（常驻 EventRouter + 专属 `ses_router` + 通知与审批底座）**：落地 `daemon/` 独立 `daemon.db`（`event_queue` / `pending_approvals` / `notifications` / `cron_jobs` / `daemon_state`）、OS 内核单实例锁与崩溃租约回收、确定性 `EventRouter`、专属低权 `role="router"` 的 `ses_router` 会话（支持 `/router` 查看/启停/重置）、轻量 Cron、可插拔 `Notifier`（TUI `/inbox` + Windows 桌面通知 + 通用 Webhook 推手机）与 `personal-agent daemon` 常驻入口，并将 `OrchestratorWorker` 终态接入通知与 `/approve`。
+- **M5-B（独立邮箱插件接入）**：优先落地 `ImapSmtpMailAdapter`（`IMAP IDLE` 秒级推送 + `UIDVALIDITY/last_seen_uid` 断线补拉 + SMTP 审批发信，通吃 Gmail 小号 / QQ / 163，并预留 `GmailApiMailAdapter` 接口），落地三层存储（`BlobStore` + SQLite WAL + 纯文本 FTS5）、线程归并、HTML 防注入清洗与 `<untrusted_email_data>` 隔离、L0 只读工具（`search_emails` / `get_email` / `list_threads`）、`email_digest` 语义摘要与 L1 审批发信闸门（`send_email` / `reply_email` 强制草稿审批与 `In-Reply-To`/`References` 线程回复头）。
 
 ---
 
