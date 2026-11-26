@@ -15,7 +15,7 @@ from .models import SubagentEvent, SubagentEventCallback
 
 MAX_SUBAGENTS_PER_CALL = 8
 DEFAULT_SUBAGENT_CONCURRENCY = 5
-DEFAULT_SUBAGENT_TIMEOUT_SECONDS = 90.0
+DEFAULT_SUBAGENT_TIMEOUT_SECONDS = 50.0
 MAX_SUBAGENT_RESULT_CHARS = 2000
 
 
@@ -117,8 +117,12 @@ def create_lightweight_subagent_tool(
 
         child_tools: list[Any] = []
         if allow_read_tools:
-            # Strictly read-only workspace tools (read/glob/grep); never write/edit/bash/subagent tools.
-            readonly_gate = PermissionGate(mode="default")
+            # Strictly read-only workspace tools (read/glob/grep), inheriting parent deny/ask rules & audit callback.
+            readonly_gate = PermissionGate(
+                mode="default",
+                rules=permission_gate.rules if permission_gate is not None else PermissionGate().rules,
+                audit_callback=permission_gate.audit_callback if permission_gate is not None else None,
+            )
             all_coding = create_coding_tools(cwd, private_dir=private_dir, permission_gate=readonly_gate)
             child_tools = [t for t in all_coding if getattr(t, "permission_tier", "") == "read-only"]
 
@@ -158,77 +162,104 @@ def create_lightweight_subagent_tool(
                     status="error" if is_err else "ok",
                 )
 
-        async with sem:
-            try:
-                child = Agent(
-                    provider=provider,
-                    model=model,
-                    system_prompt=child_system,
-                    thinking_level=None if thinking_level == "off" else thinking_level,
-                    tools=child_tools,
-                    limits=RunLimits(
-                        max_model_requests=8,
-                        max_tool_calls=16,
-                        run_timeout=timeout_seconds,
-                        cleanup_timeout=3.0,
-                    ),
-                )
-                child.subscribe(_on_child_event)
-                result = await child.prompt(prompt_text)
-                messages = getattr(result, "messages", None) or []
-                if not streamed_thinking:
-                    fallback_thinking = _extract_thinking_text(messages)
-                    if fallback_thinking:
-                        _emit(
-                            index=index,
-                            sub_id=sub_id,
-                            title=title,
-                            kind="thinking_delta",
-                            text=fallback_thinking,
-                        )
-                final_text = _extract_assistant_text(messages)
-                if len(final_text) > MAX_SUBAGENT_RESULT_CHARS:
-                    final_text = final_text[:MAX_SUBAGENT_RESULT_CHARS] + "... [truncated]"
-                ok = getattr(result, "status", "completed") == "completed"
-                status = "done" if ok else "failed"
-                err_detail = "; ".join(str(e) for e in (getattr(result, "errors", None) or []))
-                summary_text = final_text or err_detail or f"status={status}"
-                _emit(
-                    index=index,
-                    sub_id=sub_id,
-                    title=title,
-                    kind="finished",
-                    text=summary_text[:300],
-                    status=status,
-                )
-                return {
-                    "subagent": index,
-                    "title": title,
-                    "status": status,
-                    "result": summary_text,
-                }
-            except Exception as exc:
-                err_msg = f"{type(exc).__name__}: {exc}"
-                _emit(
-                    index=index,
-                    sub_id=sub_id,
-                    title=title,
-                    kind="finished",
-                    text=err_msg[:300],
-                    status="failed",
-                )
-                return {
-                    "subagent": index,
-                    "title": title,
-                    "status": "failed",
-                    "result": err_msg,
-                }
-            finally:
-                if child is not None:
-                    try:
-                        await child.aclose()
-                    except Exception:
-                        pass
+        try:
+            async with asyncio.timeout(max(1.0, timeout_seconds)):
+                async with sem:
+                    child = Agent(
+                        provider=provider,
+                        model=model,
+                        system_prompt=child_system,
+                        thinking_level=None if thinking_level == "off" else thinking_level,
+                        tools=child_tools,
+                        limits=RunLimits(
+                            max_model_requests=8,
+                            max_tool_calls=16,
+                            run_timeout=max(1.0, timeout_seconds),
+                            cleanup_timeout=3.0,
+                        ),
+                    )
+                    child.subscribe(_on_child_event)
+                    result = await child.prompt(prompt_text)
+                    messages = getattr(result, "messages", None) or []
+                    if not streamed_thinking:
+                        fallback_thinking = _extract_thinking_text(messages)
+                        if fallback_thinking:
+                            _emit(
+                                index=index,
+                                sub_id=sub_id,
+                                title=title,
+                                kind="thinking_delta",
+                                text=fallback_thinking,
+                            )
+                    final_text = _extract_assistant_text(messages)
+                    if len(final_text) > MAX_SUBAGENT_RESULT_CHARS:
+                        final_text = final_text[:MAX_SUBAGENT_RESULT_CHARS] + "... [truncated]"
+                    ok = getattr(result, "status", "completed") == "completed"
+                    status = "done" if ok else "failed"
+                    err_detail = "; ".join(str(e) for e in (getattr(result, "errors", None) or []))
+                    summary_text = final_text or err_detail or f"status={status}"
+                    _emit(
+                        index=index,
+                        sub_id=sub_id,
+                        title=title,
+                        kind="finished",
+                        text=summary_text[:300],
+                        status=status,
+                    )
+                    return {
+                        "subagent": index,
+                        "title": title,
+                        "status": status,
+                        "result": summary_text,
+                    }
+        except TimeoutError:
+            err_msg = f"Subagent timed out after {timeout_seconds:.1f}s"
+            _emit(
+                index=index,
+                sub_id=sub_id,
+                title=title,
+                kind="finished",
+                text=err_msg,
+                status="failed",
+            )
+            return {
+                "subagent": index,
+                "title": title,
+                "status": "failed",
+                "result": err_msg,
+            }
+        except asyncio.CancelledError:
+            _emit(
+                index=index,
+                sub_id=sub_id,
+                title=title,
+                kind="finished",
+                text="Cancelled",
+                status="cancelled",
+            )
+            raise
+        except Exception as exc:
+            err_msg = f"{type(exc).__name__}: {exc}"
+            _emit(
+                index=index,
+                sub_id=sub_id,
+                title=title,
+                kind="finished",
+                text=err_msg[:300],
+                status="failed",
+            )
+            return {
+                "subagent": index,
+                "title": title,
+                "status": "failed",
+                "result": err_msg,
+            }
+        finally:
+            if child is not None:
+                try:
+                    await child.aclose()
+                except Exception:
+                    pass
 
     @tool
     async def run_subagents(

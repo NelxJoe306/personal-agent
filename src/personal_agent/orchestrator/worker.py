@@ -80,6 +80,28 @@ class OrchestratorWorker:
         self.on_subagent_event: SubagentEventCallback | None = on_subagent_event
         self.index_allocator: Callable[[], int] | None = index_allocator
         self._subagent_seq: int = 0
+        self._repo_locks: dict[Path, asyncio.Lock] = {}
+
+    def _repo_lock(self, repo_path: Path) -> asyncio.Lock:
+        """Serialize git worktree metadata mutations (add/remove/prune) per repository while keeping execution parallel."""
+        key = repo_path.resolve()
+        lock = self._repo_locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._repo_locks[key] = lock
+        return lock
+
+    async def _cleanup_worktree_locked(
+        self,
+        mgr: WorktreeManager,
+        repo_path: Path,
+        worktree_path: Path,
+        *,
+        branch: str | None = None,
+        delete_branch: bool = True,
+    ) -> None:
+        async with self._repo_lock(repo_path):
+            await mgr.cleanup_worktree(worktree_path, branch=branch, delete_branch=delete_branch)
 
     def _next_subagent_index(self) -> int:
         if self.index_allocator is not None:
@@ -178,12 +200,13 @@ class OrchestratorWorker:
         )
 
         try:
-            handle = await mgr.create_worktree(
-                run_id=run.id,
-                task_id=task.id,
-                attempt=run.attempt,
-                base_ref=task.spec.base_ref,
-            )
+            async with self._repo_lock(repo_path):
+                handle = await mgr.create_worktree(
+                    run_id=run.id,
+                    task_id=task.id,
+                    attempt=run.attempt,
+                    base_ref=task.spec.base_ref,
+                )
             run = await asyncio.to_thread(
                 self.store.mark_run_executing,
                 run.id,
@@ -194,7 +217,7 @@ class OrchestratorWorker:
             )
         except LeaseLostError as exc:
             if handle is not None and self.cleanup_on_failure:
-                await mgr.cleanup_worktree(handle.path, branch=handle.branch, delete_branch=True)
+                await self._cleanup_worktree_locked(mgr, repo_path, handle.path, branch=handle.branch, delete_branch=True)
             self._emit_subagent(
                 subagent_index=subagent_index,
                 task_id=task.id,
@@ -208,7 +231,7 @@ class OrchestratorWorker:
             return RunOutcome(task.id, run.id, run.attempt, task.status, RunStatus.ABANDONED, str(exc))
         except Exception as exc:
             if handle is not None and self.cleanup_on_failure:
-                await mgr.cleanup_worktree(handle.path, branch=handle.branch, delete_branch=True)
+                await self._cleanup_worktree_locked(mgr, repo_path, handle.path, branch=handle.branch, delete_branch=True)
             t_after, r_after = await asyncio.to_thread(
                 self.store.mark_run_failed,
                 run.id,
@@ -289,7 +312,7 @@ class OrchestratorWorker:
         except asyncio.CancelledError:
             if lease_lost.is_set():
                 if self.cleanup_on_failure:
-                    await mgr.cleanup_worktree(handle.path, branch=handle.branch, delete_branch=True)
+                    await self._cleanup_worktree_locked(mgr, repo_path, handle.path, branch=handle.branch, delete_branch=True)
                 latest_task = await asyncio.to_thread(self.store.get_task, task.id)
                 msg = "Lease lost during execution; self-stopped without committing."
                 self._emit_subagent(
@@ -313,7 +336,7 @@ class OrchestratorWorker:
             raise
         except Exception as exc:
             if self.cleanup_on_failure:
-                await mgr.cleanup_worktree(handle.path, branch=handle.branch, delete_branch=True)
+                await self._cleanup_worktree_locked(mgr, repo_path, handle.path, branch=handle.branch, delete_branch=True)
             try:
                 t_after, r_after = await asyncio.to_thread(
                     self.store.mark_run_failed,
@@ -350,7 +373,7 @@ class OrchestratorWorker:
 
         if lease_lost.is_set():
             if self.cleanup_on_failure:
-                await mgr.cleanup_worktree(handle.path, branch=handle.branch, delete_branch=True)
+                await self._cleanup_worktree_locked(mgr, repo_path, handle.path, branch=handle.branch, delete_branch=True)
             msg = "Lease lost before artifact submission."
             self._emit_subagent(
                 subagent_index=subagent_index,
@@ -372,7 +395,7 @@ class OrchestratorWorker:
                 else f"Coding worker exited with code {exec_res.exit_code}: {exec_res.output[:400]}"
             )
             if self.cleanup_on_failure:
-                await mgr.cleanup_worktree(handle.path, branch=handle.branch, delete_branch=True)
+                await self._cleanup_worktree_locked(mgr, repo_path, handle.path, branch=handle.branch, delete_branch=True)
             try:
                 t_after, r_after = await asyncio.to_thread(
                     self.store.mark_run_failed,
@@ -415,7 +438,7 @@ class OrchestratorWorker:
         except Exception as exc:
             err_msg = f"Artifact inspection failed: {type(exc).__name__}: {exc}"
             if self.cleanup_on_failure:
-                await mgr.cleanup_worktree(handle.path, branch=handle.branch, delete_branch=True)
+                await self._cleanup_worktree_locked(mgr, repo_path, handle.path, branch=handle.branch, delete_branch=True)
             try:
                 t_after, r_after = await asyncio.to_thread(
                     self.store.mark_run_failed,
@@ -456,7 +479,7 @@ class OrchestratorWorker:
             )
         except LeaseLostError as lease_exc:
             if self.cleanup_on_failure:
-                await mgr.cleanup_worktree(handle.path, branch=handle.branch, delete_branch=True)
+                await self._cleanup_worktree_locked(mgr, repo_path, handle.path, branch=handle.branch, delete_branch=True)
             self._emit_subagent(
                 subagent_index=subagent_index,
                 task_id=task.id,
@@ -510,7 +533,7 @@ class OrchestratorWorker:
 
         if not verdict.passed:
             if self.cleanup_on_failure:
-                await mgr.cleanup_worktree(handle.path, branch=handle.branch, delete_branch=True)
+                await self._cleanup_worktree_locked(mgr, repo_path, handle.path, branch=handle.branch, delete_branch=True)
             self._emit_subagent(
                 subagent_index=subagent_index,
                 task_id=task.id,
@@ -553,7 +576,7 @@ class OrchestratorWorker:
             task = await asyncio.to_thread(self.store.record_delivery_receipt, task.id, receipt)
 
         if self.cleanup_on_done:
-            await mgr.cleanup_worktree(handle.path, branch=handle.branch, delete_branch=False)
+            await self._cleanup_worktree_locked(mgr, repo_path, handle.path, branch=handle.branch, delete_branch=False)
         final_detail = task.receipt.ref if task.receipt is not None else verdict.summary
         self._emit_subagent(
             subagent_index=subagent_index,

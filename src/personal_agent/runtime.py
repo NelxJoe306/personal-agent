@@ -640,6 +640,7 @@ class AgentRuntime:
             next_subagent_index=self._next_subagent_index,
             on_subagent_event=self._emit_subagent_event,
             permission_gate=self.permissions,
+            timeout_seconds=max(10.0, self.timeouts.tool_execution_timeout - 5.0),
         )
         return [
             *(t for t in coding if self.allow_shell or t.name != "bash"),
