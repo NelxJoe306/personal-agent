@@ -207,6 +207,13 @@ async def test_tui_renders_numbered_subagent_cards_with_live_thinking_without_po
 
         cards = list(app.query(".subagent-card"))
         assert len(cards) == 2
+        # Subagent cards are folded inside the collapsed .activity-group container
+        groups = list(app.query(".activity-group"))
+        assert len(groups) == 1
+        assert isinstance(groups[0], Collapsible)
+        assert groups[0].collapsed is True
+        assert "2 subagents" in groups[0].title
+        assert len(list(groups[0].query(".subagent-card"))) == 2
         c1, c2 = cards[0], cards[1]
         assert isinstance(c1, Collapsible) and isinstance(c2, Collapsible)
         assert c1.collapsed is True
