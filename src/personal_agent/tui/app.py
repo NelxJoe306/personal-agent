@@ -443,10 +443,21 @@ class PersonalAgentApp(App[None]):
                 (f"{self.runtime.cwd.name}{title_part}", "#667085"),
             )
         )
+        badge_parts: list[str] = []
+        try:
+            counts = self.runtime.daemon_store.summary_counts()
+            if counts["unread_notifications"]:
+                badge_parts.append(f"[#a7f3f0]inbox:{counts['unread_notifications']}[/]")
+            if counts["pending_approvals"]:
+                badge_parts.append(f"[#f59e0b]approve:{counts['pending_approvals']}[/]")
+        except Exception:
+            pass
+        badge_suffix = f"  [#526070]|[/]  {' · '.join(badge_parts)}" if badge_parts else ""
         status_left.update(
             f"[{dot_color}]●[/] [#aab4c2]{escape_markup(state)}[/]  [#526070]|[/]  "
             f"[#9cffb1]{safe_label}[/]  [#526070]|[/]  "
             f"[#667085]mode:{escape_markup(self.runtime.permissions.mode)} · {escape_markup(self.runtime.session.id)}[/]"
+            f"{badge_suffix}"
         )
 
     def _transcript(self) -> VerticalScroll:
@@ -1110,9 +1121,9 @@ class PersonalAgentApp(App[None]):
         cmd_args = parts[1].strip() if len(parts) > 1 else ""
         resolved_cmd = self.commands.resolve(cmd_token)
         canonical = resolved_cmd.name if resolved_cmd is not None else cmd_token
-        busy_allowed = {"help", "session", "tools", "prompts", "mcp", "system", "health", "files", "search", "audit", "quit"}
+        busy_allowed = {"help", "session", "tools", "prompts", "mcp", "system", "health", "files", "search", "audit", "inbox", "quit"}
         is_readonly_busy = canonical in busy_allowed or (
-            canonical in {"memory", "checkpoint", "mode", "topics", "skills"} and not cmd_args
+            canonical in {"memory", "checkpoint", "mode", "topics", "skills", "approve", "router"} and not cmd_args
         )
         if self._busy and not is_readonly_busy:
             self._append_system("当前正在生成中，请稍候或按 Esc 中断后再执行该命令。", classes="msg-error")

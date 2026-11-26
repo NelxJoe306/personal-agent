@@ -7,6 +7,12 @@ from typing import Any, Literal
 
 from rich.markup import escape as escape_markup
 
+from .daemon import (
+    ApprovalStatus,
+    IllegalApprovalTransitionError,
+    TaskResumeApprovalExecutor,
+    probe_daemon_lock,
+)
 from .runtime import AgentRuntime
 
 CommandAction = Literal[
@@ -541,6 +547,163 @@ def create_default_command_registry() -> CommandRegistry:
             )
         )
 
+    async def _inbox(runtime: AgentRuntime, args: str) -> CommandResult:
+        token = args.strip().lower()
+        if token in {"read-all", "read", "clear"}:
+            count = await asyncio.to_thread(runtime.daemon_store.mark_notifications_read)
+            return CommandResult(output=f"[#9cffb1]✔[/] 已将 {count} 条收件箱通知标记为已读。")
+        unread_only = token != "all"
+        rows = await asyncio.to_thread(
+            runtime.daemon_store.list_notifications,
+            unread_only=unread_only,
+            limit=20,
+        )
+        if not rows:
+            label = "未读通知" if unread_only else "通知记录"
+            return CommandResult(output=f"[#667085]收件箱暂无{label}（输入 /inbox all 查看历史）。[/]")
+        lines = [f"[bold #a7f3f0]Daemon 收件箱（{'未读' if unread_only else '全部'} · 共 {len(rows)} 条）[/]"]
+        for r in rows:
+            mark = "[#667085]已读[/]" if r.read_at else "[#f59e0b]未读[/]"
+            extra: list[str] = []
+            if r.approval_id:
+                extra.append(f"approve:{r.approval_id}")
+            if r.session_id:
+                extra.append(f"session:{r.session_id}")
+            if r.artifact_ids:
+                extra.append(f"artifacts:{len(r.artifact_ids)}")
+            meta = f" [#667085]({' · '.join(extra)})[/]" if extra else ""
+            body_preview = " ".join(r.body.split())[:140]
+            lines.append(
+                f"  {mark} [#a7f3f0]{escape_markup(r.id)}[/] [[#d8dee9]{escape_markup(r.level.value)}[/]] "
+                f"[bold #e5e7eb]{escape_markup(r.title)}[/]{meta}"
+            )
+            if body_preview and body_preview != r.title:
+                lines.append(f"      [#aab4c2]{escape_markup(body_preview)}[/]")
+        lines.append("  [#667085]提示：/inbox read-all 一键已读 · /resume <session_id> 查看 Router 对话 · /approve 处理待批项[/]")
+        return CommandResult(output="\n".join(lines))
+
+    async def _approve(runtime: AgentRuntime, args: str) -> CommandResult:
+        parts = args.strip().split(maxsplit=2)
+        if not parts or parts[0].lower() == "list":
+            rows = await asyncio.to_thread(
+                runtime.daemon_store.list_approvals,
+                status=ApprovalStatus.PENDING,
+                limit=20,
+            )
+            if not rows:
+                return CommandResult(output="[#667085]当前没有待审批项。[/]")
+            lines = [f"[bold #f59e0b]待人工审批队列（{len(rows)} 条）[/]"]
+            for r in rows:
+                sess = f" · session:{r.session_id}" if r.session_id else ""
+                lines.append(
+                    f"  [#a7f3f0]{escape_markup(r.id)}[/] [[#fde68a]{escape_markup(r.kind)}[/]] "
+                    f"[bold #e5e7eb]{escape_markup(r.title)}[/][#667085]{escape_markup(sess)}[/]"
+                )
+                if r.summary:
+                    lines.append(f"      [#aab4c2]{escape_markup(' '.join(r.summary.split())[:160])}[/]")
+            lines.append("  [#667085]用法：/approve yes <id> [备注]  或  /approve no <id> [原因][/]")
+            return CommandResult(output="\n".join(lines))
+
+        verb = parts[0].lower()
+        if verb not in {"yes", "no", "approve", "reject"} or len(parts) < 2:
+            return CommandResult(
+                output="用法：/approve [list | yes <id> [note] | no <id> [note]]",
+                is_error=True,
+            )
+        approve = verb in {"yes", "approve"}
+        approval_id = parts[1].strip()
+        note = parts[2].strip() if len(parts) > 2 else ""
+        try:
+            decided = await asyncio.to_thread(
+                runtime.daemon_store.decide_approval,
+                approval_id,
+                approve=approve,
+                note=note,
+            )
+        except (KeyError, IllegalApprovalTransitionError) as exc:
+            return CommandResult(output=f"审批失败：{escape_markup(str(exc))}", is_error=True)
+
+        if not approve:
+            return CommandResult(output=f"[#ff4f4f]✖[/] 已拒绝审批项 [#a7f3f0]{escape_markup(decided.id)}[/]。")
+
+        # If daemon is not running separately and this is a local `task_resume`, execute immediately via CAS.
+        running, _pid = probe_daemon_lock(runtime.paths.daemon_lock_path)
+        if not running and decided.kind == "task_resume":
+            claimed = await asyncio.to_thread(runtime.daemon_store.claim_next_approved_for_execution)
+            if claimed is not None and claimed.id == decided.id:
+                try:
+                    exec_res = await TaskResumeApprovalExecutor(runtime.orchestrator_store).execute(claimed)
+                    await asyncio.to_thread(
+                        runtime.daemon_store.mark_approval_executed,
+                        claimed.id,
+                        result=exec_res,
+                        success=True,
+                    )
+                    runtime.ensure_orchestrator_running()
+                    return CommandResult(
+                        output=f"[#9cffb1]✔[/] 已批准并执行 [#a7f3f0]{escape_markup(claimed.id)}[/]：{escape_markup(exec_res)}"
+                    )
+                except Exception as exc:
+                    await asyncio.to_thread(
+                        runtime.daemon_store.mark_approval_executed,
+                        claimed.id,
+                        result=f"{type(exc).__name__}: {exc}",
+                        success=False,
+                    )
+                    return CommandResult(
+                        output=f"已批准但执行失败：{escape_markup(str(exc))}",
+                        is_error=True,
+                    )
+        return CommandResult(
+            output=f"[#9cffb1]✔[/] 已批准 [#a7f3f0]{escape_markup(decided.id)}[/]（等待常驻 Daemon 消费执行）。"
+        )
+
+    async def _router(runtime: AgentRuntime, args: str) -> CommandResult:
+        sub = args.strip().lower()
+        if sub in {"", "status"}:
+            running, pid = probe_daemon_lock(runtime.paths.daemon_lock_path)
+            counts = await asyncio.to_thread(runtime.daemon_store.summary_counts)
+            lock_label = f"[#9cffb1]running (pid={pid})[/]" if running else "[#667085]stopped[/]"
+            pause_label = "[#f59e0b]paused[/]" if counts["router_paused"] else "[#9cffb1]active[/]"
+            sid = counts["router_session_id"] or "(尚未创建)"
+            return CommandResult(
+                output="\n".join(
+                    [
+                        "[bold #a7f3f0]Daemon / Router 状态[/]",
+                        f"  守护进程：{lock_label}  ·  路由开关：{pause_label}",
+                        f"  专属会话：[bold #e5e7eb]{escape_markup(sid)}[/]",
+                        f"  队列积压：{counts['pending_events']} pending / {counts['dead_events']} dead  ·  Cron：{counts['cron_enabled']} 启用",
+                        f"  未读通知：{counts['unread_notifications']}  ·  待审批：{counts['pending_approvals']}",
+                        "  [#667085]子命令：/router start | pause | resume | reset  ·  独立启动：personal-agent --daemon[/]",
+                    ]
+                )
+            )
+        if sub in {"pause", "stop"}:
+            await asyncio.to_thread(runtime.daemon_store.set_state, "router_paused", "1")
+            return CommandResult(output="[#f59e0b]⏸[/] 已暂停 Daemon 事件路由（队列事件将继续安全持久化，输入 /router start 恢复）。")
+        if sub == "start":
+            await asyncio.to_thread(runtime.daemon_store.set_state, "router_paused", "0")
+            return CommandResult(output="[#9cffb1]▶[/] 已恢复 Daemon 事件路由。")
+        if sub == "reset":
+            await asyncio.to_thread(runtime.daemon_store.set_state, "router_session_id", "")
+            return CommandResult(
+                output="[#9cffb1]✔[/] 已重置 Router 对话窗口绑定（下次事件将开启全新干净的 ses_router；历史会话与队列均保留）。"
+            )
+        if sub == "resume":
+            sid = await asyncio.to_thread(runtime.daemon_store.get_state, "router_session_id")
+            if not sid:
+                return CommandResult(output="尚无已创建的 Router 会话。", is_error=True)
+            try:
+                record, messages = await runtime.resume_session(sid)
+            except KeyError:
+                return CommandResult(output=f"未找到 Router 会话：{escape_markup(sid)}", is_error=True)
+            return CommandResult(
+                output=f"[#9cffb1]✔[/] 已切换到 Router 专属会话 [#a7f3f0]{escape_markup(record.id)}[/]（共 {len(messages)} 条消息）。",
+                action="reload_transcript",
+                payload=messages,
+            )
+        return CommandResult(output="用法：/router [status | start | pause | resume | reset]", is_error=True)
+
     async def _clear(runtime: AgentRuntime, _args: str) -> CommandResult:
         record = await runtime.new_session()
         return CommandResult(
@@ -581,6 +744,9 @@ def create_default_command_registry() -> CommandRegistry:
     registry.register(SlashCommand("mode", "/mode [default|strict|plan]", "查看或切换工具权限模式", _mode))
     registry.register(SlashCommand("undo", "/undo", "回滚当前会话最近一次 write/edit 文件修改", _undo))
     registry.register(SlashCommand("audit", "/audit [limit]", "查看最近工具调用权限审计日志", _audit))
+    registry.register(SlashCommand("inbox", "/inbox [all|read-all]", "查看 Daemon 收件箱通知与简报", _inbox))
+    registry.register(SlashCommand("approve", "/approve [list|yes <id>|no <id>]", "查看并人工批准/拒绝待审批队列", _approve))
+    registry.register(SlashCommand("router", "/router [status|start|pause|resume|reset]", "查看或控制常驻 Daemon 与专属 Router 会话", _router))
     registry.register(SlashCommand("health", "/health", "查看 Runtime 超时、有界队列、故障转移与扩展状态", _health))
     registry.register(SlashCommand("clear", "/clear", "清空当前对话并开启新会话", _clear))
     registry.register(SlashCommand("help", "/help", "显示命令列表与快捷键", _help, aliases=("hotkeys",)))

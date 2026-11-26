@@ -39,6 +39,12 @@ from .config import (
     update_config,
     validate_thinking_level,
 )
+from .daemon import (
+    ApprovalStatus,
+    DaemonStore,
+    NotificationLevel,
+    make_orchestrator_terminal_hook,
+)
 from .extensions import (
     ExtensionLockStore,
     MCPConnector,
@@ -89,7 +95,7 @@ from .storage import (
 from .tools import UndoEntry, WorkspaceUndoStack, create_coding_tools
 from .web_tools import create_web_tools
 
-ToolRole = Literal["interactive", "coding_worker", "verifier"]
+ToolRole = Literal["interactive", "coding_worker", "verifier", "router"]
 
 BUILTIN_TOOL_NAMES: frozenset[str] = frozenset(
     {
@@ -112,6 +118,9 @@ BUILTIN_TOOL_NAMES: frozenset[str] = frozenset(
         "get_task_status",
         "list_tasks",
         "resume_task",
+        "list_inbox",
+        "list_pending_approvals",
+        "propose_approval",
     }
 )
 
@@ -239,6 +248,7 @@ class AgentRuntime:
         self.orchestrator_store: OrchestratorStore = orchestrator_store or OrchestratorStore(
             self.paths.orchestrator_db_path
         )
+        self.daemon_store: DaemonStore = DaemonStore(self.paths.daemon_db_path)
         self._orchestrator_worker: OrchestratorWorker | None = orchestrator_worker
         self._auto_start_orchestrator = auto_start_orchestrator
         self._orchestrator_stop: asyncio.Event | None = None
@@ -594,6 +604,95 @@ class AgentRuntime:
             return self.tool_role
         return "verifier" if self.permissions.mode == "plan" else "interactive"
 
+    def _create_daemon_tools(self, *, include_propose: bool = False) -> list[Any]:
+        """Read-only inbox/approval inspection tools (models can NEVER self-approve pending_approvals)."""
+        import json as _json
+
+        runtime = self
+
+        @tool
+        async def list_inbox(unread_only: bool = True, limit: int = 10) -> str:
+            """List recent daemon inbox notifications & digests (read-only)."""
+            await runtime.permissions.authorize("list_inbox", "read-only", {"unread_only": unread_only})
+            rows = await asyncio.to_thread(
+                runtime.daemon_store.list_notifications,
+                unread_only=unread_only,
+                limit=max(1, min(limit, 50)),
+            )
+            if not rows:
+                return "Inbox is empty."
+            payload = [
+                {
+                    "id": r.id,
+                    "level": r.level.value,
+                    "title": r.title,
+                    "body": r.body[:400],
+                    "approval_id": r.approval_id,
+                    "session_id": r.session_id,
+                    "artifact_ids": list(r.artifact_ids),
+                    "read": bool(r.read_at),
+                    "created_at": r.created_at,
+                }
+                for r in rows
+            ]
+            return _json.dumps(payload, ensure_ascii=False, indent=2)
+
+        @tool
+        async def list_pending_approvals(limit: int = 10) -> str:
+            """List items waiting for human approval via /approve (read-only; agents cannot approve them)."""
+            await runtime.permissions.authorize("list_pending_approvals", "read-only", {"limit": limit})
+            rows = await asyncio.to_thread(
+                runtime.daemon_store.list_approvals,
+                status=ApprovalStatus.PENDING,
+                limit=max(1, min(limit, 50)),
+            )
+            if not rows:
+                return "No pending approvals."
+            payload = [
+                {
+                    "id": r.id,
+                    "kind": r.kind,
+                    "title": r.title,
+                    "summary": r.summary[:400],
+                    "session_id": r.session_id,
+                    "artifact_ids": list(r.artifact_ids),
+                    "created_at": r.created_at,
+                }
+                for r in rows
+            ]
+            return _json.dumps(payload, ensure_ascii=False, indent=2)
+
+        setattr(list_inbox, "permission_tier", "read-only")
+        setattr(list_pending_approvals, "permission_tier", "read-only")
+        result_tools: list[Any] = [list_inbox, list_pending_approvals]
+
+        if include_propose:
+            @tool
+            async def propose_approval(
+                kind: str,
+                title: str,
+                summary: str,
+                payload: dict[str, Any] | None = None,
+            ) -> str:
+                """Propose an action draft into pending_approvals for explicit human approval (cannot execute or self-approve)."""
+                await runtime.permissions.authorize("propose_approval", "session-state", {"kind": kind, "title": title})
+                rec, created = await asyncio.to_thread(
+                    runtime.daemon_store.create_approval,
+                    kind=kind,
+                    title=title,
+                    summary=summary,
+                    payload=payload or {},
+                    session_id=runtime.session.id,
+                )
+                return _json.dumps(
+                    {"id": rec.id, "status": rec.status.value, "created": created},
+                    ensure_ascii=False,
+                )
+
+            setattr(propose_approval, "permission_tier", "session-state")
+            result_tools.append(propose_approval)
+        return result_tools
+
     def _assemble_builtin_tools(self, *, role: ToolRole | None = None) -> list[Any]:
         active_role = role or self.effective_tool_role
         coding = create_coding_tools(
@@ -622,8 +721,32 @@ class AgentRuntime:
                 *readonly_coding,
                 *web_tools,
                 *readonly_harness,
+                *self._create_daemon_tools(include_propose=False),
                 self.skills_ext.create_skill_tool(permission_gate=self.permissions),
                 self._create_plan_tool(),
+            ]
+        if active_role == "router":
+            # Strictly low-privilege persistent Router role: NO bash, NO write/edit, NO self-approval, NO subagent recursion.
+            readonly_coding = [t for t in coding if getattr(t, "permission_tier", "") == "read-only"]
+            readonly_harness = [
+                t
+                for t in self.harness.create_harness_tools(permission_gate=self.permissions)
+                if getattr(t, "permission_tier", "") == "read-only"
+            ]
+            readonly_orch = [
+                t
+                for t in create_orchestrator_tools(
+                    self.orchestrator_store,
+                    repo_root=self.cwd,
+                    permission_gate=self.permissions,
+                )
+                if getattr(t, "permission_tier", "") == "read-only"
+            ]
+            return [
+                *readonly_coding,
+                *readonly_harness,
+                *readonly_orch,
+                *self._create_daemon_tools(include_propose=True),
             ]
         if active_role == "coding_worker":
             return [t for t in coding if self.allow_shell or t.name != "bash"]
@@ -648,6 +771,7 @@ class AgentRuntime:
             *self.harness.create_harness_tools(permission_gate=self.permissions),
             lightweight_subagent_tool,
             *orchestrator_tools,
+            *self._create_daemon_tools(include_propose=False),
             self.skills_ext.create_skill_tool(permission_gate=self.permissions),
             self._create_plan_tool(),
         ]
@@ -686,11 +810,14 @@ class AgentRuntime:
                 ),
                 verifier=IndependentVerifier(shell_runner=verifier_runner),
                 on_subagent_event=self._emit_subagent_event,
+                on_task_terminal=make_orchestrator_terminal_hook(self.daemon_store),
                 index_allocator=self._next_subagent_index,
             )
         else:
             if self._orchestrator_worker.on_subagent_event is None:
                 self._orchestrator_worker.on_subagent_event = self._emit_subagent_event
+            if self._orchestrator_worker.on_task_terminal is None:
+                self._orchestrator_worker.on_task_terminal = make_orchestrator_terminal_hook(self.daemon_store)
             if self._orchestrator_worker.index_allocator is None:
                 self._orchestrator_worker.index_allocator = self._next_subagent_index
         self._orchestrator_stop = asyncio.Event()
@@ -701,7 +828,7 @@ class AgentRuntime:
     def _assemble_tools(self, *, role: ToolRole | None = None) -> list[Any]:
         active_role = role or self.effective_tool_role
         builtin = self._assemble_builtin_tools(role=active_role)
-        if active_role in {"verifier", "coding_worker"}:
+        if active_role in {"verifier", "coding_worker", "router"}:
             return builtin
         builtin_names = {t.name for t in builtin}
         mcp_tools: list[Any] = []
@@ -1195,12 +1322,13 @@ class AgentRuntime:
                     new_messages[idx] = replace(msg, content=text)
                     break
         if new_messages:
+            allow_distill = self.effective_tool_role != "router"
             persisted = self.store.append_messages(
                 target_session_id, new_messages,
                 source_binding_ids=self.harness.source_binding_ids,
-                enqueue_memory_distill=True,
+                enqueue_memory_distill=allow_distill,
             )
-            if persisted:
+            if persisted and allow_distill:
                 try:
                     self.background_queue.enqueue(
                         {"kind": "memory_distill", "session_id": target_session_id}
