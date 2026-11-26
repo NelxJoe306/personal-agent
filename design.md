@@ -260,7 +260,10 @@ Akashic 的后台学习分为两条独立链路，分别产出长期知识与可
   - 通过初筛的语义事件按需调轻量分类模型评估 `importance` / `needs_action`，映射为三档动作：`archive`（静默归档）、`digest`（聚合进定时简报）、`notify / approval`（立即触达并落待审批队列）。
 - **可插拔出站通知接口（`Notifier`）**：
   - **零外部依赖通道**：TUI `/inbox` 与顶部未读/待批徽标、Windows 原生桌面弹窗通知（M6 桌面端通过全局 SSE 联动系统托盘与点击直达）；
-  - **手机实时触达通道**：通用 Webhook Notifier（配置 URL 即可接飞书/企微机器人、Bark、ntfy、Telegram Bot，或转发摘要到用户主邮箱）。
+  - **手机实时触达通道**：通用 Webhook Notifier（配置 URL 即可接飞书/企微机器人、Bark、ntfy、Telegram Bot，或转发摘要到用户主邮箱），复用 `web_tools` DNS/SSRF 防护并脱敏凭证。
+- **插件化扩展协议与产物引用预留（面向邮箱、定时巡检与 `ego-lite`）**：
+  - `event_queue`、`pending_approvals`、`notifications` 均原生携带 `artifact_ids: tuple[str, ...]`（仅存 `LocalBlobStore` 对象 ID，严禁裸盘符路径），支持定时网页截图、邮件附件预览直接跨通道透传至桌面端或 Webhook；
+  - 抽象 `EventIngestor`（入站事件源协议：邮箱 M5-B、定时 `ego-browser` 网页巡检、外部 Webhook 等统一入队）与 `ApprovalExecutor`（按 `approval.kind` 分发：`task_resume`、`mail_send`、未来 `browser_action` 等审批后幂等执行，且主 Agent 物理无权自批）。
 
 ### 4.1 独立邮箱三层存储架构（原始层 / 结构层 / 语义层）
 
@@ -378,7 +381,7 @@ Akashic 的后台学习分为两条独立链路，分别产出长期知识与可
 | **L0 只读联网** | `web_search`, `web_fetch` | `web_search` **allow**；`web_fetch` 命中 `WebFetch(domain:...)` 白名单 **allow**，否则 **ask**（`[A]` 按单域名会话级放行） | **ask** | `web_search` **allow**；`web_fetch` 遵循域名规则 | 每跳 DNS 解析防 SSRF（封死 `127.0.0.1:3425` 等内网）；包裹 `<untrusted_web_data>` 信封；超长落 `BlobStore` 分页 |
 | **L1 留痕可撤写** | `write`, `edit`, `save_checkpoint`, `update_plan` | 普通代码 **allow**；控制面/钩子文件强制 **ask** | **ask** | **不挂载 / deny** | 写前旧内容存 `LocalBlobStore(namespace="undo")` + SQLite 审计 + 支持 `/undo` |
 | **L2 受控执行** | `bash` | 单条零副作用只读命令 **allow**；其余一律 **ask** | 一律 **ask** | **deny** | `scrub_subprocess_env` 去凭证 + Windows Job Object + 可选 `--sandbox docker` |
-| **L2 外部扩展** | MCP 工具（高驰 MCP / Playwright 浏览器 MCP 等） | 只读白名单可配 **allow**；默认与写动作一律 **ask** | 一律 **ask** | **deny** | 单 Owner Task 管理生命周期 + `prefix`/`names` 最小暴露 + 浏览器强制 `--isolated` 无登录态 |
+| **L2 外部扩展** | MCP 工具（高驰 MCP / Playwright 浏览器 MCP 等）与 `ego_browser_run`（`ego-lite` 带登录态浏览器薄封装） | 只读白名单 MCP 可配 **allow**；写动作与 `ego_browser_run` 一律强制 **ask**（不给全会话盲放行） | 一律 **ask** | **deny** | MCP 单 Owner Task + Playwright `--isolated` 无登录态；`ego-lite` 带真实登录态，严禁入站邮件等不可信数据自动触发写动作，截图自动落 `LocalBlobStore` 供视觉自检与 M6 展示 |
 | **L3 绝对禁区** | 读改 `.env`（除 `.env.example`）、`*.pem`/`*.key`/`id_rsa*`；触碰 `~/.ssh`、`~/.aws`、`~/.gnupg`、`~/.personal-agent`、浏览器 Cookie、`sys.prefix`；`sudo`/`runas`；`rm -rf /`；`git push --force` | **硬 deny**（任何 `allow` 与 `--allow-shell` 均不可覆盖） | **硬 deny** | **硬 deny** | 路径层 + 命令分段解析层双重硬拦截，拦截记录脱敏写入 `tool_audit_log` |
 
 ### 6.2 能力扩展边界与目录预留（API / MCP / 浏览器与多模态 / Skills / Webhook）
@@ -389,7 +392,7 @@ Akashic 的后台学习分为两条独立链路，分别产出长期知识与可
 | :--- | :--- | :--- |
 | **对外 API** | `src/personal_agent/server/` | 独立 HTTP + SSE 服务（FastAPI / Starlette），复用 `AgentRuntime` 与存储契约，为 Next.js / Electron / 外部脚本提供统一接口，内置 Bearer Token 鉴权、CORS 与 SSE 防缓冲头 |
 | **MCP 工具生态** | `src/personal_agent/extensions/mcp.py` | 启用 `pi-python-core[mcp]`（及按需 `[mcp-interactive]`），统一管理 `mcp.json` 中 stdio / Streamable HTTP 服务器连接，生命周期绑定到 `AgentRuntime` 单 Owner Task，支持按角色/任务过滤暴露工具（避免 Schema 撑爆上下文） |
-| **浏览器与多模态** | `src/personal_agent/web_tools.py` & `extensions/multimodal.py` | 网页检索与抓正文走内置 `web_search` / `web_fetch`；网页交互优先通过独立 `--isolated` Playwright MCP 挂载，隔离在独立子进程且不带宿主机登录态；视觉理解复用 `pi_python` 原生 `ImageContent`，生图/视频可直接复用本机/云端 `magpie mcp image` |
+| **浏览器与多模态** | `src/personal_agent/web_tools.py` & `extensions/ego_browser.py` | 网页检索与抓正文走内置 `web_search` / `web_fetch`；无登录态自动化走 `--isolated` Playwright MCP；带登录态并行操作通过 `ego-lite`（`skills/ego-browser/SKILL.md` + 跨平台薄工具 `ego_browser_run`，经 `stdin` 传脚本给 `ego-browser nodejs` 规避 Windows heredoc 转义坑，归入 L2 强制 `ask` 审批，截图自动导入 `LocalBlobStore` 并返回 `ImageContent` 自检与 `artifact_id`）；生图/视频可复用 `magpie mcp image` |
 | **Skills 能力体系** | `src/personal_agent/extensions/skills.py` | 直接复用 `pi_python.plugins` 的 `SKILL.md` 与 Prompt 模板加载规范（扫描 `~/.personal-agent/skills/` 与经显式信任的项目 `skills/` 目录），默认只注入名称与简介索引，按需展开正文与同目录参考文件，与底层工具权限边界分离 |
 | **签名 Webhook** | `src/personal_agent/server/webhooks.py` | 统一接入外部事件与内容发布回调：强制 HMAC 签名校验 + 时间戳防重放 → 写入统一 `event` 表按 `idempotency_key` 持久去重 → 驱动确定性状态机执行发布/通知，并记录真实投递回执 |
 
