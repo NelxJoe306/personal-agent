@@ -40,6 +40,18 @@ class AgentPaths:
         return self.home / "orchestrator.db"
 
     @property
+    def daemon_db_path(self) -> Path:
+        return self.home / "daemon.db"
+
+    @property
+    def daemon_config_path(self) -> Path:
+        return self.home / "daemon.json"
+
+    @property
+    def daemon_lock_path(self) -> Path:
+        return self.home / "daemon.lock"
+
+    @property
     def extensions_dir(self) -> Path:
         return self.home / "extensions"
 

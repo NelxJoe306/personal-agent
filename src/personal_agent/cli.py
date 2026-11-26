@@ -9,15 +9,33 @@ from typing import Annotated, Any
 import typer
 from pi_python import AssistantMessage, Event, TextContent
 
+from .daemon import (
+    DaemonAlreadyRunningError,
+    DaemonStore,
+    PersistentRouterSessionHandler,
+    PersonalAgentDaemon,
+    TaskResumeApprovalExecutor,
+    load_daemon_config,
+    make_orchestrator_terminal_hook,
+    probe_daemon_lock,
+)
 from .extensions.skills import SkillCommandError
+from .orchestrator import IndependentVerifier, OrchestratorStore, OrchestratorWorker, SubprocessCodingExecutor
 from .orchestrator.executor import EVENT_LINE_PREFIX
 from .paths import AgentPaths
 from .permissions import redact_audit_text
 from .runtime import AgentRuntime, ToolRole
-from .sandbox import SandboxMode, validate_sandbox_mode
+from .sandbox import (
+    DEFAULT_DOCKER_IMAGE,
+    DockerSandboxConfig,
+    DockerSandboxRunner,
+    SandboxMode,
+    validate_docker_workspace_mount,
+    validate_sandbox_mode,
+)
 from .tui import PersonalAgentApp
 
-_VALID_ROLES: frozenset[str] = frozenset({"interactive", "coding_worker", "verifier"})
+_VALID_ROLES: frozenset[str] = frozenset({"interactive", "coding_worker", "verifier", "router"})
 
 
 def _validate_role(raw: str | None) -> ToolRole | None:
@@ -25,7 +43,9 @@ def _validate_role(raw: str | None) -> ToolRole | None:
         return None
     norm = raw.strip().lower()
     if norm not in _VALID_ROLES:
-        raise ValueError(f"Unsupported tool role '{raw}'; expected one of: interactive, coding_worker, verifier.")
+        raise ValueError(
+            f"Unsupported tool role '{raw}'; expected one of: interactive, coding_worker, verifier, router."
+        )
     return norm  # type: ignore[return-value]
 
 app = typer.Typer(
@@ -140,11 +160,19 @@ def main(
     ] = None,
     role: Annotated[
         str | None,
-        typer.Option("--role", help="Optional tool role override: 'interactive', 'coding_worker', or 'verifier'."),
+        typer.Option("--role", help="Optional tool role override: 'interactive', 'coding_worker', 'verifier', or 'router'."),
     ] = None,
     emit_events: Annotated[
         bool,
         typer.Option("--emit-events", help="Emit structured thinking/tool progress events on stderr (used by subagents)."),
+    ] = False,
+    daemon: Annotated[
+        bool,
+        typer.Option("--daemon", help="Run the headless resident EventRouter + Cron + Orchestrator daemon."),
+    ] = False,
+    daemon_status: Annotated[
+        bool,
+        typer.Option("--daemon-status", help="Print resident daemon lock, queue, inbox, and approval status and exit."),
     ] = False,
 ) -> None:
     try:
@@ -154,6 +182,65 @@ def main(
         typer.echo(f"错误：{exc}", err=True)
         raise typer.Exit(code=2)
     workspace = (cwd or Path.cwd()).resolve()
+    paths = AgentPaths()
+    if daemon_status:
+        running, pid = probe_daemon_lock(paths.daemon_lock_path)
+        counts = DaemonStore(paths.daemon_db_path).summary_counts()
+        status_obj = {"running": running, "pid": pid, **counts}
+        typer.echo(json.dumps(status_obj, ensure_ascii=False, indent=2))
+        raise typer.Exit(code=0)
+    if daemon:
+        daemon_cfg = load_daemon_config(paths.daemon_config_path)
+        daemon_store = DaemonStore(paths.daemon_db_path)
+        orch_store = OrchestratorStore(paths.orchestrator_db_path)
+        verifier_runner = None
+        if sandbox_mode == "docker":
+            validate_docker_workspace_mount(workspace, private_dir=paths.home)
+            verifier_runner = DockerSandboxRunner(
+                DockerSandboxConfig(
+                    image=docker_image or DEFAULT_DOCKER_IMAGE,
+                    read_only_workspace=True,
+                ),
+                private_dir=paths.home,
+            )
+        orch_worker = OrchestratorWorker(
+            worker_id="daemon-orchestrator",
+            store=orch_store,
+            executor=SubprocessCodingExecutor(
+                agent_home=paths.home,
+                sandbox_mode=sandbox_mode,
+                docker_image=docker_image,
+            ),
+            verifier=IndependentVerifier(shell_runner=verifier_runner),
+            on_task_terminal=make_orchestrator_terminal_hook(daemon_store),
+        )
+        router_handler = PersistentRouterSessionHandler(
+            daemon_store=daemon_store,
+            session_title=daemon_cfg.router_session_title,
+            runtime_factory=lambda sid: AgentRuntime(
+                cwd=workspace,
+                paths=paths,
+                session_id=sid,
+                allow_shell=False,
+                tool_role="router",
+                auto_start_orchestrator=False,
+            ),
+        )
+        runner = PersonalAgentDaemon(
+            paths=paths,
+            config=daemon_cfg,
+            store=daemon_store,
+            router_handler=router_handler,
+            approval_executors=[TaskResumeApprovalExecutor(orch_store)],
+            orchestrator_worker=orch_worker,
+        )
+        try:
+            typer.echo(f"Personal Agent Daemon starting (home={paths.home}, workspace={workspace})...")
+            asyncio.run(runner.run_until_signal())
+        except DaemonAlreadyRunningError as exc:
+            typer.echo(f"错误：{exc}", err=True)
+            raise typer.Exit(code=1)
+        raise typer.Exit(code=0)
     if prompt is not None:
         if sandbox_mode == "docker" and not allow_shell:
             typer.echo("错误：--print 模式下使用 --sandbox docker 时必须同时传入 --allow-shell。", err=True)

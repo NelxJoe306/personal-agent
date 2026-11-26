@@ -58,6 +58,7 @@ class OrchestratorWorker:
         cleanup_on_failure: bool = True,
         cleanup_on_done: bool = True,
         on_subagent_event: SubagentEventCallback | None = None,
+        on_task_terminal: Callable[[RunOutcome], Any] | None = None,
         index_allocator: Callable[[], int] | None = None,
     ) -> None:
         self.worker_id = worker_id
@@ -78,6 +79,7 @@ class OrchestratorWorker:
         self.cleanup_on_failure = cleanup_on_failure
         self.cleanup_on_done = cleanup_on_done
         self.on_subagent_event: SubagentEventCallback | None = on_subagent_event
+        self.on_task_terminal: Callable[[RunOutcome], Any] | None = on_task_terminal
         self.index_allocator: Callable[[], int] | None = index_allocator
         self._subagent_seq: int = 0
         self._repo_locks: dict[Path, asyncio.Lock] = {}
@@ -171,6 +173,20 @@ class OrchestratorWorker:
                     exec_task.cancel()
                 return
 
+    def _notify_terminal(self, outcome: RunOutcome) -> None:
+        cb = self.on_task_terminal
+        if cb is None or outcome.task_status not in {TaskStatus.DONE, TaskStatus.NEEDS_HUMAN}:
+            return
+        try:
+            cb(outcome)
+        except Exception:
+            logger.debug("on_task_terminal callback raised an error", exc_info=True)
+
+    async def _execute_claimed_and_notify(self, task: TaskRecord, run: RunRecord) -> RunOutcome:
+        outcome = await self._execute_claimed(task, run)
+        self._notify_terminal(outcome)
+        return outcome
+
     async def run_once(self) -> RunOutcome | None:
         claimed = await asyncio.to_thread(
             self.store.claim_next_run,
@@ -180,7 +196,7 @@ class OrchestratorWorker:
         if claimed is None:
             return None
         task, run = claimed
-        return await self._execute_claimed(task, run)
+        return await self._execute_claimed_and_notify(task, run)
 
     async def _execute_claimed(self, task: TaskRecord, run: RunRecord) -> RunOutcome:
         subagent_index = self._next_subagent_index()
@@ -628,7 +644,7 @@ class OrchestratorWorker:
                         break
                     claimed_any = True
                     task, run = claimed
-                    active.add(asyncio.create_task(self._execute_claimed(task, run)))
+                    active.add(asyncio.create_task(self._execute_claimed_and_notify(task, run)))
 
                 if active:
                     done, active = await asyncio.wait(
