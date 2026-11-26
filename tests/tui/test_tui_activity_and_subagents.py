@@ -207,6 +207,13 @@ async def test_tui_renders_numbered_subagent_cards_with_live_thinking_without_po
 
         cards = list(app.query(".subagent-card"))
         assert len(cards) == 2
+        # Subagent cards are folded inside the collapsed .activity-group container
+        groups = list(app.query(".activity-group"))
+        assert len(groups) == 1
+        assert isinstance(groups[0], Collapsible)
+        assert groups[0].collapsed is True
+        assert "2 subagents" in groups[0].title
+        assert len(list(groups[0].query(".subagent-card"))) == 2
         c1, c2 = cards[0], cards[1]
         assert isinstance(c1, Collapsible) and isinstance(c2, Collapsible)
         assert c1.collapsed is True
@@ -440,4 +447,26 @@ async def test_rework_emits_rework_status_redacts_cli_events_and_flushes_on_expa
         await pilot.pause(0.05)
         assert state.thinking_dirty is False
         assert "deep reasoning..." in str(state.thinking_widget.render())
+
+        # PR #25 fix: finishing a standalone background subagent stops the activity timer so idle time is NOT counted
+        app._on_subagent_event(
+            SubagentEvent(
+                subagent_index=1,
+                task_id="t1",
+                run_id="r1",
+                attempt=1,
+                title="Demo",
+                kind="finished",
+                status="done",
+            )
+        )
+        await pilot.pause(0.05)
+        assert app._active_activity_started_at is None
+        title_at_finish = app._active_activity_group.title  # type: ignore[union-attr]
+        # Simulate long idle time before next prompt finalizes the previous group
+        await asyncio.sleep(0.25)
+        app._finalize_activity_group()
+        assert app._last_activity_group is not None
+        assert app._last_activity_group.title == title_at_finish
+
 

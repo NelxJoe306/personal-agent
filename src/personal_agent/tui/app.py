@@ -35,18 +35,24 @@ class _ActivitySteps(Vertical):
     def __init__(self, *children: Any, **kwargs: Any) -> None:
         super().__init__(*children, **kwargs)
         self._queued_children: list[Any] = []
+        self._mounted_ready: bool = False
+
+    def _flush_queued(self) -> None:
+        if self._queued_children:
+            pending = self._queued_children
+            self._queued_children = []
+            self.mount(*pending)
 
     def add_step(self, widget: Any) -> None:
-        if self.is_mounted:
+        if self._mounted_ready or self.is_mounted:
+            self._flush_queued()
             self.mount(widget)
         else:
             self._queued_children.append(widget)
 
     def on_mount(self) -> None:
-        if self._queued_children:
-            pending = self._queued_children
-            self._queued_children = []
-            self.mount(*pending)
+        self._mounted_ready = True
+        self._flush_queued()
 
 
 @dataclass(slots=True)
@@ -136,21 +142,21 @@ class PersonalAgentApp(App[None]):
         margin: 1 0 0 0;
         padding: 0 2;
         background: #000000;
-        border-left: thick #6ea6a0;
+        border-left: none;
         color: #d8dee9;
     }
     .msg-assistant-stream {
         margin: 1 0 0 0;
         padding: 0 2;
         background: #000000;
-        border-left: thick #6ea6a0;
+        border-left: none;
         color: #d8dee9;
     }
     .msg-assistant MarkdownH1, .msg-assistant MarkdownH2, .msg-assistant MarkdownH3 {
-        color: #a7f3f0;
+        color: #c8d3e0;
     }
     .msg-assistant MarkdownFence {
-        background: #161b21;
+        background: #12161c;
         border: none;
         padding: 1 2;
     }
@@ -158,28 +164,30 @@ class PersonalAgentApp(App[None]):
     .activity-group {
         margin: 1 0 0 0;
         padding: 0 1;
-        background: #070a0f;
-        border-left: thick #4c566a;
-        color: #8892a4;
+        background: #000000;
+        border: none;
+        border-left: none;
+        color: #7b8698;
     }
     .activity-group CollapsibleTitle {
-        color: #8892a4;
+        color: #7b8698;
         padding: 0 1;
     }
     .activity-steps {
         height: auto;
-        padding: 0 0 0 1;
+        padding: 0 0 0 2;
     }
 
     .thinking-box {
         margin: 0 0 0 0;
         padding: 0 1;
-        background: #080b0f;
-        border-left: thick #4c566a;
+        background: #000000;
+        border: none;
+        border-left: none;
         color: #7b8698;
     }
     .thinking-box CollapsibleTitle {
-        color: #8892a4;
+        color: #7b8698;
         padding: 0 1;
     }
     .thinking-content {
@@ -191,8 +199,9 @@ class PersonalAgentApp(App[None]):
     .tool-card {
         margin: 0 0 0 0;
         padding: 0 1;
-        background: #06080c;
-        border-left: thick #2e3440;
+        background: #000000;
+        border: none;
+        border-left: none;
         color: #667085;
     }
     .tool-card CollapsibleTitle {
@@ -205,26 +214,28 @@ class PersonalAgentApp(App[None]):
     }
 
     .subagent-card {
-        margin: 1 0 0 0;
+        margin: 0 0 0 0;
         padding: 0 1;
-        background: #070d12;
-        border-left: thick #a7f3f0;
-        color: #cbd5e1;
+        background: #000000;
+        border: none;
+        border-left: none;
+        color: #8892a4;
     }
     .subagent-card CollapsibleTitle {
-        color: #a7f3f0;
+        color: #8892a4;
         padding: 0 1;
     }
     .subagent-body {
         height: auto;
-        padding: 0 1 1 1;
+        padding: 0 1 1 2;
     }
     .subagent-thinking-box {
-        margin: 0 0 1 0;
+        margin: 0 0 0 0;
         padding: 0 1;
-        background: #0a1017;
-        border-left: thick #526070;
-        color: #8892a4;
+        background: #000000;
+        border: none;
+        border-left: none;
+        color: #7b8698;
     }
     .subagent-thinking {
         padding: 0 2 1 2;
@@ -232,8 +243,8 @@ class PersonalAgentApp(App[None]):
         text-style: italic;
     }
     .subagent-steps {
-        padding: 0 1 0 1;
-        color: #94a3b8;
+        padding: 0 1 0 2;
+        color: #7b8698;
     }
 
     #plan-bar {
@@ -282,24 +293,24 @@ class PersonalAgentApp(App[None]):
         margin: 1 0 0 0;
         padding: 0 2;
         background: #000000;
-        border-left: thick #8a7a52;
-        color: #cbd5e1;
+        border-left: none;
+        color: #8892a4;
     }
 
     .msg-system {
         margin: 1 0 0 0;
         padding: 0 2;
         background: #000000;
-        border-left: thick #526070;
-        color: #aab4c2;
+        border-left: none;
+        color: #8892a4;
     }
 
     .msg-error {
         margin: 1 0 0 0;
         padding: 0 2;
         background: #000000;
-        border-left: thick #ff4f4f;
-        color: #ffb4b4;
+        border-left: none;
+        color: #e07a7a;
     }
 
     #composer-wrap {
@@ -375,8 +386,10 @@ class PersonalAgentApp(App[None]):
         self._active_activity_group: Collapsible | None = None
         self._active_activity_steps: Vertical | None = None
         self._active_activity_started_at: float | None = None
+        self._active_activity_elapsed: float = 0.0
         self._active_activity_thoughts: int = 0
         self._active_activity_tools: int = 0
+        self._active_activity_subagents: int = 0
         self._active_activity_current: str = ""
         self._last_activity_group: Collapsible | None = None
         self._subagent_cards: dict[int, _SubagentCardState] = {}
@@ -470,11 +483,13 @@ class PersonalAgentApp(App[None]):
         return self._active_stream_widget
 
     def _ensure_activity_group(self) -> tuple[Collapsible, _ActivitySteps]:
-        """Group all thoughts & tool steps for the current turn into ONE default-collapsed container."""
+        """Group all thoughts, tool steps, and subagent cards for the current turn into ONE default-collapsed container."""
         if self._active_activity_group is None or self._active_activity_steps is None:
             self._active_activity_started_at = time.monotonic()
+            self._active_activity_elapsed = 0.0
             self._active_activity_thoughts = 0
             self._active_activity_tools = 0
+            self._active_activity_subagents = 0
             self._active_activity_current = ""
             steps = _ActivitySteps(classes="activity-steps")
             group = Collapsible(
@@ -488,7 +503,16 @@ class PersonalAgentApp(App[None]):
             self._active_activity_steps = steps
             self._last_activity_group = group
             self._scroll_bottom()
+        elif self._active_activity_started_at is None:
+            # Resuming a paused standalone background-subagent group without counting idle time.
+            self._active_activity_started_at = time.monotonic()
         return self._active_activity_group, self._active_activity_steps
+
+    def _pause_activity_timer(self) -> float:
+        if self._active_activity_started_at is not None:
+            self._active_activity_elapsed += max(0.0, time.monotonic() - self._active_activity_started_at)
+            self._active_activity_started_at = None
+        return max(0.1, self._active_activity_elapsed)
 
     def _update_activity_group_title(self, *, finished: bool = False) -> None:
         if self._active_activity_group is None:
@@ -500,13 +524,12 @@ class PersonalAgentApp(App[None]):
         if self._active_activity_tools:
             n = self._active_activity_tools
             parts.append(f"{n} tool" if n == 1 else f"{n} tools")
+        if self._active_activity_subagents:
+            n = self._active_activity_subagents
+            parts.append(f"{n} subagent" if n == 1 else f"{n} subagents")
         counts = ", ".join(parts) if parts else "steps"
         if finished:
-            elapsed = (
-                max(0.1, time.monotonic() - self._active_activity_started_at)
-                if self._active_activity_started_at is not None
-                else 0.1
-            )
+            elapsed = self._pause_activity_timer()
             self._active_activity_group.title = (
                 f"Worked for {elapsed:.1f}s · {counts} (click or Ctrl+O to expand)"
             )
@@ -523,8 +546,10 @@ class PersonalAgentApp(App[None]):
         self._active_activity_group = None
         self._active_activity_steps = None
         self._active_activity_started_at = None
+        self._active_activity_elapsed = 0.0
         self._active_activity_thoughts = 0
         self._active_activity_tools = 0
+        self._active_activity_subagents = 0
         self._active_activity_current = ""
 
     def _ensure_thinking_box(self) -> tuple[Collapsible, Static]:
@@ -667,7 +692,11 @@ class PersonalAgentApp(App[None]):
             collapsed=True,
             classes="subagent-card",
         )
-        self._transcript().mount(card)
+        _group, steps = self._ensure_activity_group()
+        steps.add_step(card)
+        self._active_activity_subagents += 1
+        self._active_activity_current = f"Subagent #{event.subagent_index}..."
+        self._update_activity_group_title()
         self._scroll_bottom()
         state = _SubagentCardState(
             index=event.subagent_index,
@@ -764,7 +793,7 @@ class PersonalAgentApp(App[None]):
             state.finished = True
             state.title_phase = "finished"
             elapsed = max(0.1, time.monotonic() - state.started_at)
-            icon = "✔" if event.status == "done" else "⚠"
+            icon = "✓" if event.status == "done" else "!"
             if event.text:
                 state.steps.append(f"{icon} [{event.status}] {event.text[:300]}")
             else:
@@ -778,6 +807,8 @@ class PersonalAgentApp(App[None]):
             )
             if all(st.finished for st in self._subagent_cards.values()):
                 self._stop_subagent_flush_timer()
+                if not self._busy and self._active_activity_group is not None:
+                    self._update_activity_group_title(finished=True)
 
     def _on_plan_updated(self, items: list[PlanItem]) -> None:
         try:
@@ -1145,6 +1176,8 @@ class PersonalAgentApp(App[None]):
 
     @work(exclusive=True)
     async def _run_prompt(self, text: str) -> None:
+        # If a previous standalone background-subagent group is still open, close it before starting a new turn.
+        self._finalize_activity_group()
         self._busy = True
         self._stream_buffer = ""
         self._stream_dirty = False
@@ -1277,8 +1310,10 @@ class PersonalAgentApp(App[None]):
         self._active_activity_group = None
         self._active_activity_steps = None
         self._active_activity_started_at = None
+        self._active_activity_elapsed = 0.0
         self._active_activity_thoughts = 0
         self._active_activity_tools = 0
+        self._active_activity_subagents = 0
         self._active_activity_current = ""
         self._last_activity_group = None
         self._active_thinking_box = None
