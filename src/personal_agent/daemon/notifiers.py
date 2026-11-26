@@ -154,6 +154,7 @@ class WebhookNotifier:
                 transport=transport,
                 timeout=self.target.timeout_seconds,
                 follow_redirects=False,
+                trust_env=False,
             ) as client:
                 if json_body is not None:
                     resp = await client.post(validated.url, json=json_body, headers=headers)

@@ -147,6 +147,7 @@ class DaemonStore:
                         id TEXT PRIMARY KEY,
                         name TEXT NOT NULL UNIQUE,
                         cron_expr TEXT NOT NULL,
+                        timezone TEXT NOT NULL DEFAULT 'local',
                         event_type TEXT NOT NULL,
                         title TEXT NOT NULL,
                         payload_json TEXT NOT NULL DEFAULT '{}',
@@ -158,6 +159,10 @@ class DaemonStore:
                     );
                     """
             )
+            # Backfill timezone column for any pre-existing v1 daemon.db
+            cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(cron_jobs);").fetchall()}
+            if "timezone" not in cols:
+                conn.execute("ALTER TABLE cron_jobs ADD COLUMN timezone TEXT NOT NULL DEFAULT 'local';")
             conn.execute(
                 "INSERT OR REPLACE INTO daemon_meta(key, value) VALUES ('schema_version', ?);",
                 (str(DAEMON_SCHEMA_VERSION),),
@@ -187,6 +192,58 @@ class DaemonStore:
             except Exception:
                 conn.execute("ROLLBACK;")
                 raise
+
+    def record_router_session(self, session_id: str, *, now: datetime | None = None) -> None:
+        """Persist active router_session_id and append to immutable router_session_ids history for safe resume isolation."""
+        sid = session_id.strip()
+        if not sid:
+            return
+        now_iso = _fmt_ts(_now_utc(now))
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE;")
+            try:
+                row = conn.execute(
+                    "SELECT value FROM daemon_state WHERE key = 'router_session_ids';"
+                ).fetchone()
+                known: list[str] = json.loads(str(row["value"])) if row is not None and row["value"] else []
+                if sid not in known:
+                    known.append(sid)
+                conn.execute(
+                    """
+                    INSERT INTO daemon_state(key, value, updated_at)
+                    VALUES ('router_session_id', ?, ?)
+                    ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at;
+                    """,
+                    (sid, now_iso),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO daemon_state(key, value, updated_at)
+                    VALUES ('router_session_ids', ?, ?)
+                    ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at;
+                    """,
+                    (json.dumps(known[-200:], ensure_ascii=False), now_iso),
+                )
+                conn.execute("COMMIT;")
+            except Exception:
+                conn.execute("ROLLBACK;")
+                raise
+
+    def is_router_session(self, session_id: str) -> bool:
+        """Return True if session_id is the active or any historical Router session."""
+        sid = session_id.strip()
+        if not sid:
+            return False
+        if self.get_state("router_session_id") == sid:
+            return True
+        raw = self.get_state("router_session_ids")
+        if not raw:
+            return False
+        try:
+            known = json.loads(raw)
+            return isinstance(known, list) and sid in known
+        except Exception:
+            return False
 
     # --- Event Queue ---
 
@@ -841,6 +898,7 @@ class DaemonStore:
             id=str(row["id"]),
             name=str(row["name"]),
             cron_expr=str(row["cron_expr"]),
+            timezone=str(row["timezone"]) if "timezone" in row.keys() and row["timezone"] else "local",
             event_type=str(row["event_type"]),
             title=str(row["title"]),
             payload=json.loads(str(row["payload_json"]) or "{}"),
@@ -859,6 +917,7 @@ class DaemonStore:
         event_type: str,
         title: str,
         next_run_at: str,
+        timezone: str = "local",
         payload: dict[str, Any] | None = None,
         priority: EventPriority = EventPriority.NORMAL,
         enabled: bool = True,
@@ -872,12 +931,13 @@ class DaemonStore:
                 conn.execute(
                     """
                     INSERT INTO cron_jobs(
-                        id, name, cron_expr, event_type, title, payload_json,
+                        id, name, cron_expr, timezone, event_type, title, payload_json,
                         priority, enabled, last_run_at, next_run_at, updated_at
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?)
                     ON CONFLICT(name) DO UPDATE SET
                         cron_expr = excluded.cron_expr,
+                        timezone = excluded.timezone,
                         event_type = excluded.event_type,
                         title = excluded.title,
                         payload_json = excluded.payload_json,
@@ -890,6 +950,7 @@ class DaemonStore:
                         cid,
                         name.strip(),
                         cron_expr.strip(),
+                        timezone.strip() or "local",
                         event_type.strip(),
                         title.strip()[:200],
                         json.dumps(payload or {}, ensure_ascii=False, sort_keys=True),

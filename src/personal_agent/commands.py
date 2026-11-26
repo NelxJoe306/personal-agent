@@ -698,7 +698,10 @@ def create_default_command_registry() -> CommandRegistry:
             except KeyError:
                 return CommandResult(output=f"未找到 Router 会话：{escape_markup(sid)}", is_error=True)
             return CommandResult(
-                output=f"[#9cffb1]✔[/] 已切换到 Router 专属会话 [#a7f3f0]{escape_markup(record.id)}[/]（共 {len(messages)} 条消息）。",
+                output=(
+                    f"[#9cffb1]✔[/] 已切换到 Router 专属会话 [#a7f3f0]{escape_markup(record.id)}[/]（共 {len(messages)} 条消息）。\n"
+                    "[#f59e0b]⚠ 已锁定低权 router 角色（禁用文件读写/Shell/账本检索，防止不可信事件提权；输入 /new 可回到常规会话）。[/]"
+                ),
                 action="reload_transcript",
                 payload=messages,
             )

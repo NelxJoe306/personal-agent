@@ -334,6 +334,8 @@ class AgentRuntime:
             self.session = self._make_ephemeral_session(session_id=session_id)
             initial_messages = []
         self.harness.active_session_id = self.session.id
+        if self._is_router_session_active():
+            self._tools = self._assemble_tools()
 
         if self._provider is not None:
             self._build_agent(
@@ -598,10 +600,18 @@ class AgentRuntime:
             api_key=target.api_key,
         )
 
+    def _is_router_session_active(self) -> bool:
+        session = getattr(self, "session", None)
+        if session is None:
+            return False
+        return self.daemon_store.is_router_session(session.id)
+
     @property
     def effective_tool_role(self) -> ToolRole:
         if self.tool_role is not None:
             return self.tool_role
+        if self._is_router_session_active():
+            return "router"
         return "verifier" if self.permissions.mode == "plan" else "interactive"
 
     def _create_daemon_tools(self, *, include_propose: bool = False) -> list[Any]:
@@ -674,11 +684,16 @@ class AgentRuntime:
                 summary: str,
                 payload: dict[str, Any] | None = None,
             ) -> str:
-                """Propose an action draft into pending_approvals for explicit human approval (cannot execute or self-approve)."""
-                await runtime.permissions.authorize("propose_approval", "session-state", {"kind": kind, "title": title})
+                """Propose a non-privileged action draft into pending_approvals for explicit human approval."""
+                clean_kind = kind.strip().lower()
+                if clean_kind in {"task_resume", "mail_send"}:
+                    raise PermissionError(
+                        f"Router role cannot directly propose privileged approval kind '{clean_kind}'; use 'custom' or 'mail_draft'."
+                    )
+                await runtime.permissions.authorize("propose_approval", "session-state", {"kind": clean_kind, "title": title})
                 rec, created = await asyncio.to_thread(
                     runtime.daemon_store.create_approval,
-                    kind=kind,
+                    kind=clean_kind or "custom",
                     title=title,
                     summary=summary,
                     payload=payload or {},
@@ -726,13 +741,8 @@ class AgentRuntime:
                 self._create_plan_tool(),
             ]
         if active_role == "router":
-            # Strictly low-privilege persistent Router role: NO bash, NO write/edit, NO self-approval, NO subagent recursion.
-            readonly_coding = [t for t in coding if getattr(t, "permission_tier", "") == "read-only"]
-            readonly_harness = [
-                t
-                for t in self.harness.create_harness_tools(permission_gate=self.permissions)
-                if getattr(t, "permission_tier", "") == "read-only"
-            ]
+            # Strictly isolated Router role: NO workspace file reads (read/glob/grep), NO private ledger search,
+            # NO bash/write/edit/web, NO self-approval, NO subagent recursion — prevents prompt-injected exfiltration.
             readonly_orch = [
                 t
                 for t in create_orchestrator_tools(
@@ -743,8 +753,6 @@ class AgentRuntime:
                 if getattr(t, "permission_tier", "") == "read-only"
             ]
             return [
-                *readonly_coding,
-                *readonly_harness,
                 *readonly_orch,
                 *self._create_daemon_tools(include_propose=True),
             ]
@@ -1103,6 +1111,7 @@ class AgentRuntime:
         self.set_active_task("")
         self._clear_plan()
         self.harness.active_session_id = self.session.id
+        self._tools = self._assemble_tools()
         if self._provider is not None:
             if self._agent is not None:
                 await self._agent.aclose()
@@ -1131,6 +1140,7 @@ class AgentRuntime:
         self.set_active_task("")
         self._clear_plan()
         self.harness.active_session_id = record.id
+        self._tools = self._assemble_tools()
         has_restorable_model = bool(
             record.model
             or (record.profile_name and record.profile_name in self.config.profiles)

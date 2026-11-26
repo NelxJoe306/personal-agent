@@ -212,6 +212,7 @@ class CronJobRecord(BaseModel):
     id: str
     name: str
     cron_expr: str
+    timezone: str = "local"
     event_type: str
     title: str
     payload: dict[str, Any] = Field(default_factory=dict)
