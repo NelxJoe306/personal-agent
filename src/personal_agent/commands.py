@@ -604,21 +604,75 @@ def create_default_command_registry() -> CommandRegistry:
                 )
                 if r.kind == "mail_send" and isinstance(r.payload, dict):
                     to_preview = ", ".join(str(x) for x in r.payload.get("to_addrs", ()))
+                    cc_list = [str(x) for x in r.payload.get("cc_addrs", ()) if str(x).strip()]
                     subj_preview = str(r.payload.get("subject", ""))
                     reply_preview = str(r.payload.get("in_reply_to", ""))
-                    meta = f"To: {to_preview} · Subject: {subj_preview}"
+                    body_len = len(str(r.payload.get("body_text", "")))
+                    meta = f"To: {to_preview}"
+                    if cc_list:
+                        meta += f" · Cc: {', '.join(cc_list)}"
+                    meta += f" · Subject: {subj_preview} · body: {body_len} chars"
                     if reply_preview:
                         meta += f" · In-Reply-To: {reply_preview}"
-                    lines.append(f"      [#9cffb1]{escape_markup(meta[:180])}[/]")
+                    lines.append(f"      [#9cffb1]{escape_markup(meta)}[/]")
                 if r.summary:
-                    lines.append(f"      [#aab4c2]{escape_markup(' '.join(r.summary.split())[:160])}[/]")
-            lines.append("  [#667085]用法：/approve yes <id> [备注]  或  /approve no <id> [原因][/]")
+                    lines.append(f"      [#aab4c2]{escape_markup(' '.join(r.summary.split())[:200])}[/]")
+            lines.append("  [#667085]用法：/approve show <id> 查看完整收件人与正文 · /approve yes <id> [备注] · /approve no <id> [原因][/]")
             return CommandResult(output="\n".join(lines))
 
         verb = parts[0].lower()
+        if verb == "show":
+            if len(parts) < 2 or not parts[1].strip():
+                return CommandResult(output="用法：/approve show <id>", is_error=True)
+            aid = parts[1].strip()
+            await asyncio.to_thread(runtime.daemon_store.expire_stale_approvals)
+            rec = await asyncio.to_thread(runtime.daemon_store.get_approval, aid)
+            if rec is None:
+                return CommandResult(output=f"未找到审批项：{escape_markup(aid)}", is_error=True)
+            lines = [
+                f"[bold #f59e0b]审批详情：{escape_markup(rec.id)}[/] [[#fde68a]{escape_markup(rec.kind)}[/]]",
+                f"  状态：{escape_markup(rec.status.value)}  ·  标题：{escape_markup(rec.title)}",
+                f"  创建：{escape_markup(rec.created_at)}  ·  过期：{escape_markup(rec.expires_at or '(无)')}",
+            ]
+            if rec.session_id:
+                lines.append(f"  会话：{escape_markup(rec.session_id)}")
+            if rec.kind == "mail_send" and isinstance(rec.payload, dict):
+                to_addrs = ", ".join(str(x) for x in rec.payload.get("to_addrs", ())) or "(none)"
+                cc_addrs = ", ".join(str(x) for x in rec.payload.get("cc_addrs", ())) or "(none)"
+                refs = " ".join(str(x) for x in rec.payload.get("references", ()))
+                lines.extend(
+                    [
+                        f"  账号：{escape_markup(str(rec.payload.get('account_id', '')))}",
+                        f"  To：{escape_markup(to_addrs)}",
+                        f"  Cc：{escape_markup(cc_addrs)}",
+                        f"  Subject：{escape_markup(str(rec.payload.get('subject', '')))}",
+                    ]
+                )
+                if rec.payload.get("in_reply_to"):
+                    lines.append(f"  In-Reply-To：{escape_markup(str(rec.payload.get('in_reply_to')))}")
+                if refs:
+                    lines.append(f"  References：{escape_markup(refs)}")
+                full_body = str(rec.payload.get("body_text", ""))
+                lines.extend(
+                    [
+                        f"  正文全文（{len(full_body)} 字符）：",
+                        "  ---",
+                        escape_markup(full_body),
+                        "  ---",
+                    ]
+                )
+            else:
+                import json as _json
+
+                if rec.summary:
+                    lines.append(f"  摘要：{escape_markup(rec.summary)}")
+                lines.append(f"  载荷：\n{escape_markup(_json.dumps(rec.payload, ensure_ascii=False, indent=2))}")
+            lines.append(f"  [#667085]确认执行：/approve yes {escape_markup(rec.id)}  ·  拒绝：/approve no {escape_markup(rec.id)}[/]")
+            return CommandResult(output="\n".join(lines))
+
         if verb not in {"yes", "no", "approve", "reject"} or len(parts) < 2:
             return CommandResult(
-                output="用法：/approve [list | yes <id> [note] | no <id> [note]]",
+                output="用法：/approve [list | show <id> | yes <id> [note] | no <id> [note]]",
                 is_error=True,
             )
         approve = verb in {"yes", "approve"}
@@ -897,7 +951,7 @@ def create_default_command_registry() -> CommandRegistry:
     registry.register(SlashCommand("undo", "/undo", "回滚当前会话最近一次 write/edit 文件修改", _undo))
     registry.register(SlashCommand("audit", "/audit [limit]", "查看最近工具调用权限审计日志", _audit))
     registry.register(SlashCommand("inbox", "/inbox [all|read-all]", "查看 Daemon 收件箱通知与简报", _inbox))
-    registry.register(SlashCommand("approve", "/approve [list|yes <id>|no <id>]", "查看并人工批准/拒绝待审批队列", _approve))
+    registry.register(SlashCommand("approve", "/approve [list|show <id>|yes <id>|no <id>]", "查看完整待审批内容并人工批准/拒绝", _approve))
     registry.register(SlashCommand("mail", "/mail [status|threads|search|read|sync]", "查看、搜索、阅读或手动同步独立邮箱", _mail))
     registry.register(SlashCommand("router", "/router [status|start|pause|resume|reset]", "查看或控制常驻 Daemon 与专属 Router 会话", _router))
     registry.register(SlashCommand("health", "/health", "查看 Runtime 超时、有界队列、故障转移与扩展状态", _health))

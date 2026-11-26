@@ -7,7 +7,7 @@ from email.utils import parseaddr
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 _ACCOUNT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _HEADER_CTRL_RE = re.compile(r"[\r\n\x00]")
@@ -100,6 +100,15 @@ class MailAccountConfig(BaseModel):
     @classmethod
     def _check_no_crlf(cls, v: str) -> str:
         return _reject_header_injection(v, "mail account setting")
+
+    @model_validator(mode="after")
+    def _require_smtp_tls(self) -> MailAccountConfig:
+        if self.smtp_host and not (self.smtp_use_ssl or self.smtp_starttls):
+            raise ValueError(
+                f"Mail account '{self.id}' must enable smtp_use_ssl or smtp_starttls; "
+                "cleartext SMTP authentication is forbidden."
+            )
+        return self
 
     @property
     def effective_username(self) -> str:

@@ -203,7 +203,11 @@ def create_mail_tools(
 
         expires_at = (datetime.now(UTC) + timedelta(hours=cfg.draft_ttl_hours)).isoformat(timespec="seconds")
         sid = session_id_getter() if session_id_getter is not None else ""
-        summary = f"To: {', '.join(draft.to_addrs)} | Subject: {draft.subject}\n{draft.body_text[:400]}"
+        cc_part = f" | Cc: {', '.join(draft.cc_addrs)}" if draft.cc_addrs else ""
+        body_preview = draft.body_text[:400]
+        if len(draft.body_text) > 400:
+            body_preview += f"... (+{len(draft.body_text) - 400} chars; inspect full body via /approve show)"
+        summary = f"To: {', '.join(draft.to_addrs)}{cc_part} | Subject: {draft.subject}\n{body_preview}"
         rec, _created = await asyncio.to_thread(
             daemon_store.create_approval,
             kind="mail_send",
@@ -222,7 +226,8 @@ def create_mail_tools(
                 "to": list(draft.to_addrs),
                 "cc": list(draft.cc_addrs),
                 "subject": draft.subject,
-                "next_step": f"User must review and run `/approve yes {rec.id}` (or `/approve no {rec.id}`) to send.",
+                "body_chars": len(draft.body_text),
+                "next_step": f"User must review (`/approve show {rec.id}`) and run `/approve yes {rec.id}` (or `/approve no {rec.id}`) to send.",
             },
             ensure_ascii=False,
             indent=2,
@@ -289,9 +294,13 @@ def create_mail_tools(
 
         expires_at = (datetime.now(UTC) + timedelta(hours=cfg.draft_ttl_hours)).isoformat(timespec="seconds")
         sid = session_id_getter() if session_id_getter is not None else ""
+        cc_part = f" | Cc: {', '.join(draft.cc_addrs)}" if draft.cc_addrs else ""
+        body_preview = draft.body_text[:400]
+        if len(draft.body_text) > 400:
+            body_preview += f"... (+{len(draft.body_text) - 400} chars; inspect full body via /approve show)"
         summary = (
-            f"Reply to {orig.id} | To: {', '.join(draft.to_addrs)} | Subject: {draft.subject}\n"
-            f"{draft.body_text[:400]}"
+            f"Reply to {orig.id} | To: {', '.join(draft.to_addrs)}{cc_part} | Subject: {draft.subject}\n"
+            f"{body_preview}"
         )
         rec, _created = await asyncio.to_thread(
             daemon_store.create_approval,
@@ -313,7 +322,8 @@ def create_mail_tools(
                 "to": list(draft.to_addrs),
                 "cc": list(draft.cc_addrs),
                 "subject": draft.subject,
-                "next_step": f"User must review and run `/approve yes {rec.id}` (or `/approve no {rec.id}`) to send.",
+                "body_chars": len(draft.body_text),
+                "next_step": f"User must review (`/approve show {rec.id}`) and run `/approve yes {rec.id}` (or `/approve no {rec.id}`) to send.",
             },
             ensure_ascii=False,
             indent=2,

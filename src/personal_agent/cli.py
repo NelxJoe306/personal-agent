@@ -251,7 +251,10 @@ def main(
             ingestors=mail_ingestors,
             approval_executors=[
                 TaskResumeApprovalExecutor(orch_store),
-                MailSendApprovalExecutor(mail_adapters, mail_store=mail_store),
+                MailSendApprovalExecutor(
+                    adapters_getter=lambda: build_mail_adapters_from_config(load_mail_config(paths.mail_config_path)),
+                    mail_store=mail_store,
+                ),
             ],
             orchestrator_worker=orch_worker,
         )

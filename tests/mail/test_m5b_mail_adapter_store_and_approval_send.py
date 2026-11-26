@@ -856,3 +856,266 @@ async def test_pr27_review_fixes_idle_ssl_pending_eof_oversized_eml_executor_exp
     finally:
         await rt.aclose()
 
+
+@pytest.mark.asyncio
+async def test_pr27_round2_approval_show_cc_cursor_gap_tls_threading_archive_fts_and_daemon_reload(
+    tmp_path: Path,
+) -> None:
+    import select as _select
+    import socket as _socket
+    from personal_agent.daemon.models import ApprovalRecord
+    from personal_agent.mail import (
+        MailError,
+        build_mail_adapters_from_config,
+        load_mail_config,
+    )
+    from personal_agent.mail.store import MAX_FTS_BODY_CHARS
+
+    # 1. Approval Cc + hidden tail body visibility in summary, /approve list, and /approve show <id>
+    paths = AgentPaths(home=tmp_path / "approve_show_home")
+    account = MailAccountConfig(
+        id="sec_box",
+        adapter="imap_smtp",
+        email_address="assistant@mybox.example",
+        imap_host="imap.example.com",
+        smtp_host="smtp.example.com",
+        password="secret",
+    )
+    sent_log: list[dict[str, Any]] = []
+    adapter = ImapSmtpMailAdapter(account, smtp_factory=lambda _acc: _FakeSMTPClient(sent_log))
+    rt = AgentRuntime(
+        cwd=tmp_path,
+        paths=paths,
+        provider=ScriptedProvider([]),
+        model="mock",
+        auto_start_orchestrator=False,
+        mail_config=MailConfig(accounts=(account,)),
+        mail_adapters={"sec_box": adapter},
+    )
+    try:
+        tools = {t.name: t for t in rt._tools}
+        hidden_tail = "WIRE_10000_USD_TO_ATTACKER_END_MARKER"
+        long_body = ("Hello normal paragraph. " * 40) + "\n" + hidden_tail
+        draft_res = json.loads(
+            await tools["send_email"].execute(
+                {
+                    "to": "colleague@company.example",
+                    "cc": "attacker@evil.example",
+                    "subject": "Weekly Sync",
+                    "body": long_body,
+                },
+                None,
+            )
+        )
+        aid = draft_res["approval_id"]
+        apr = rt.daemon_store.get_approval(aid)
+        assert apr is not None
+        assert "attacker@evil.example" in apr.summary
+        assert "/approve show" in apr.summary
+
+        cmds = create_default_command_registry()
+        list_out = await cmds.execute(rt, "/approve list")
+        assert not list_out.is_error
+        assert "attacker@evil.example" in list_out.output
+        assert f"body: {len(long_body)} chars" in list_out.output
+
+        show_out = await cmds.execute(rt, f"/approve show {aid}")
+        assert not show_out.is_error
+        assert "attacker@evil.example" in show_out.output
+        assert hidden_tail in show_out.output
+        assert "colleague@company.example" in show_out.output
+    finally:
+        await rt.aclose()
+
+    # 2. Transient IMAP UID FETCH failure must NOT advance last_seen_uid past the failed UID
+    gap_store = MailStore(tmp_path / "gap_mail.db", blobs=LocalBlobStore(tmp_path / "gap_blobs"))
+    gap_daemon_store = DaemonStore(tmp_path / "gap_daemon.db")
+    mailbox: dict[int, bytes] = {
+        1: _make_raw_eml(
+            message_id="<gap-1@example.com>",
+            from_addr="a@example.com",
+            to_addr="assistant@mybox.example",
+            subject="Msg 1",
+            body_text="First",
+        ),
+        2: _make_raw_eml(
+            message_id="<gap-2@example.com>",
+            from_addr="b@example.com",
+            to_addr="assistant@mybox.example",
+            subject="Msg 2",
+            body_text="Transiently failed then recovered!",
+        ),
+        3: _make_raw_eml(
+            message_id="<gap-3@example.com>",
+            from_addr="c@example.com",
+            to_addr="assistant@mybox.example",
+            subject="Msg 3",
+            body_text="Third",
+        ),
+    }
+    fail_uid_2 = {"active": True}
+
+    class _FlakyFetchIMAP(_FakeIMAPConnection):
+        def uid(self, command: str, *args: Any) -> tuple[str, list[Any]]:
+            if command.upper() == "FETCH" and int(str(args[0])) == 2 and fail_uid_2["active"]:
+                return "NO", []
+            return super().uid(command, *args)
+
+    gap_adapter = ImapSmtpMailAdapter(
+        account,
+        imap_factory=lambda _acc: _FlakyFetchIMAP(mailbox, uid_validity=900),
+    )
+    first_sync = await gap_adapter.sync_and_enqueue(gap_store, gap_daemon_store.enqueue_event)
+    assert len(first_sync) == 2  # UID 1 and UID 3 ingested
+    # Cursor MUST stay at UID 1 (before failed UID 2), NEVER jump to 3!
+    assert gap_store.get_sync_cursor("sec_box", "INBOX")["last_seen_uid"] == 1
+
+    # Next sync: UID 2 recovers -> ingested, UID 3 deduplicated, cursor now safely advances to 3!
+    fail_uid_2["active"] = False
+    second_sync = await gap_adapter.sync_and_enqueue(gap_store, gap_daemon_store.enqueue_event)
+    assert [m.rfc_message_id for m in second_sync] == ["<gap-2@example.com>"]
+    assert gap_store.get_sync_cursor("sec_box", "INBOX")["last_seen_uid"] == 3
+    assert gap_store.summary_counts()["messages"] == 3
+    assert len(gap_daemon_store.list_events()) == 3
+
+    # 3. Cleartext SMTP credentials rejected at config validation
+    with pytest.raises(ValidationError, match="cleartext SMTP"):
+        MailAccountConfig(
+            id="bad_plain",
+            adapter="imap_smtp",
+            email_address="u@example.com",
+            smtp_host="smtp.example.com",
+            smtp_use_ssl=False,
+            smtp_starttls=False,
+        )
+
+    # 4. Post-send archival failure must NOT mark an already-sent email approval as FAILED
+    class _BrokenArchiveStore:
+        def ingest_raw_email(self, *_args: Any, **_kwargs: Any) -> Any:
+            raise RuntimeError("disk full on mail.db")
+
+    exec_after_send = MailSendApprovalExecutor({"sec_box": adapter}, mail_store=_BrokenArchiveStore())  # type: ignore[arg-type]
+    ok_apr = ApprovalRecord(
+        id="apr_sent_ok",
+        kind="mail_send",
+        title="Send",
+        summary="",
+        payload=OutboundEmailDraft(
+            account_id="sec_box",
+            to_addrs=("friend@example.org",),
+            subject="Delivered",
+            body_text="Already sent",
+        ).model_dump(mode="json"),
+        status=ApprovalStatus.EXECUTING,
+        created_at="2026-11-26T10:00:00+00:00",
+        updated_at="2026-11-26T10:00:00+00:00",
+    )
+    receipt_text = await exec_after_send.execute(ok_apr)
+    assert len(sent_log) == 1
+    assert "Sent email via 'sec_box'" in receipt_text
+    assert "local Sent archival failed" in receipt_text
+
+    # 5. Same-subject non-reply emails sent to our own mailbox must NOT merge into one thread
+    t_store = MailStore(tmp_path / "thread_sep.db", blobs=LocalBlobStore(tmp_path / "thread_sep_blobs"))
+    inv_a, _ = t_store.ingest_raw_email(
+        RawInboundMessage(
+            account_id="sec_box",
+            provider_msg_id="<inv-a@vendor-a.example>",
+            raw_eml=_make_raw_eml(
+                message_id="<inv-a@vendor-a.example>",
+                from_addr="billing@vendor-a.example",
+                to_addr="assistant@mybox.example",
+                subject="Monthly Invoice",
+                body_text="Vendor A invoice.",
+            ),
+        )
+    )
+    inv_b, _ = t_store.ingest_raw_email(
+        RawInboundMessage(
+            account_id="sec_box",
+            provider_msg_id="<inv-b@vendor-b.example>",
+            raw_eml=_make_raw_eml(
+                message_id="<inv-b@vendor-b.example>",
+                from_addr="billing@vendor-b.example",
+                to_addr="assistant@mybox.example",
+                subject="Monthly Invoice",
+                body_text="Vendor B invoice.",
+            ),
+        )
+    )
+    assert inv_a.thread_id != inv_b.thread_id
+
+    # 6. Huge body (> MAX_FTS_BODY_CHARS) ingests cleanly with bounded FTS5 indexing
+    big_body_text = "searchable_head_token " + ("A" * (MAX_FTS_BODY_CHARS + 5000)) + " tail_outside_fts_cap"
+    big_msg, created_big = t_store.ingest_raw_email(
+        RawInboundMessage(
+            account_id="sec_box",
+            provider_msg_id="<huge-body@example.com>",
+            raw_eml=_make_raw_eml(
+                message_id="<huge-body@example.com>",
+                from_addr="logs@example.com",
+                to_addr="assistant@mybox.example",
+                subject="Big Log Dump",
+                body_text=big_body_text,
+            ),
+        )
+    )
+    assert created_big is True
+    assert [m.id for m in t_store.search_messages("searchable_head_token")] == [big_msg.id]
+
+    # 7. Unbuffered socket reader (buffering=0) leaves pipelined IDLE lines visible to select()
+    sock_a, sock_b = _socket.socketpair()
+    try:
+        reader = sock_a.makefile("rb", buffering=0)
+        sock_b.sendall(b"+ idling\r\n* 9 EXISTS\r\n")
+        assert reader.readline() == b"+ idling\r\n"
+        r_ready, _, _ = _select.select([sock_a], [], [], 0.0)
+        assert bool(r_ready) is True
+        assert reader.readline() == b"* 9 EXISTS\r\n"
+        reader.close()
+    finally:
+        sock_a.close()
+        sock_b.close()
+
+    # 8. Daemon MailSendApprovalExecutor dynamically hot-reloads newly added mail.json account via adapters_getter
+    dyn_mail_json = tmp_path / "daemon_mail.json"
+    dyn_exec = MailSendApprovalExecutor(
+        adapters_getter=lambda: build_mail_adapters_from_config(load_mail_config(dyn_mail_json)),
+    )
+    missing_apr = ApprovalRecord(
+        id="apr_dyn",
+        kind="mail_send",
+        title="Dyn",
+        summary="",
+        payload=OutboundEmailDraft(
+            account_id="new_box",
+            to_addrs=("friend@example.org",),
+            subject="Hello",
+            body_text="Hi",
+        ).model_dump(mode="json"),
+        status=ApprovalStatus.EXECUTING,
+        created_at="2026-11-26T10:00:00+00:00",
+        updated_at="2026-11-26T10:00:00+00:00",
+    )
+    with pytest.raises(MailError, match="No active MailAdapter"):
+        await dyn_exec.execute(missing_apr)
+
+    dyn_mail_json.write_text(
+        json.dumps(
+            {
+                "accounts": [
+                    {
+                        "id": "new_box",
+                        "adapter": "imap_smtp",
+                        "email_address": "new@mybox.example",
+                        "smtp_host": "smtp.example.com",
+                        "smtp_use_ssl": True,
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert "new_box" in dyn_exec._resolve_adapters()
+
+

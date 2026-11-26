@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import logging
 import re
 import sqlite3
 from collections.abc import Iterator
@@ -18,9 +19,13 @@ from .models import (
     MailThreadRecord,
     RawInboundMessage,
 )
-from .sanitizer import normalize_subject, parse_raw_email
+from .sanitizer import is_reply_or_forward_subject, normalize_subject, parse_raw_email
+
+logger = logging.getLogger(__name__)
 
 MAIL_SCHEMA_VERSION = 1
+MAX_FTS_BODY_CHARS = 65_536
+MAX_STORED_BODY_BYTES = 2 * 1024 * 1024
 
 _FTS_SPECIAL_RE = re.compile(r"[^\w\u4e00-\u9fff]+")
 
@@ -318,7 +323,9 @@ class MailStore:
         provider_thread_id: str,
         in_reply_to: str,
         references: tuple[str, ...],
+        raw_subject: str,
         subject_norm: str,
+        from_addr: str,
         participants: list[str],
         received_at: str,
         now_iso: str,
@@ -355,9 +362,10 @@ class MailStore:
             if row is not None:
                 return str(row["thread_id"])
 
-        # Priority 3: Normalized subject + overlapping participant set fallback
-        if subject_norm:
-            cand_participants = {p.lower() for p in participants if p}
+        # Priority 3: Subject fallback ONLY for reply/forward-prefixed subjects where sender already participated
+        # in the thread (prevents unrelated same-subject emails sent to our own mailbox from colliding).
+        sender_lower = from_addr.strip().lower()
+        if subject_norm and is_reply_or_forward_subject(raw_subject) and sender_lower:
             rows = conn.execute(
                 """
                 SELECT id, participants_json FROM mail_threads
@@ -369,7 +377,7 @@ class MailStore:
             ).fetchall()
             for r in rows:
                 existing_p = {str(x).lower() for x in json.loads(str(r["participants_json"]) or "[]")}
-                if not cand_participants or not existing_p or cand_participants.intersection(existing_p):
+                if sender_lower in existing_p:
                     return str(r["id"])
 
         # Otherwise create a new thread
@@ -432,16 +440,25 @@ class MailStore:
             )
             raw_ref, raw_artifact_id = raw_blob.object_key, raw_blob.artifact_id
         except ValueError:
+            logger.warning(
+                "Skipping raw .eml blob for %s/%s (%d bytes exceeds BlobStore max_bytes=%d); metadata & body preserved.",
+                account_id,
+                provider_msg_id,
+                len(raw.raw_eml),
+                self.blobs.max_bytes,
+            )
             raw_ref, raw_artifact_id = "", ""
 
+        body_cap = min(self.blobs.max_bytes, MAX_STORED_BODY_BYTES)
         body_bytes = parsed.body_text.encode("utf-8")
-        if len(body_bytes) > self.blobs.max_bytes:
-            body_bytes = body_bytes[: self.blobs.max_bytes].decode("utf-8", errors="ignore").encode("utf-8")
+        if len(body_bytes) > body_cap:
+            body_bytes = body_bytes[:body_cap].decode("utf-8", errors="ignore").encode("utf-8")
         body_blob = self.blobs.put_bytes(
             body_bytes,
             namespace=f"mail/{account_id}/body",
             suffix=".txt",
         )
+        fts_body_text = parsed.body_text[:MAX_FTS_BODY_CHARS]
         stored_attachments: list[tuple[str, str, int, str, str, str]] = []
         for att in parsed.attachments:
             suffix = Path(att.filename).suffix[:16] if "." in att.filename else ".bin"
@@ -491,7 +508,9 @@ class MailStore:
                     provider_thread_id=raw.provider_thread_id.strip(),
                     in_reply_to=parsed.in_reply_to,
                     references=parsed.references,
+                    raw_subject=parsed.subject,
                     subject_norm=subject_norm,
+                    from_addr=parsed.from_addr,
                     participants=participants,
                     received_at=parsed.received_at,
                     now_iso=now_iso,
@@ -541,13 +560,13 @@ class MailStore:
                         (f"att_{uuid4().hex[:12]}", mid, filename, mime, size, obj_key, art_id, sha),
                     )
 
-                # FTS5 strictly indexes SANITIZED plain text, NEVER raw HTML
+                # FTS5 strictly indexes bounded SANITIZED plain text, NEVER raw HTML or unbounded multi-MB bodies
                 conn.execute(
                     """
                     INSERT INTO mail_messages_fts(message_id, account_id, thread_id, from_addr, subject, body_text)
                     VALUES (?, ?, ?, ?, ?, ?);
                     """,
-                    (mid, account_id, thread_id, parsed.from_addr, parsed.subject, parsed.body_text),
+                    (mid, account_id, thread_id, parsed.from_addr, parsed.subject, fts_body_text),
                 )
 
                 # Update thread participants, last_at, message_count

@@ -31,6 +31,48 @@ logger = logging.getLogger(__name__)
 _UIDVALIDITY_RE = re.compile(r"UIDVALIDITY\s+(\d+)", re.IGNORECASE)
 
 
+class _UnbufferedIMAP4_SSL(imaplib.IMAP4_SSL):
+    """IMAP4_SSL with unbuffered socket reader so makefile() never hides IDLE bytes from select()/pending()."""
+
+    def open(self, host: str = "", port: int = imaplib.IMAP4_SSL_PORT, timeout: float | None = None) -> None:
+        super().open(host, port, timeout)
+        if self.sock is not None:
+            old_file = getattr(self, "file", None)
+            self.file = self.sock.makefile("rb", buffering=0)
+            if old_file is not None:
+                try:
+                    old_file.close()
+                except Exception:
+                    pass
+
+
+class _UnbufferedIMAP4(imaplib.IMAP4):
+    """IMAP4 with unbuffered socket reader across open() and starttls() for safe RFC-2177 IDLE."""
+
+    def open(self, host: str = "", port: int = imaplib.IMAP4_PORT, timeout: float | None = None) -> None:
+        super().open(host, port, timeout)
+        if self.sock is not None:
+            old_file = getattr(self, "file", None)
+            self.file = self.sock.makefile("rb", buffering=0)
+            if old_file is not None:
+                try:
+                    old_file.close()
+                except Exception:
+                    pass
+
+    def starttls(self, ssl_context: ssl.SSLContext | None = None) -> tuple[str, list[bytes]]:
+        res = super().starttls(ssl_context=ssl_context)
+        if self.sock is not None:
+            old_file = getattr(self, "file", None)
+            self.file = self.sock.makefile("rb", buffering=0)
+            if old_file is not None:
+                try:
+                    old_file.close()
+                except Exception:
+                    pass
+        return res
+
+
 def build_email_received_event(
     msg: MailMessageRecord,
     *,
@@ -170,9 +212,14 @@ class ImapSmtpMailAdapter:
             )
         ctx = ssl.create_default_context()
         if self.account.imap_use_ssl:
-            conn: Any = imaplib.IMAP4_SSL(self.account.imap_host, self.account.imap_port, ssl_context=ctx, timeout=30)
+            conn: Any = _UnbufferedIMAP4_SSL(
+                self.account.imap_host,
+                self.account.imap_port,
+                ssl_context=ctx,
+                timeout=30,
+            )
         else:
-            conn = imaplib.IMAP4(self.account.imap_host, self.account.imap_port, timeout=30)
+            conn = _UnbufferedIMAP4(self.account.imap_host, self.account.imap_port, timeout=30)
             conn.starttls(ssl_context=ctx)
         conn.login(self.account.effective_username, password)
         return conn
@@ -182,6 +229,11 @@ class ImapSmtpMailAdapter:
             return self._smtp_factory(self.account)
         if not self.account.smtp_host:
             raise MailError(f"Mail account '{self.account.id}' is missing smtp_host.")
+        if not (self.account.smtp_use_ssl or self.account.smtp_starttls):
+            raise MailError(
+                f"Mail account '{self.account.id}' must enable smtp_use_ssl or smtp_starttls; "
+                "cleartext SMTP authentication is forbidden."
+            )
         password = self.account.resolve_password()
         if not password:
             raise MailError(
@@ -193,8 +245,7 @@ class ImapSmtpMailAdapter:
             client: Any = smtplib.SMTP_SSL(self.account.smtp_host, self.account.smtp_port, context=ctx, timeout=30)
         else:
             client = smtplib.SMTP(self.account.smtp_host, self.account.smtp_port, timeout=30)
-            if self.account.smtp_starttls:
-                client.starttls(context=ctx)
+            client.starttls(context=ctx)
         client.login(self.account.effective_username, password)
         return client
 
@@ -260,14 +311,29 @@ class ImapSmtpMailAdapter:
 
         ingested: list[MailMessageRecord] = []
         max_uid = last_seen_uid if (prev_validity == uid_validity and prev_validity != 0) else 0
+        gap_encountered = False
 
         for uid in target_uids:
             f_typ, f_data = conn.uid("FETCH", str(uid), "(RFC822)")
             if f_typ != "OK":
-                logger.warning("IMAP UID FETCH %d failed for %s: %s", uid, self.account.id, f_typ)
+                logger.warning(
+                    "IMAP UID FETCH %d failed for %s (%s); holding cursor at UID %d for retry.",
+                    uid,
+                    self.account.id,
+                    f_typ,
+                    max_uid,
+                )
+                gap_encountered = True
                 continue
             raw_bytes = self._extract_rfc822_bytes(f_data)
             if not raw_bytes:
+                logger.warning(
+                    "IMAP UID FETCH %d returned empty payload for %s; holding cursor at UID %d for retry.",
+                    uid,
+                    self.account.id,
+                    max_uid,
+                )
+                gap_encountered = True
                 continue
             parsed = parse_raw_email(raw_bytes)
             provider_msg_id = parsed.rfc_message_id or f"uid:{uid_validity}:{uid}"
@@ -287,13 +353,15 @@ class ImapSmtpMailAdapter:
                 enqueue(build_email_received_event(msg_rec, requires_router_llm=self.account.requires_router_llm))
             if created:
                 ingested.append(msg_rec)
-            max_uid = max(max_uid, uid)
-            store.set_sync_cursor(
-                self.account.id,
-                folder=folder,
-                uid_validity=uid_validity,
-                last_seen_uid=max_uid,
-            )
+            # Only advance the durable high-water cursor while all prior UIDs succeeded (no gaps skipped!)
+            if not gap_encountered:
+                max_uid = max(max_uid, uid)
+                store.set_sync_cursor(
+                    self.account.id,
+                    folder=folder,
+                    uid_validity=uid_validity,
+                    last_seen_uid=max_uid,
+                )
 
         if not target_uids and uid_validity and uid_validity != prev_validity:
             store.set_sync_cursor(

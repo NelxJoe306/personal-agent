@@ -1,14 +1,17 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping
-from datetime import UTC, datetime
+import logging
+from collections.abc import Callable, Mapping
+from datetime import datetime
 
 from ..daemon.models import ApprovalRecord
 from ..daemon.store import _is_expired, _now_utc
 from .adapters import GmailApiMailAdapter, ImapSmtpMailAdapter, MailAdapter
 from .models import MailConfig, MailError, OutboundEmailDraft, RawInboundMessage
 from .store import MailStore
+
+logger = logging.getLogger(__name__)
 
 
 def build_mail_adapters_from_config(config: MailConfig) -> dict[str, MailAdapter]:
@@ -31,12 +34,19 @@ class MailSendApprovalExecutor:
 
     def __init__(
         self,
-        adapters: Mapping[str, MailAdapter],
+        adapters: Mapping[str, MailAdapter] | None = None,
         *,
+        adapters_getter: Callable[[], Mapping[str, MailAdapter]] | None = None,
         mail_store: MailStore | None = None,
     ) -> None:
-        self.adapters = dict(adapters)
+        self.adapters = dict(adapters or {})
+        self._adapters_getter = adapters_getter
         self.mail_store = mail_store
+
+    def _resolve_adapters(self) -> Mapping[str, MailAdapter]:
+        if self._adapters_getter is not None:
+            return self._adapters_getter()
+        return self.adapters
 
     async def execute(self, approval: ApprovalRecord, *, now: datetime | None = None) -> str:
         if approval.expires_at and _is_expired(approval.expires_at, _now_utc(now)):
@@ -44,7 +54,7 @@ class MailSendApprovalExecutor:
                 f"Refusing to send expired mail_send approval {approval.id} (expired at {approval.expires_at})."
             )
         draft = OutboundEmailDraft.model_validate(approval.payload)
-        adapter = self.adapters.get(draft.account_id)
+        adapter = self._resolve_adapters().get(draft.account_id)
         if adapter is None:
             raise MailError(
                 f"No active MailAdapter registered for account_id='{draft.account_id}'. "
@@ -53,7 +63,9 @@ class MailSendApprovalExecutor:
 
         receipt, raw_eml = await adapter.send_email(draft)
 
-        # Record outbound sent copy in MailStore so the conversation thread stays complete
+        # Post-send archival is best-effort: once SMTP already accepted the message, NEVER mark the
+        # approval as FAILED (which could mislead the user into resending a duplicate email).
+        archive_warning = ""
         if self.mail_store is not None:
             raw_sent = RawInboundMessage(
                 account_id=draft.account_id,
@@ -63,7 +75,19 @@ class MailSendApprovalExecutor:
                 folder="Sent",
                 received_at=receipt.sent_at,
             )
-            await asyncio.to_thread(self.mail_store.ingest_raw_email, raw_sent, is_outbound=True)
+            try:
+                await asyncio.to_thread(self.mail_store.ingest_raw_email, raw_sent, is_outbound=True)
+            except Exception as exc:
+                logger.warning(
+                    "Sent email %s via '%s' succeeded, but local Sent archival failed: %s",
+                    receipt.rfc_message_id,
+                    draft.account_id,
+                    exc,
+                )
+                archive_warning = f" (warning: local Sent archival failed: {type(exc).__name__}: {exc})"
 
         recips = ", ".join(receipt.recipients)
-        return f"Sent email via '{draft.account_id}' to [{recips}] (message_id={receipt.rfc_message_id})"
+        return (
+            f"Sent email via '{draft.account_id}' to [{recips}] "
+            f"(message_id={receipt.rfc_message_id}){archive_warning}"
+        )

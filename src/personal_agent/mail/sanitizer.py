@@ -137,6 +137,12 @@ def normalize_subject(subject: str) -> str:
     return re.sub(r"\s+", " ", stripped).lower()
 
 
+def is_reply_or_forward_subject(subject: str) -> bool:
+    """Return True if subject starts with a reply/forward prefix (Re:/Fwd:/回复:/转发:)."""
+    clean = sanitize_plain_text(subject)
+    return bool(_SUBJECT_PREFIX_RE.match(clean))
+
+
 def _decode_mime_header(raw: Any) -> str:
     if raw is None:
         return ""
