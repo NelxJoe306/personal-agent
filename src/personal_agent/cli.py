@@ -1,15 +1,18 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import sys
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any
 
 import typer
-from pi_python import AssistantMessage, TextContent
+from pi_python import AssistantMessage, Event, TextContent
 
 from .extensions.skills import SkillCommandError
+from .orchestrator.executor import EVENT_LINE_PREFIX
 from .paths import AgentPaths
+from .permissions import redact_audit_text
 from .runtime import AgentRuntime, ToolRole
 from .sandbox import SandboxMode, validate_sandbox_mode
 from .tui import PersonalAgentApp
@@ -32,6 +35,37 @@ app = typer.Typer(
 )
 
 
+def _emit_print_event(event: Event) -> None:
+    payload: dict[str, Any] | None = None
+    if event.type == "message_update":
+        delta_type = event.data.get("delta_type")
+        delta = event.data.get("delta", "")
+        if delta_type == "thinking_delta" and delta:
+            payload = {"type": "thinking_delta", "delta": str(delta)}
+    elif event.type == "tool_execution_start":
+        name = str(event.data.get("tool_name") or event.data.get("name") or "tool")
+        args = event.data.get("arguments") if "arguments" in event.data else event.data.get("args")
+        short = ""
+        if isinstance(args, dict):
+            for k in ("path", "command", "pattern", "query", "url"):
+                v = args.get(k)
+                if isinstance(v, str) and v.strip():
+                    short = redact_audit_text(" ".join(v.split()))[:60]
+                    break
+        payload = {"type": "tool_start", "tool_name": name, "short_arg": short}
+    elif event.type == "tool_execution_end":
+        name = str(event.data.get("tool_name") or event.data.get("name") or "tool")
+        result = event.data.get("result") or {}
+        is_err = bool(event.data.get("is_error") or (isinstance(result, dict) and result.get("is_error")))
+        payload = {"type": "tool_end", "tool_name": name, "is_error": is_err}
+    if payload is not None:
+        try:
+            sys.stderr.write(f"{EVENT_LINE_PREFIX}{json.dumps(payload, ensure_ascii=False)}\n")
+            sys.stderr.flush()
+        except OSError:
+            pass
+
+
 async def _run_print(
     prompt_text: str,
     cwd: Path,
@@ -41,6 +75,7 @@ async def _run_print(
     sandbox_mode: SandboxMode = "host",
     docker_image: str | None = None,
     tool_role: ToolRole | None = None,
+    emit_events: bool = False,
 ) -> int:
     try:
         runtime = AgentRuntime(
@@ -56,6 +91,8 @@ async def _run_print(
     except (KeyError, ValueError, PermissionError, FileNotFoundError) as exc:
         typer.echo(f"错误：{exc}", err=True)
         return 1
+    if emit_events:
+        runtime.subscribe(_emit_print_event)
     try:
         result = await runtime.prompt(prompt_text)
         for msg in reversed(result.messages):
@@ -105,6 +142,10 @@ def main(
         str | None,
         typer.Option("--role", help="Optional tool role override: 'interactive', 'coding_worker', or 'verifier'."),
     ] = None,
+    emit_events: Annotated[
+        bool,
+        typer.Option("--emit-events", help="Emit structured thinking/tool progress events on stderr (used by subagents)."),
+    ] = False,
 ) -> None:
     try:
         sandbox_mode = validate_sandbox_mode(sandbox)
@@ -130,6 +171,7 @@ def main(
                 sandbox_mode=sandbox_mode,
                 docker_image=docker_image,
                 tool_role=tool_role,
+                emit_events=emit_events,
             )
         )
         raise typer.Exit(code=code)

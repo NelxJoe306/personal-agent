@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any, Literal
@@ -313,3 +314,30 @@ class EventRecord:
     idempotency_key: str
     created_at: str
     consumed_at: str
+
+
+SubagentEventKind = Literal[
+    "started",
+    "thinking_delta",
+    "tool_start",
+    "tool_end",
+    "verifying",
+    "finished",
+]
+
+
+@dataclass(frozen=True, slots=True)
+class SubagentEvent:
+    """UI-only live observability event emitted by numbered background subagents (never injected into parent LLM context)."""
+
+    subagent_index: int
+    task_id: str
+    run_id: str
+    attempt: int
+    title: str
+    kind: SubagentEventKind
+    text: str = ""
+    status: str = ""
+
+
+SubagentEventCallback = Callable[[SubagentEvent], Any]

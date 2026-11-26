@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from dataclasses import dataclass, field
 from itertools import islice, zip_longest
 from typing import Any
 
@@ -18,6 +19,7 @@ from textual.widgets import Collapsible, Input, Markdown, Static
 
 from ..commands import CommandRegistry, create_default_command_registry
 from ..config import ModelProfile, ThinkingLevel
+from ..orchestrator import SubagentEvent
 from ..permissions import ApprovalOutcome, ApprovalRequest
 from ..runtime import AgentRuntime, PlanItem
 from .pickers import ModelPickerModal, ResumeSessionModal
@@ -25,6 +27,45 @@ from .setup_modal import SetupModal
 
 
 _SPINNER_FRAMES = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
+
+
+class _ActivitySteps(Vertical):
+    """Vertical container inside a Collapsible that safely queues steps added before mount."""
+
+    def __init__(self, *children: Any, **kwargs: Any) -> None:
+        super().__init__(*children, **kwargs)
+        self._queued_children: list[Any] = []
+
+    def add_step(self, widget: Any) -> None:
+        if self.is_mounted:
+            self.mount(widget)
+        else:
+            self._queued_children.append(widget)
+
+    def on_mount(self) -> None:
+        if self._queued_children:
+            pending = self._queued_children
+            self._queued_children = []
+            self.mount(*pending)
+
+
+@dataclass(slots=True)
+class _SubagentCardState:
+    index: int
+    task_id: str
+    title: str
+    attempt: int
+    card: Collapsible
+    thinking_box: Collapsible
+    thinking_widget: Static
+    steps_widget: Static
+    started_at: float
+    thinking_buf: str = ""
+    thinking_dirty: bool = False
+    title_phase: str = "running"
+    steps: list[str] = field(default_factory=list)
+    tool_count: int = 0
+    finished: bool = False
 
 
 class PersonalAgentApp(App[None]):
@@ -114,8 +155,24 @@ class PersonalAgentApp(App[None]):
         padding: 1 2;
     }
 
-    .thinking-box {
+    .activity-group {
         margin: 1 0 0 0;
+        padding: 0 1;
+        background: #070a0f;
+        border-left: thick #4c566a;
+        color: #8892a4;
+    }
+    .activity-group CollapsibleTitle {
+        color: #8892a4;
+        padding: 0 1;
+    }
+    .activity-steps {
+        height: auto;
+        padding: 0 0 0 1;
+    }
+
+    .thinking-box {
+        margin: 0 0 0 0;
         padding: 0 1;
         background: #080b0f;
         border-left: thick #4c566a;
@@ -145,6 +202,38 @@ class PersonalAgentApp(App[None]):
     .tool-card-body {
         padding: 0 2 1 2;
         color: #7b8698;
+    }
+
+    .subagent-card {
+        margin: 1 0 0 0;
+        padding: 0 1;
+        background: #070d12;
+        border-left: thick #a7f3f0;
+        color: #cbd5e1;
+    }
+    .subagent-card CollapsibleTitle {
+        color: #a7f3f0;
+        padding: 0 1;
+    }
+    .subagent-body {
+        height: auto;
+        padding: 0 1 1 1;
+    }
+    .subagent-thinking-box {
+        margin: 0 0 1 0;
+        padding: 0 1;
+        background: #0a1017;
+        border-left: thick #526070;
+        color: #8892a4;
+    }
+    .subagent-thinking {
+        padding: 0 2 1 2;
+        color: #7b8698;
+        text-style: italic;
+    }
+    .subagent-steps {
+        padding: 0 1 0 1;
+        color: #94a3b8;
     }
 
     #plan-bar {
@@ -283,6 +372,15 @@ class PersonalAgentApp(App[None]):
         self._last_thinking_box: Collapsible | None = None
         self._tool_cards: dict[str, tuple[Collapsible, Static, str, str, float]] = {}
         self._last_tool_card: Collapsible | None = None
+        self._active_activity_group: Collapsible | None = None
+        self._active_activity_steps: Vertical | None = None
+        self._active_activity_started_at: float | None = None
+        self._active_activity_thoughts: int = 0
+        self._active_activity_tools: int = 0
+        self._active_activity_current: str = ""
+        self._last_activity_group: Collapsible | None = None
+        self._subagent_cards: dict[int, _SubagentCardState] = {}
+        self._subagent_flush_timer: Timer | None = None
         self._pending_approval: asyncio.Future[ApprovalOutcome] | None = None
         self._pending_approval_session_key: str = ""
         self._activity_phase = "Working"
@@ -292,6 +390,7 @@ class PersonalAgentApp(App[None]):
         self._approval_lock: asyncio.Lock | None = None
         self.runtime.subscribe(self._on_agent_event)
         self.runtime.subscribe_plan(self._on_plan_updated)
+        self.runtime.subscribe_subagent(self._on_subagent_event)
         self.runtime.set_approval_handler(self._request_approval)
 
     def compose(self) -> ComposeResult:
@@ -370,15 +469,77 @@ class PersonalAgentApp(App[None]):
             self._transcript().mount(self._active_stream_widget)
         return self._active_stream_widget
 
+    def _ensure_activity_group(self) -> tuple[Collapsible, _ActivitySteps]:
+        """Group all thoughts & tool steps for the current turn into ONE default-collapsed container."""
+        if self._active_activity_group is None or self._active_activity_steps is None:
+            self._active_activity_started_at = time.monotonic()
+            self._active_activity_thoughts = 0
+            self._active_activity_tools = 0
+            self._active_activity_current = ""
+            steps = _ActivitySteps(classes="activity-steps")
+            group = Collapsible(
+                steps,
+                title="Working... (click or Ctrl+O to expand)",
+                collapsed=True,
+                classes="activity-group",
+            )
+            self._transcript().mount(group)
+            self._active_activity_group = group
+            self._active_activity_steps = steps
+            self._last_activity_group = group
+            self._scroll_bottom()
+        return self._active_activity_group, self._active_activity_steps
+
+    def _update_activity_group_title(self, *, finished: bool = False) -> None:
+        if self._active_activity_group is None:
+            return
+        parts: list[str] = []
+        if self._active_activity_thoughts:
+            n = self._active_activity_thoughts
+            parts.append(f"{n} thought" if n == 1 else f"{n} thoughts")
+        if self._active_activity_tools:
+            n = self._active_activity_tools
+            parts.append(f"{n} tool" if n == 1 else f"{n} tools")
+        counts = ", ".join(parts) if parts else "steps"
+        if finished:
+            elapsed = (
+                max(0.1, time.monotonic() - self._active_activity_started_at)
+                if self._active_activity_started_at is not None
+                else 0.1
+            )
+            self._active_activity_group.title = (
+                f"Worked for {elapsed:.1f}s · {counts} (click or Ctrl+O to expand)"
+            )
+        else:
+            cur = f" · {self._active_activity_current}" if self._active_activity_current else ""
+            self._active_activity_group.title = (
+                f"Working · {counts}{cur} (click or Ctrl+O to expand)"
+            )
+
+    def _finalize_activity_group(self) -> None:
+        if self._active_activity_group is None:
+            return
+        self._update_activity_group_title(finished=True)
+        self._active_activity_group = None
+        self._active_activity_steps = None
+        self._active_activity_started_at = None
+        self._active_activity_thoughts = 0
+        self._active_activity_tools = 0
+        self._active_activity_current = ""
+
     def _ensure_thinking_box(self) -> tuple[Collapsible, Static]:
         if self._active_thinking_box is None or self._active_thinking_body is None:
+            _group, steps = self._ensure_activity_group()
             self._thinking_started_at = time.monotonic()
             body = Static(Text(""), classes="thinking-content")
-            box = Collapsible(body, title="✦ Thinking...", collapsed=False, classes="thinking-box")
-            self._transcript().mount(box)
+            box = Collapsible(body, title="✦ Thinking...", collapsed=True, classes="thinking-box")
+            steps.add_step(box)
             self._active_thinking_box = box
             self._active_thinking_body = body
             self._last_thinking_box = box
+            self._active_activity_thoughts += 1
+            self._active_activity_current = "thinking..."
+            self._update_activity_group_title()
         return self._active_thinking_box, self._active_thinking_body
 
     def _finalize_thinking_box(self) -> None:
@@ -398,6 +559,8 @@ class PersonalAgentApp(App[None]):
         self._thinking_buffer = ""
         self._thinking_dirty = False
         self._thinking_started_at = None
+        self._active_activity_current = ""
+        self._update_activity_group_title()
 
     def _finalize_stream_markdown(self) -> None:
         text = self._stream_buffer
@@ -456,16 +619,159 @@ class PersonalAgentApp(App[None]):
             self._scroll_bottom()
 
     def action_toggle_thinking(self) -> None:
+        group = self._active_activity_group or self._last_activity_group
+        if isinstance(group, Collapsible) and group.collapsed:
+            group.collapsed = False
         boxes = list(self._transcript().query(".thinking-box"))
         target = self._active_thinking_box or self._last_thinking_box or (boxes[-1] if boxes else None)
         if isinstance(target, Collapsible):
             target.collapsed = not target.collapsed
 
     def action_toggle_tool_card(self) -> None:
+        groups = list(self._transcript().query(".activity-group"))
+        target_group = self._active_activity_group or self._last_activity_group or (groups[-1] if groups else None)
         cards = list(self._transcript().query(".tool-card"))
-        target = self._last_tool_card or (cards[-1] if cards else None)
-        if isinstance(target, Collapsible):
-            target.collapsed = not target.collapsed
+        target_card = self._last_tool_card or (cards[-1] if cards else None)
+        if isinstance(target_group, Collapsible):
+            opening = target_group.collapsed
+            target_group.collapsed = not opening
+            if isinstance(target_card, Collapsible):
+                target_card.collapsed = not opening
+            return
+        if isinstance(target_card, Collapsible):
+            target_card.collapsed = not target_card.collapsed
+
+    def _ensure_subagent_card(self, event: SubagentEvent) -> _SubagentCardState:
+        existing = self._subagent_cards.get(event.subagent_index)
+        if existing is not None:
+            return existing
+        thinking_widget = Static(Text("(waiting for thoughts...)"), classes="subagent-thinking")
+        thinking_box = Collapsible(
+            thinking_widget,
+            title=f"Subagent #{event.subagent_index} Thinking",
+            collapsed=False,
+            classes="subagent-thinking-box",
+        )
+        steps_widget = Static(Text(""), classes="subagent-steps")
+        body = Vertical(thinking_box, steps_widget, classes="subagent-body")
+        safe_title = escape_markup(event.title[:60])
+        card = Collapsible(
+            body,
+            title=f"Subagent #{event.subagent_index} · {safe_title} (attempt {event.attempt}) · running... (click to expand)",
+            collapsed=True,
+            classes="subagent-card",
+        )
+        self._transcript().mount(card)
+        self._scroll_bottom()
+        state = _SubagentCardState(
+            index=event.subagent_index,
+            task_id=event.task_id,
+            title=event.title,
+            attempt=event.attempt,
+            card=card,
+            thinking_box=thinking_box,
+            thinking_widget=thinking_widget,
+            steps_widget=steps_widget,
+            started_at=time.monotonic(),
+        )
+        self._subagent_cards[event.subagent_index] = state
+        return state
+
+    def _ensure_subagent_flush_timer(self) -> None:
+        if self._subagent_flush_timer is None:
+            self._subagent_flush_timer = self.set_interval(0.12, self._flush_subagent_thinking)
+
+    def _stop_subagent_flush_timer(self) -> None:
+        if self._subagent_flush_timer is not None:
+            self._subagent_flush_timer.stop()
+            self._subagent_flush_timer = None
+
+    def _flush_subagent_thinking(self) -> None:
+        has_active_expanded_dirty = False
+        for state in self._subagent_cards.values():
+            if state.thinking_dirty and not state.card.collapsed:
+                state.thinking_widget.update(Text(state.thinking_buf))
+                state.thinking_dirty = False
+            if state.thinking_dirty and not state.finished:
+                has_active_expanded_dirty = True
+        if not has_active_expanded_dirty and all(
+            st.finished or st.card.collapsed for st in self._subagent_cards.values()
+        ):
+            self._stop_subagent_flush_timer()
+
+    def on_collapsible_expanded(self, event: Collapsible.Expanded) -> None:
+        for state in self._subagent_cards.values():
+            if state.card is event.collapsible:
+                if state.thinking_dirty and state.thinking_buf:
+                    state.thinking_widget.update(Text(state.thinking_buf))
+                    state.thinking_dirty = False
+                if not state.finished:
+                    self._ensure_subagent_flush_timer()
+                break
+
+    def _on_subagent_event(self, event: SubagentEvent) -> None:
+        try:
+            state = self._ensure_subagent_card(event)
+        except Exception:
+            return
+        safe_title = escape_markup(state.title[:56])
+        if event.kind == "started":
+            state.title_phase = "running"
+            state.steps.append(f"● Started attempt {event.attempt} (task={event.task_id})")
+            state.steps_widget.update(Text("\n".join(state.steps)))
+            state.card.title = (
+                f"Subagent #{state.index} · {safe_title} (attempt {state.attempt}) · running... (click to expand)"
+            )
+        elif event.kind == "thinking_delta" and event.text:
+            state.thinking_buf += event.text
+            if len(state.thinking_buf) > 16_000:
+                state.thinking_buf = "... [older thinking truncated]\n" + state.thinking_buf[-16_000:]
+            state.thinking_dirty = True
+            if not state.card.collapsed:
+                self._ensure_subagent_flush_timer()
+            if not state.finished and state.title_phase != "thinking":
+                state.title_phase = "thinking"
+                state.card.title = (
+                    f"Subagent #{state.index} · {safe_title} · thinking... (click to expand)"
+                )
+        elif event.kind == "tool_start":
+            state.tool_count += 1
+            state.title_phase = "tool"
+            state.steps.append(f"• {event.text}")
+            state.steps_widget.update(Text("\n".join(state.steps[-40:])))
+            if not state.finished:
+                state.card.title = (
+                    f"Subagent #{state.index} · {safe_title} · {escape_markup(event.text[:40])}... (click to expand)"
+                )
+        elif event.kind == "tool_end":
+            icon = "✖" if event.status == "error" else "✔"
+            state.steps.append(f"{icon} {event.text}")
+            state.steps_widget.update(Text("\n".join(state.steps[-40:])))
+        elif event.kind == "verifying":
+            state.title_phase = "verifying"
+            state.steps.append("✦ Independent read-only verifier running...")
+            state.steps_widget.update(Text("\n".join(state.steps[-40:])))
+            state.card.title = (
+                f"Subagent #{state.index} · {safe_title} · verifying... (click to expand)"
+            )
+        elif event.kind == "finished":
+            state.finished = True
+            state.title_phase = "finished"
+            elapsed = max(0.1, time.monotonic() - state.started_at)
+            icon = "✔" if event.status == "done" else "⚠"
+            if event.text:
+                state.steps.append(f"{icon} [{event.status}] {event.text[:300]}")
+            else:
+                state.steps.append(f"{icon} [{event.status}]")
+            state.steps_widget.update(Text("\n".join(state.steps[-40:])))
+            state.thinking_widget.update(Text(state.thinking_buf or "(no thinking stream emitted)"))
+            state.thinking_dirty = False
+            state.card.title = (
+                f"{icon} Subagent #{state.index} · {safe_title} · {escape_markup(event.status or 'finished')} "
+                f"({elapsed:.1f}s · {state.tool_count} tools · click to expand)"
+            )
+            if all(st.finished for st in self._subagent_cards.values()):
+                self._stop_subagent_flush_timer()
 
     def _on_plan_updated(self, items: list[PlanItem]) -> None:
         try:
@@ -530,8 +836,34 @@ class PersonalAgentApp(App[None]):
                 self._refresh_chrome("working...")
 
     def _render_messages(self, messages: list[Message]) -> None:
+        pending_steps: list[Any] = []
+        pending_thoughts = 0
+        pending_tools = 0
+
+        def _flush_pending_group() -> None:
+            nonlocal pending_steps, pending_thoughts, pending_tools
+            if not pending_steps:
+                return
+            parts: list[str] = []
+            if pending_thoughts:
+                parts.append(f"{pending_thoughts} thought" if pending_thoughts == 1 else f"{pending_thoughts} thoughts")
+            if pending_tools:
+                parts.append(f"{pending_tools} tool" if pending_tools == 1 else f"{pending_tools} tools")
+            group = Collapsible(
+                Vertical(*pending_steps, classes="activity-steps"),
+                title=f"Worked · {', '.join(parts)} (click or Ctrl+O to expand)",
+                collapsed=True,
+                classes="activity-group",
+            )
+            self._transcript().mount(group)
+            self._last_activity_group = group
+            pending_steps = []
+            pending_thoughts = 0
+            pending_tools = 0
+
         for msg in messages:
             if isinstance(msg, UserMessage):
+                _flush_pending_group()
                 text = _message_text(msg)
                 if text:
                     self._append_user(text)
@@ -544,20 +876,28 @@ class PersonalAgentApp(App[None]):
                         collapsed=True,
                         classes="thinking-box",
                     )
-                    self._transcript().mount(box)
+                    pending_steps.append(box)
+                    pending_thoughts += 1
                     self._last_thinking_box = box
                 text = _message_text(msg)
                 if text:
+                    _flush_pending_group()
                     self._transcript().mount(Markdown(text, classes="msg-assistant"))
             elif isinstance(msg, ToolResultMessage):
                 preview = _message_text(msg)
                 if len(preview) > 140:
                     preview = preview[:140] + "…"
                 tool_label = escape_markup(str(getattr(msg, "name", None) or getattr(msg, "tool_name", "tool")))
-                self._append_system(
-                    f"[#9cffb1]✔[/] [#667085]{tool_label}[/]  {escape_markup(preview or '(empty)')}",
-                    classes="msg-tool",
+                card = Collapsible(
+                    Static(Text(preview or "(empty)"), classes="tool-card-body"),
+                    title=f"✔ {tool_label}",
+                    collapsed=True,
+                    classes="tool-card",
                 )
+                pending_steps.append(card)
+                pending_tools += 1
+                self._last_tool_card = card
+        _flush_pending_group()
         self._scroll_bottom()
 
     def _suggest_slash_items(self, raw: str, *, limit: int = 8) -> list[tuple[str, str, str]]:
@@ -674,6 +1014,7 @@ class PersonalAgentApp(App[None]):
         elif event.type == "tool_execution_start":
             self._finalize_thinking_box()
             self._finalize_stream_markdown()
+            _group, steps = self._ensure_activity_group()
             name = str(event.data.get("tool_name") or event.data.get("name") or "tool")
             call_id = str(getattr(event, "call_id", "") or event.data.get("call_id") or f"{name}-{time.monotonic_ns()}")
             args = event.data.get("arguments") if "arguments" in event.data else event.data.get("args")
@@ -684,9 +1025,12 @@ class PersonalAgentApp(App[None]):
             safe_arg = escape_markup(short_arg)
             title = f"{safe_name}({safe_arg}) · running..." if safe_arg else f"{safe_name} · running..."
             card = Collapsible(body, title=title, collapsed=True, classes="tool-card")
-            self._transcript().mount(card)
+            steps.add_step(card)
             self._tool_cards[call_id] = (card, body, name, short_arg, time.monotonic())
             self._last_tool_card = card
+            self._active_activity_tools += 1
+            self._active_activity_current = f"{safe_name}({safe_arg})..." if safe_arg else f"{safe_name}..."
+            self._update_activity_group_title()
             self._scroll_bottom()
             self._activity_phase = f"Running {name}"
             self._refresh_chrome(f"tool: {name}")
@@ -714,6 +1058,8 @@ class PersonalAgentApp(App[None]):
                 out_display = full_out if len(full_out) <= 4000 else full_out[:4000] + f"\n... [{len(full_out) - 4000} more chars]"
                 prev_text = str(body.render())
                 body.update(Text(f"{prev_text}\n\noutput:\n{out_display or '(empty)'}"))
+                self._active_activity_current = ""
+                self._update_activity_group_title()
             else:
                 self._append_system(
                     f"{icon} [#667085]{escape_markup(call_id)}[/]  {escape_markup(compact_out or '(empty)')}",
@@ -780,9 +1126,9 @@ class PersonalAgentApp(App[None]):
             self._open_resume_picker()
             return
         if res.action == "clear_transcript":
-            await self._transcript().remove_children()
+            await self._clear_transcript_widgets()
         elif res.action == "reload_transcript":
-            await self._transcript().remove_children()
+            await self._clear_transcript_widgets()
             if isinstance(res.payload, list):
                 self._render_messages(res.payload)
         if res.output:
@@ -812,14 +1158,17 @@ class PersonalAgentApp(App[None]):
             self._finalize_thinking_box()
             final_thinking = _extract_final_thinking(result)
             if final_thinking and not had_streamed_thinking:
+                _group, steps = self._ensure_activity_group()
                 box = Collapsible(
                     Static(Text(final_thinking), classes="thinking-content"),
                     title="Thought (click or Ctrl+T to toggle)",
                     collapsed=True,
                     classes="thinking-box",
                 )
-                self._transcript().mount(box)
+                steps.add_step(box)
                 self._last_thinking_box = box
+                self._active_activity_thoughts += 1
+            self._finalize_activity_group()
             final_text = _extract_final_text(result)
             if self._active_stream_widget is not None or self._stream_buffer:
                 self._finalize_stream_markdown()
@@ -834,6 +1183,7 @@ class PersonalAgentApp(App[None]):
                 )
         except Exception as exc:
             self._finalize_thinking_box()
+            self._finalize_activity_group()
             self._finalize_stream_markdown()
             self._append_system(f"错误：{escape_markup(str(exc))}", classes="msg-error")
         finally:
@@ -846,6 +1196,7 @@ class PersonalAgentApp(App[None]):
                 head = f"{safe_name}({safe_arg})" if safe_arg else safe_name
                 card.title = f"{head} · {elapsed:.1f}s · aborted"
             self._tool_cards.clear()
+            self._finalize_activity_group()
             self._stop_activity()
             self._refresh_chrome("ready")
 
@@ -916,11 +1267,28 @@ class PersonalAgentApp(App[None]):
         # Defer DOM swap until after MouseDown/Modal dismiss finishes to prevent Textual SelectStart crash
         self.call_after_refresh(self._resume_worker, session_id)
 
+    async def _clear_transcript_widgets(self) -> None:
+        self._active_activity_group = None
+        self._active_activity_steps = None
+        self._active_activity_started_at = None
+        self._active_activity_thoughts = 0
+        self._active_activity_tools = 0
+        self._active_activity_current = ""
+        self._last_activity_group = None
+        self._active_thinking_box = None
+        self._active_thinking_body = None
+        self._last_thinking_box = None
+        self._last_tool_card = None
+        self._tool_cards.clear()
+        self._subagent_cards.clear()
+        self._stop_subagent_flush_timer()
+        await self._transcript().remove_children()
+
     @work(exclusive=True)
     async def _resume_worker(self, session_id: str) -> None:
         try:
             record, messages = await self.runtime.resume_session(session_id)
-            await self._transcript().remove_children()
+            await self._clear_transcript_widgets()
             self._render_messages(messages)
             self._refresh_chrome("ready")
             self._append_system(
@@ -935,7 +1303,7 @@ class PersonalAgentApp(App[None]):
             self._append_system("当前正在生成中，请稍候或按 Esc 中断后再清空会话。", classes="msg-error")
             return
         record = await self.runtime.new_session()
-        await self._transcript().remove_children()
+        await self._clear_transcript_widgets()
         self._refresh_chrome("ready")
         self._append_system(f"上下文已清空，切换到新会话 [#a7f3f0]{record.id}[/]。")
 
