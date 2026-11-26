@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import platform
+import sys
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
@@ -51,6 +53,7 @@ from .orchestrator import (
     SubagentEvent,
     SubagentEventCallback,
     SubprocessCodingExecutor,
+    create_lightweight_subagent_tool,
     create_orchestrator_tools,
 )
 from .paths import AgentPaths
@@ -104,6 +107,7 @@ BUILTIN_TOOL_NAMES: frozenset[str] = frozenset(
         "save_checkpoint",
         "read_skill",
         "update_plan",
+        "run_subagents",
         "dispatch_coding_task",
         "get_task_status",
         "list_tasks",
@@ -115,8 +119,10 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_SYSTEM_PROMPT = (
     "You are Personal Agent, a concise and practical coding and engineering assistant. "
-    "Use the available workspace tools when inspecting or modifying files. "
-    "Never fabricate command outputs or file contents."
+    "Answer questions about your own capabilities, active model, OS, or listed tools directly from Runtime Identity and Available Tools "
+    "without grepping repository source code unless the user asks to inspect or modify code. "
+    "Be tool-efficient: prefer native read/grep/glob tools over shelling out, batch independent read-only tool calls, "
+    "and never fabricate command outputs or file contents."
 )
 
 
@@ -255,6 +261,7 @@ class AgentRuntime:
         self.current_plan: list[PlanItem] = []
         self._plan_listeners: list[Callable[[list[PlanItem]], Any]] = []
         self._subagent_listeners: list[SubagentEventCallback] = []
+        self._subagent_seq: int = 0
         self.extensions = ExtensionRegistry()
         self.extensions.register(self.harness)
         self.skills_ext = SkillsPromptsExtension(
@@ -532,17 +539,28 @@ class AgentRuntime:
             )
         else:
             shell_desc = "enabled with local user permissions"
+        os_desc = (
+            "Windows (cmd/PowerShell — avoid Unix-only commands like head, tail, ls, wc; prefer native read/grep/glob or python -c)"
+            if sys.platform == "win32"
+            else f"{platform.system()} (POSIX shell)"
+        )
         orchestrator_guidance = ""
         if self.effective_tool_role == "interactive":
             orchestrator_guidance = (
-                "\n- Subagent dispatch policy: handle simple 1-2 step edits or ambiguous requests directly. "
-                "Use dispatch_coding_task ONLY for well-scoped, multi-step/parallelizable coding work with "
-                "deterministic acceptance checks where worktree isolation and independent verification add value."
+                "\n- Subagent UI & Observability: Subagent live thinking and tool steps automatically stream directly "
+                "to the user's TUI as numbered collapsible cards (Subagent #1, #2, ...) without polluting your own context."
+                "\n- Subagent dispatch policy (two-tier):\n"
+                "  1. Use `run_subagents` for concurrent lightweight tasks (parallel read-only codebase research, multi-angle review, "
+                "analysis, or independent reasoning) — no git worktree, no diff/patch, and no acceptance check scripts required.\n"
+                "  2. Use `dispatch_coding_task` ONLY for multi-step or parallelizable code edits that benefit from isolated git worktrees, "
+                "deterministic acceptance checks, and independent patch verification.\n"
+                "  3. Handle simple 1-2 step local edits directly without dispatching a coding worktree."
             )
         return (
             f"{self.system_prompt}\n\n"
             f"Runtime Identity (authoritative — when asked which model you are, report Active Model (API) and Configured Model verbatim):\n"
             f"- Workspace: {self.cwd}\n"
+            f"- OS / Shell: {os_desc}\n"
             f"- Provider: {provider}\n"
             f"- Configured Model: {configured}\n"
             f"- Active Model (API): {active_display}\n"
@@ -615,10 +633,20 @@ class AgentRuntime:
             permission_gate=self.permissions,
             on_task_ready=self._on_orchestrator_task_ready,
         )
+        lightweight_subagent_tool = create_lightweight_subagent_tool(
+            cwd=self.cwd,
+            private_dir=self.paths.home,
+            get_provider_and_model=lambda: (self._provider, self._model, self._thinking_level),
+            next_subagent_index=self._next_subagent_index,
+            on_subagent_event=self._emit_subagent_event,
+            permission_gate=self.permissions,
+            timeout_seconds=max(10.0, self.timeouts.tool_execution_timeout - 5.0),
+        )
         return [
             *(t for t in coding if self.allow_shell or t.name != "bash"),
             *web_tools,
             *self.harness.create_harness_tools(permission_gate=self.permissions),
+            lightweight_subagent_tool,
             *orchestrator_tools,
             self.skills_ext.create_skill_tool(permission_gate=self.permissions),
             self._create_plan_tool(),
@@ -658,9 +686,13 @@ class AgentRuntime:
                 ),
                 verifier=IndependentVerifier(shell_runner=verifier_runner),
                 on_subagent_event=self._emit_subagent_event,
+                index_allocator=self._next_subagent_index,
             )
-        elif self._orchestrator_worker.on_subagent_event is None:
-            self._orchestrator_worker.on_subagent_event = self._emit_subagent_event
+        else:
+            if self._orchestrator_worker.on_subagent_event is None:
+                self._orchestrator_worker.on_subagent_event = self._emit_subagent_event
+            if self._orchestrator_worker.index_allocator is None:
+                self._orchestrator_worker.index_allocator = self._next_subagent_index
         self._orchestrator_stop = asyncio.Event()
         self._orchestrator_task = loop.create_task(
             self._orchestrator_worker.run_forever(self._orchestrator_stop)
@@ -770,6 +802,10 @@ class AgentRuntime:
         self._listeners.append(listener)
         if self._agent is not None:
             self._unsubscribes.append(self._agent.subscribe(listener))
+
+    def _next_subagent_index(self) -> int:
+        self._subagent_seq += 1
+        return self._subagent_seq
 
     def subscribe_subagent(self, listener: SubagentEventCallback) -> Callable[[], None]:
         self._subagent_listeners.append(listener)

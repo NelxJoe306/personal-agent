@@ -589,7 +589,10 @@ class PersonalAgentApp(App[None]):
             self._spinner_timer.stop()
             self._spinner_timer = None
         self._activity_started_at = None
-        bar = self.query_one("#activity-bar", Static)
+        try:
+            bar = self.query_one("#activity-bar", Static)
+        except Exception:
+            return
         bar.remove_class("visible")
         bar.update("")
 
@@ -600,7 +603,10 @@ class PersonalAgentApp(App[None]):
             if self._activity_started_at is not None
             else 0.0
         )
-        bar = self.query_one("#activity-bar", Static)
+        try:
+            bar = self.query_one("#activity-bar", Static)
+        except Exception:
+            return
         bar.update(
             f"[#a7f3f0]{frame}[/] [#d8dee9]{self._activity_phase}...[/] [#667085]({elapsed:.1f}s · Esc to stop)[/]"
         )

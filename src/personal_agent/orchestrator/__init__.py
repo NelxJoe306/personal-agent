@@ -33,6 +33,7 @@ from .models import (
     assert_task_transition,
 )
 from .store import DEFAULT_LEASE_SECONDS, ORCHESTRATOR_SCHEMA_VERSION, OrchestratorStore
+from .subagent import create_lightweight_subagent_tool
 from .tools import create_orchestrator_tools
 from .verifier import ArtifactDeliverer, ArtifactVerifier, IndependentVerifier, PatchDeliverer
 from .worker import OrchestratorWorker, RunOutcome
@@ -78,5 +79,6 @@ __all__ = [
     "assert_run_transition",
     "assert_task_transition",
     "build_coding_worker_prompt",
+    "create_lightweight_subagent_tool",
     "create_orchestrator_tools",
 ]

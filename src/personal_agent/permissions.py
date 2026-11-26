@@ -470,6 +470,12 @@ def _extract_subject(tool_name: str, args: dict[str, Any]) -> str:
             chk_str = "; ".join(str(c) for c in checks[:4])
             return f"{title} | checks: {chk_str}"
         return title
+    if name == "run_subagents":
+        titles = args.get("titles")
+        if isinstance(titles, list) and titles:
+            preview = ", ".join(str(t) for t in titles[:4])
+            return f"{len(titles)} subagents: {preview}"
+        return f"{args.get('count', 1)} subagents"
     if name in {"get_task_status", "resume_task"}:
         return str(args.get("task_id", "")).strip()
     return json.dumps(args, ensure_ascii=False, sort_keys=True)

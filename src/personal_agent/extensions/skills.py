@@ -185,7 +185,8 @@ class SkillsPromptsExtension:
         if not tag:
             return ""
         return (
-            'Use read_skill(name="skill-name") to load instructions when a skill matches the task. '
+            'Only call read_skill(name="skill-name") when the user\'s task specifically requires that domain skill; '
+            'do NOT load generic writing/style skills for ordinary Q&A or short technical replies. '
             'For a bundled text reference, use read_skill(name="skill-name", path="references/example.md") '
             'with the actual skill name and the path relative to its SKILL.md directory.\n\n'
             f"{tag}{entries}"
