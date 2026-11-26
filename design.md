@@ -1,8 +1,8 @@
 # Personal Agent 架构设计文档
 
-更新日期：2026-11-24  
+更新日期：2026-11-26  
 适用仓库：`personal-agent`（基于 `pi-python-core` 构建）  
-状态：架构基线 v1（面向本地开发与云端常驻演进）
+状态：架构基线 v1.1（本地 TUI / 轻量桌面端 + 常驻事件路由演进）
 
 > **核心定位**：围绕 `pi-python-core` 轻量执行内核，打造面向长期的 **Personal Agent Harness**。所有长周期状态（对话、四层记忆、文件撤销、邮件事件、多 Agent 任务租约）全部下沉至 Agent 外部的确定性存储与状态机，前端（TUI / Next.js / Electron）与模型网关（Magpie）均保持松耦合可替换。
 
@@ -54,11 +54,13 @@ flowchart TB
 | `src/personal_agent/storage/` | 统一 SQLite WAL（兼容 Postgres）与 `BlobStore` 契约：Ledger、记忆、邮件、事件、任务租约 | `paths` |
 | `src/personal_agent/harness/` | 上下文构建、Token 预算门控、三路召回、文件身份绑定与主动撤销 | `storage`, `pi_python` |
 | `src/personal_agent/runtime.py` | 对 `pi_python.Agent` 的薄封装，组装 Hooks、工具、MCP 与模型会话 | `config`, `harness`, `tools`, `extensions` |
-| `src/personal_agent/orchestrator/` | `task / run / event` 确定性状态机、租约心跳、Worktree 子进程执行与三重校验 | `storage`, `runtime` |
-| `src/personal_agent/channels/mail/` | 独立邮箱适配器（Gmail API / 子域转发）、三层存储、线程归并与审批闸门 | `storage`, `runtime` |
-| `src/personal_agent/extensions/` | MCP 客户端、Skills / Prompt 模板、浏览器与多模态工具注册 | `pi_python` |
-| `src/personal_agent/server/` | 无头 HTTP + SSE API 与签名 Webhook 入口（兼容阿里云 ECS / Cloudflare） | `runtime`, `orchestrator`, `storage` |
+| `src/personal_agent/orchestrator/` | `task / run / event` 确定性状态机、租约心跳、Worktree 子进程执行、三重校验与轻量并发 `run_subagents` | `storage`, `runtime` |
+| `src/personal_agent/daemon/` | 常驻守护进程（`personal-agent daemon`）：统一事件队列、确定性 `EventRouter`、Cron 调度与可插拔 `Notifier` | `storage`, `runtime`, `orchestrator` |
+| `src/personal_agent/channels/mail/` | 独立邮箱适配器（Gmail API / IMAP-SMTP）、三层存储、线程归并与审批闸门（接入 `EventRouter`） | `storage`, `daemon`, `runtime` |
+| `src/personal_agent/extensions/` | MCP 客户端、Skills / Prompt 模板、浏览器（含后续 `ego-lite`）与多模态工具注册 | `pi_python` |
+| `src/personal_agent/server/` | 本机无头 HTTP + SSE API（FastAPI / Starlette，随机 Bearer Token 鉴权、审批回传与 `BlobStore` 安全出图） | `runtime`, `orchestrator`, `daemon`, `storage` |
 | `src/personal_agent/tui/` | 轻量 Textual 终端客户端（不含业务逻辑） | `runtime` |
+| `apps/desktop/` | 轻量桌面聊天客户端（M6：Electron + Next.js Static Export + TypeScript，薄 UI 壳 + 系统托盘 + 原生通知） | `server` (HTTP + SSE) |
 
 ---
 
@@ -174,16 +176,16 @@ Akashic 的后台学习分为两条独立链路，分别产出长期知识与可
 
 ## 2. 运行形态、存储边界与接口预留
 
-**当前阶段范围收敛**：本期专注 **本地 TUI / CLI** 与本地核心能力实现；**Web 端（Next.js / Electron）与云端部署（阿里云 ECS / Cloudflare）均先搁置**，仅在代码架构层面保留清晰的接口边界与跨平台卫生，避免后期推倒重来。
+**当前阶段范围收敛**：本地优先推进 **TUI / CLI + 常驻 Event Router（M5）+ 轻量桌面端 Electron/Next.js（M6）**；**云端公网部署（阿里云 ECS / Cloudflare）与 Postgres/OSS/R2 迁移仍保持搁置**，仅保留清晰的存储与路径接口边界。
 
-### 2.1 无头核心 + Web 接口契约预留（当前专注 TUI / CLI）
-- **核心与前端彻底解耦**：`AgentRuntime`、`ContextHarness`、记忆与任务调度完全不依赖 Textual / TTY，作为无头（Headless）Python 引擎运行；当前由 Textual TUI 与 CLI 作为唯一实现客户端。
-- **未来 Web / Electron 接口预留**：后端 Service 层方法按以下能力域保持纯 Python / JSON 可序列化签名，未来挂 FastAPI / Starlette（HTTP + SSE）即可直接向 Next.js / Electron 暴露，**本期暂不实现前端与 HTTP 服务**：
+### 2.1 无头核心 + 本机服务与桌面端契约
+- **核心与前端彻底解耦**：`AgentRuntime`、`ContextHarness`、记忆、多 Agent 编排与常驻 `EventRouter` 均不依赖 Textual / TTY / Electron，作为纯无头（Headless）Python 引擎运行；业务逻辑严禁向 TypeScript 重复编写。
+- **M6 本机 HTTP + SSE 接口域**：`src/personal_agent/server/` 暴露纯 JSON / SSE 契约，供 `apps/desktop/`（Electron + Next.js + TS）与未来 Web 端共用：
   - **会话历史**：新建、列表、分页读取历史消息、恢复、重命名、清空；
   - **模型选择**：列出已配置 Profile / Magpie 模型与路由组、切换当前模型与 `thinking_level`；
-  - **工作区设置**：查看/切换当前 `cwd`、绑定/查看/主动撤销临时文件上下文；
-  - **MCP 与 Skills**：查看已连接 MCP Server 与工具清单、启停/重载本地 Skills 与 Prompt 模板；
-  - **对话流与任务**：发送消息、流式事件订阅、中断生成（`abort`）、查询后台任务与验收状态。
+  - **工作区与产物**：查看/切换当前 `cwd`、绑定/查看/主动撤销临时文件上下文、按 `LocalBlobStore` `artifact_id` 安全读取截图/多模态产物（禁止任意盘符路径读取）；
+  - **MCP 与 Skills**：查看已连接 MCP Server 与工具清单、启停/重载本地 Skills（含后续 `ego-lite`）与 Prompt 模板；
+  - **对话流、审批与通知**：发送消息、SSE 事件流（含主思考/工具折叠、编号 `Subagent #N` 思考流、单轮 Run Telemetry 脚标）、内联审批回传、中断生成（`abort`）、全局 `/api/events` 推送（邮件/定时简报/后台任务完成）。
 
 ### 2.2 统一 SQLite 持久化接口（对话与记忆权威底座）
 - 在核心层抽象独立的 **SQLite Storage 接口**（WAL 模式 + 外键约束 + schema 版本迁移机制），作为所有本地持久化状态的唯一权威，统一承载：
@@ -245,11 +247,27 @@ Akashic 的后台学习分为两条独立链路，分别产出长期知识与可
 
 ---
 
-## 4. 持续身份与独立邮箱系统（Gmail 小号接入）
+## 4. 常驻事件路由（Daemon Router）与独立邮箱系统（M5）
 
-为 Personal Agent 赋予独立电子邮箱身份（初期绑定个人小号 Gmail），通过 **三层分离存储 + 统一事件队列 + 审批闸门 + Prompt Injection 隔离** 实现安全可控的邮件读取、摘要与异步跟进。
+为了支撑邮箱、定时巡检、Multi-Agent 后台完成事件以及未来各类外部插件（日历、GitHub 通知、浏览器自动化巡检等）的长期异步运行，本模块分为两层：**先立常驻事件中枢（`EventRouter` + `Notifier`），再将独立邮箱作为第一个业务插件接入**。
 
-### 4.1 三层存储架构（原始层 / 结构层 / 语义层）
+### 4.0 常驻守护进程、确定性 EventRouter 与专属 `ses_router` 会话（M5-A）
+- **外层确定性守护进程 + 内层专属低权 `ses_router` 会话**：
+  - **外层（100% 确定性 Python 调度壳）**：`personal-agent daemon` 独立常驻运行，负责单实例内核文件锁（`daemon.lock`：Windows `msvcrt` / POSIX `fcntl.flock`，进程任何异常终止由 OS 内核即时释放锁）、`event_queue` 幂等去重与租约回收、Cron 调度、免打扰（DND）与频控合并、可插拔 `Notifier` 以及后台 `OrchestratorWorker` 托管；
+  - **内层（专属可观测长期会话 `ses_router`）**：为 Router 分配一条唯一持久化会话（`[Router] 长期管家`，存在 `personal_agent.db`），复用 `AgentRuntime` 与 M2-A/B `ContextHarness`（自动滚动压缩 + 检查点防上下文爆炸）。通过固定前缀 + Append-only 追加事件卡片持续命中网关 **KV Prefix Cache**，实现跨事件连续跟踪；
+  - **严格低权角色 `role="router"`**：物理剥离 `bash` / `write` / `edit` / 自动批准权限 / 自动写 `MEMORY.md`（仅挂载只读查询 + 提案工具 `emit_notification` / `propose_approval`），确保爆破半径最小；用户随时可 `/resume ses_router` 查看全部思考并接管对话，或 `/router reset` 一键清空窗口重开；
+  - **优雅启停与崩溃自愈**：捕获 `SIGINT`/`SIGTERM`/`SIGBREAK`（Windows 关窗）优雅落盘；即使强杀/断电，下次启动自动执行 `reclaim_stale_events()` 回收未完成 `processing` 租约，依赖“先写 `event_queue` 再推进游标”与 `UNIQUE(dedupe_key)` 实现零丢失、不重复发信（审批执行走 `approved → executing → executed` 原子 CAS）。
+- **确定性规则优先路由（Rule-First Router）**：
+  - 所有入站事件先过确定性硬规则（去重、黑名单/广告过滤、免打扰时段），命中 `archive` 直接归档、确定性事件直接分发，绝不让垃圾事件污染 `ses_router` 或浪费模型额度；
+  - 通过初筛且需语义研判的事件，喂入清洗后的紧凑结构化卡片给 `ses_router`（或可插拔分类钩子），映射为四档动作：`archive`（静默归档）、`digest`（聚合进定时简报）、`notify`（立即触达）、`approval`（落 `pending_approvals` 等待人工 `/approve`）。
+- **可插拔出站通知接口（`Notifier`）**：
+  - **零外部依赖通道**：持久化 `notifications` 收件箱（TUI `/inbox` 与状态栏徽标）、Windows 原生桌面弹窗通知（M6 桌面端通过全局 SSE 联动系统托盘与点击直达对应 `session_id`）；
+  - **手机实时触达通道**：通用 Webhook Notifier（配置 URL 即可接飞书/企微机器人、Bark、ntfy、Telegram Bot，或转发摘要到用户主邮箱），复用 `web_tools` DNS/SSRF 防护并脱敏凭证。
+- **插件化扩展协议与产物引用预留（面向邮箱、定时巡检与 `ego-lite`）**：
+  - `event_queue`、`pending_approvals`、`notifications` 均原生携带 `session_id` 与 `artifact_ids: tuple[str, ...]`（仅存 `LocalBlobStore` 对象 ID，严禁裸盘符路径），支持定时网页截图、邮件附件预览直接跨通道透传至桌面端或 Webhook；
+  - 抽象 `EventIngestor`（支持短轮询与长连接异步推送源如 `IMAP IDLE` / `Pub/Sub Pull`）与 `ApprovalExecutor`（按 `approval.kind` 分发：`task_resume`、`mail_send`、未来 `browser_action` 等审批后幂等执行，主 Agent 物理无权自批）。
+
+### 4.1 独立邮箱三层存储架构（原始层 / 结构层 / 语义层）
 
 严禁把原始邮件、附件和 Agent 摘要塞进同一张表，三层职责严格分离：
 
@@ -261,9 +279,10 @@ Akashic 的后台学习分为两条独立链路，分别产出长期知识与可
 
 ### 4.2 收发适配器与统一事件入队
 - **适配器抽象（`MailAdapter`）**：
-  - **初期（小号 Gmail）**：优先走 **Gmail API**（OAuth2 + `historyId` 增量同步拉取 `format="raw"` 拿完整 MIME；发信与回复走 `users.messages.send`），天然携带 Google 的 SPF/DKIM/DMARC 签名，避免发信进垃圾箱；
-  - **远期扩展**：若切换为自有域名子域（Cloudflare Email Routing 收信 + Resend/SES 发信），仅替换 `MailAdapter`，三层存储、线程归并、摘要与审批流无需改动；自建域发信必须配置完整的 SPF / DKIM / DMARC 记录。
-- **统一事件入队**：邮件到达、外部 Webhook、定时巡检（Cron）统一写入持久事件队列（`event_queue`），按 `dedupe_key`（邮件为 `account_id:provider_msg_id`）去重合并。
+  - **本地第一优先（`ImapSmtpMailAdapter`：IMAP IDLE + SMTP）**：通过 `IMAP IDLE` 长连接实现免公网 IP 的秒级实时推送，零 Google Cloud 配置，用应用专用密码/授权码一套代码通吃 **Gmail 小号（16 位 App Password）、QQ 邮箱、163 邮箱及自建 IMAP**；每 ~20 分钟重发 `IDLE` 防断连，断线重连后按 `UIDVALIDITY + last_seen_uid` 补拉缺口（先写 `event_queue` 再推进游标），支持可选代理；发信走官方 SMTP（465/587 TLS）天然带 SPF/DKIM 签名；
+  - **第二适配器预留（`GmailApiMailAdapter`）**：支持 Gmail API OAuth2 + `history.list` 增量拉取（以及可选的 `users.watch` + Google Cloud Pub/Sub Pull 实时触发），无缝复用同一套三层存储与审批流；
+  - **远期扩展**：自有域名子域（Cloudflare Email Routing + Resend/SES）或 Outlook Graph 订阅留待上云后按需接入，仅替换 `MailAdapter`。
+- **统一事件入队**：邮件到达、外部 Webhook、定时巡检（Cron）统一转成标准 `InboundEvent`（邮件为 `email.received`）写入 `event_queue`，按 `dedupe_key`（`mail:{account_id}:{message_id}`）去重合并。
 - **幂等与线程归并**：
   - **先落库再触发 Agent**：Webhook 或轮询重投时依赖 `UNIQUE(account_id, provider_msg_id)` 拦截重复入队，杜绝重复回复；
   - **线程归并**：优先按 `Message-ID` / `In-Reply-To` / `References` 链归并，次选归一化主题（剥离 `Re:` / `Fwd:` 等前缀）+ 参与者集合兜底；回复邮件时**必须携带 `In-Reply-To` 与 `References`**（Gmail 同时传 `threadId`），防止在对方邮箱断线成新话题。
@@ -281,9 +300,9 @@ Akashic 的后台学习分为两条独立链路，分别产出长期知识与可
    - **L1（强制审批闸门）**：`send_email`、`reply_email` 必须先生成草稿进入 `pending_approvals`，经用户预览确认后才执行真实发送；
    - **L2（禁止自动执行）**：涉及资金、账号改密、删除外部资源等高危动作单独立项，默认拒绝。
 
-### 4.4 分阶段最小可用交付（MVP）
-- **阶段 1（只读观察期）**：接通小号 Gmail OAuth（或子域转发），实现三层存储（本地 `BlobStore` + SQLite WAL 结构层 + FTS5）与只读工具 `search_emails` / `get_email`，按线程归并落库并观察真实流量。
-- **阶段 2（语义工作面与审批发信）**：补齐 `email_digest` 摘要表、每日简报 Cron、`send_email` / `reply_email` 审批闸门，以及幂等去重与线程回复头回归测试。
+### 4.4 分阶段最小可用交付（M5-A / M5-B）
+- **M5-A（常驻 EventRouter + 专属 `ses_router` + 通知与审批底座）**：落地 `daemon/` 独立 `daemon.db`（`event_queue` / `pending_approvals` / `notifications` / `cron_jobs` / `daemon_state`）、OS 内核单实例锁与崩溃租约回收、确定性 `EventRouter`、专属低权 `role="router"` 的 `ses_router` 会话（支持 `/router` 查看/启停/重置）、轻量 Cron、可插拔 `Notifier`（TUI `/inbox` + Windows 桌面通知 + 通用 Webhook 推手机）与 `personal-agent daemon` 常驻入口，并将 `OrchestratorWorker` 终态接入通知与 `/approve`。
+- **M5-B（独立邮箱插件接入）**：优先落地 `ImapSmtpMailAdapter`（`IMAP IDLE` 秒级推送 + `UIDVALIDITY/last_seen_uid` 断线补拉 + SMTP 审批发信，通吃 Gmail 小号 / QQ / 163，并预留 `GmailApiMailAdapter` 接口），落地三层存储（`BlobStore` + SQLite WAL + 纯文本 FTS5）、线程归并、HTML 防注入清洗与 `<untrusted_email_data>` 隔离、L0 只读工具（`search_emails` / `get_email` / `list_threads`）、`email_digest` 语义摘要与 L1 审批发信闸门（`send_email` / `reply_email` 强制草稿审批与 `In-Reply-To`/`References` 线程回复头）。
 
 ---
 
@@ -365,7 +384,7 @@ Akashic 的后台学习分为两条独立链路，分别产出长期知识与可
 | **L0 只读联网** | `web_search`, `web_fetch` | `web_search` **allow**；`web_fetch` 命中 `WebFetch(domain:...)` 白名单 **allow**，否则 **ask**（`[A]` 按单域名会话级放行） | **ask** | `web_search` **allow**；`web_fetch` 遵循域名规则 | 每跳 DNS 解析防 SSRF（封死 `127.0.0.1:3425` 等内网）；包裹 `<untrusted_web_data>` 信封；超长落 `BlobStore` 分页 |
 | **L1 留痕可撤写** | `write`, `edit`, `save_checkpoint`, `update_plan` | 普通代码 **allow**；控制面/钩子文件强制 **ask** | **ask** | **不挂载 / deny** | 写前旧内容存 `LocalBlobStore(namespace="undo")` + SQLite 审计 + 支持 `/undo` |
 | **L2 受控执行** | `bash` | 单条零副作用只读命令 **allow**；其余一律 **ask** | 一律 **ask** | **deny** | `scrub_subprocess_env` 去凭证 + Windows Job Object + 可选 `--sandbox docker` |
-| **L2 外部扩展** | MCP 工具（高驰 MCP / Playwright 浏览器 MCP 等） | 只读白名单可配 **allow**；默认与写动作一律 **ask** | 一律 **ask** | **deny** | 单 Owner Task 管理生命周期 + `prefix`/`names` 最小暴露 + 浏览器强制 `--isolated` 无登录态 |
+| **L2 外部扩展** | MCP 工具（高驰 MCP / Playwright 浏览器 MCP 等）与 `ego_browser_run`（`ego-lite` 带登录态浏览器薄封装） | 只读白名单 MCP 可配 **allow**；写动作与 `ego_browser_run` 一律强制 **ask**（不给全会话盲放行） | 一律 **ask** | **deny** | MCP 单 Owner Task + Playwright `--isolated` 无登录态；`ego-lite` 带真实登录态，严禁入站邮件等不可信数据自动触发写动作，截图自动落 `LocalBlobStore` 供视觉自检与 M6 展示 |
 | **L3 绝对禁区** | 读改 `.env`（除 `.env.example`）、`*.pem`/`*.key`/`id_rsa*`；触碰 `~/.ssh`、`~/.aws`、`~/.gnupg`、`~/.personal-agent`、浏览器 Cookie、`sys.prefix`；`sudo`/`runas`；`rm -rf /`；`git push --force` | **硬 deny**（任何 `allow` 与 `--allow-shell` 均不可覆盖） | **硬 deny** | **硬 deny** | 路径层 + 命令分段解析层双重硬拦截，拦截记录脱敏写入 `tool_audit_log` |
 
 ### 6.2 能力扩展边界与目录预留（API / MCP / 浏览器与多模态 / Skills / Webhook）
@@ -376,25 +395,46 @@ Akashic 的后台学习分为两条独立链路，分别产出长期知识与可
 | :--- | :--- | :--- |
 | **对外 API** | `src/personal_agent/server/` | 独立 HTTP + SSE 服务（FastAPI / Starlette），复用 `AgentRuntime` 与存储契约，为 Next.js / Electron / 外部脚本提供统一接口，内置 Bearer Token 鉴权、CORS 与 SSE 防缓冲头 |
 | **MCP 工具生态** | `src/personal_agent/extensions/mcp.py` | 启用 `pi-python-core[mcp]`（及按需 `[mcp-interactive]`），统一管理 `mcp.json` 中 stdio / Streamable HTTP 服务器连接，生命周期绑定到 `AgentRuntime` 单 Owner Task，支持按角色/任务过滤暴露工具（避免 Schema 撑爆上下文） |
-| **浏览器与多模态** | `src/personal_agent/web_tools.py` & `extensions/multimodal.py` | 网页检索与抓正文走内置 `web_search` / `web_fetch`；网页交互优先通过独立 `--isolated` Playwright MCP 挂载，隔离在独立子进程且不带宿主机登录态；视觉理解复用 `pi_python` 原生 `ImageContent`，生图/视频可直接复用本机/云端 `magpie mcp image` |
+| **浏览器与多模态** | `src/personal_agent/web_tools.py` & `extensions/ego_browser.py` | 网页检索与抓正文走内置 `web_search` / `web_fetch`；无登录态自动化走 `--isolated` Playwright MCP；带登录态并行操作通过 `ego-lite`（`skills/ego-browser/SKILL.md` + 跨平台薄工具 `ego_browser_run`，经 `stdin` 传脚本给 `ego-browser nodejs` 规避 Windows heredoc 转义坑，归入 L2 强制 `ask` 审批，截图自动导入 `LocalBlobStore` 并返回 `ImageContent` 自检与 `artifact_id`）；生图/视频可复用 `magpie mcp image` |
 | **Skills 能力体系** | `src/personal_agent/extensions/skills.py` | 直接复用 `pi_python.plugins` 的 `SKILL.md` 与 Prompt 模板加载规范（扫描 `~/.personal-agent/skills/` 与经显式信任的项目 `skills/` 目录），默认只注入名称与简介索引，按需展开正文与同目录参考文件，与底层工具权限边界分离 |
 | **签名 Webhook** | `src/personal_agent/server/webhooks.py` | 统一接入外部事件与内容发布回调：强制 HMAC 签名校验 + 时间戳防重放 → 写入统一 `event` 表按 `idempotency_key` 持久去重 → 驱动确定性状态机执行发布/通知，并记录真实投递回执 |
+
+### 6.3 轻量桌面端客户端与本机服务层（M6：Electron + Next.js + TypeScript）
+
+为日常交互提供高信息密度的 IM 气泡式轻量桌面聊天窗（类 Telegram 暗色单栏风格），同时原生承接 `EventRouter` 主动推送、权限/邮件审批以及后续 `ego-lite` 浏览器自检截图的直出展示。
+
+#### 架构与轻量约束
+1. **一核多端（零业务逻辑重复）**：
+   - `src/personal_agent/server/` 基于 FastAPI / Starlette 提供本机无头 HTTP + SSE API，复用全部 Python 核心（`AgentRuntime`、`PermissionGate`、`Orchestrator`、`EventRouter`、`LocalBlobStore`）；
+   - `apps/desktop/` 为纯薄前端壳（Electron Main + Next.js App Router + TypeScript + Tailwind），**Next.js 采用 `output: "export"` 静态导出**，打包后由 Electron 直接加载纯静态资源，**运行时零额外 Node SSR 进程**，保持低内存与秒级冷启动。
+2. **本机通信与 Electron 安全边界**：
+   - Python Server 仅绑定 `127.0.0.1`，启动时生成 32 字节一次性随机 `Bearer Token` 传递给 Electron Main Process，杜绝本机任意网页跨站调用；
+   - Electron 渲染器强制启用 `contextIsolation: true`、`nodeIntegration: false`、`sandbox: true`，仅经 `preload.ts` 暴露最小桥接（获取本机端口/Token、触发桌面通知）；
+   - 截图与多模态附件一律走 `/api/artifacts/{blob_id}`（仅允许读取 `LocalBlobStore` 已登记对象），严禁暴露任意本地文件路径读取接口。
+
+#### 核心界面与能力闭环
+- **IM 气泡式对话流**：左回复/右提问暗色气泡、顶部引用原问条、Markdown + 代码块渲染；
+- **过程折叠与并发子 Agent 可观测**：复用 SSE 实时流渲染默认收起的单轮思考/工具折叠组，以及编号 `Subagent #1, #2, ...` 实时思考卡片；
+- **Run Telemetry 单行脚标**：每轮结束气泡底部展示紧凑运行指标（耗时、tokens、模型路由、上下文窗口占用、工具调用次数）；
+- **内联多模态与 `ego-lite` 截图直出**：工具或 `ego-lite` 浏览器产出的截图自动落 `LocalBlobStore`，在回复气泡下方直接渲染缩略图与灯箱大图预览；
+- **内联审批与托盘常驻推送**：权限确认、邮件发信草稿、M4 人工接管统一在对话流/收件箱以按钮卡片呈现；窗口支持最小化到系统托盘 + 全局快捷键唤醒，并订阅 `/api/events` SSE 触发 Windows 原生桌面通知（点击直达对应消息）。
 
 ---
 
 ## 7. 分阶段交付路线图（Milestones）
 
-严格遵循「专注本地 TUI / CLI、单切片闭环、离线可验证」原则推进，每个阶段均以离线测试与真实场景验收作为完成判据：
+严格遵循「本地优先、单切片闭环、离线可验证」原则推进，每个阶段均以离线测试与真实场景验收作为完成判据：
 
 | 阶段 | 核心交付（全本地） | 验收标准 |
 | :--- | :--- | :--- |
 | **M0（已完成）** | 独立仓库骨架、隔离状态目录、`read/write/edit/bash` 沙箱、暗色 Textual TUI 与 `/setup` | `uv run pytest -v` 全绿，TUI 可独立配模型并跑通工具调用 |
 | **M1（已完成）** | 命令注册表与 `/` 补全、`magpie` 与多 Profile `/model`（含 `thinking_level`）、SQLite WAL 会话持久化（`/new` `/resume` `/name`）与 `/session` `/tools` `/system` | 重启恢复会话无损，可直连本地 `magpie` 网关，日常可在终端稳定使用 |
-| **M1.5（底座原语已落地，待 M2/M4 生产者接入）** | 第 3 章高韧性 Runtime：五维可组合扩展契约、有界队列与四段超时（`RuntimeTimeouts`）、`FailoverProvider` 冷却切流、本地扩展 SHA-256 哈希锁与 `last_known_good` 自动恢复 | 离线单测覆盖 429 冷却切换、流中途超时、慢消费者隔离、哈希碰撞防护、坏配置留存回滚 |
+| **M1.5（已完成）** | 第 3 章高韧性 Runtime：五维可组合扩展契约、有界队列与四段超时（`RuntimeTimeouts`）、`FailoverProvider` 冷却切流、本地扩展 SHA-256 哈希锁与 `last_known_good` 自动恢复 | 离线单测覆盖 429 冷却切换、流中途超时、慢消费者隔离、哈希碰撞防护、坏配置留存回滚 |
 | **M2-A（已完成）** | 第 1 章确定性 Harness：预算门控与压缩记录、`MEMORY.md` 常驻偏好、跨会话任务检查点、SQLite `FTS5` 全文检索、`BlobStore` 附件身份与**主动撤销** | 通过 1.5 节跨会话接续、全文命中与 `deploy.md` 撤销端到端验收 |
 | **M2-B（已完成）** | 第 1 章概率与后台层：向量直查（`dense`）+ 联想补全图（`completion`）三路汇合去重，后台异步提炼 `topics/` 语义事实（带收据原子提交） | 三路召回各自有效且按消息 ID 严格去重，重启可续跑提炼任务 |
 | **M3（已完成）** | 本地扩展生态：复用 `pi_python.plugins` 接入 `/skills` `/prompts` `/reload`（支持项目根目录 `skills/` 与 `prompts/`），启用 `pi_python.mcp` 挂载本地 MCP（按白名单过滤并接入权限门禁） | TUI 内可查看并调用 Skills、Prompts 与 MCP 工具，按需加载不撑爆上下文 |
 | **M3.5（已完成）** | 第 6.1 节工具安全地基、联网与多模态闭环：<br>• **P0（已完成）**：先规范化路径再鉴权、新增 `glob`/`grep`、L3 敏感路径/提权硬 `deny` 与控制面写保护 `ask`、基于 `LocalBlobStore` 的 `/undo`、按角色裁剪工具集<br>• **P1（已完成）**：`web_search`（Tavily API Key / MCP 引导）+ 防 SSRF 域名审批 `web_fetch`（DNS 固定 IP、保护 `:3425` 网关与 `<untrusted_web_data>` 信封）、`read`/`read_attached_file` 原生 `ImageContent`（图片 + PDF 按页文本/安全像素渲染图 + Word/PPT/Excel 静态转 Markdown 与 ZIP 炸弹预检）、SQLite 台账图片压缩并联动 `/revoke`<br>• **P2（已完成）**：`bash` 可选 `DockerSandboxRunner`（`--sandbox docker`：无网络/只读根/去特权/非 root/容器超时强清）与 `--isolated` 无登录态 Playwright MCP 安全护栏 | 离线单测覆盖路径穿越/敏感文件拦截、`/undo` 回滚、重定向与 DNS 重绑定 SSRF 拦截、PDF OOM/ZIP 炸弹防护、图片撤销联动、Docker 沙箱、Playwright `--isolated` 隔离与角色裁剪 |
-| **M4（已完成）** | 第 5 章本地 Multi-Agent 编排器：<br>• **M4-A（已完成）**：`orchestrator/` 确定性状态机 + Pydantic v2 强 Schema、独立 SQLite WAL `OrchestratorStore`（`task / run / event` 三表、原子租约认领与心跳、幂等事件链、有限返工/人工 `resume`）、`WorktreeManager`（真实 `git worktree` 物理隔离、新鲜度与 SHA-256 哈希核验、`.patch` 导出与冲突检测）<br>• **M4-B（已完成）**：单机常驻编排循环 `OrchestratorWorker`（心跳失租自停）、独立子进程无头 `SubprocessCodingExecutor`（`--role coding_worker`）、独立只读 `IndependentVerifier`（`Agent.execute_tools(..., source="application")` 三重硬校验 + `PatchDeliverer` 冲突检测）与主 Agent 编排 Tool 接入（物理隔离防子 Agent 递归套娃） | 单机单 worker 跑通崩溃恢复、2 次返工转 `needs_human`、失租自停、补丁冲突拦截与独立 `sha256`/单测验收 |
-| **M5** | 第 4 章小号 Gmail 独立邮箱：本地三层存储（`BlobStore` + SQLite WAL + FTS5）、只读检索、摘要简报与 L1 审批发信闸门 | 通过幂等去重、线程回复头、Prompt Injection 清洗与审批闸门测试 |
-| **远期预留（暂搁置）** | HTTP + SSE 服务端（暴露会话历史 / 模型选择 / 工作区 / MCP / Skills 接口）、Next.js / Electron 客户端、签名 Webhook 与阿里云 ECS / Cloudflare 云端部署 | 待本地 M1–M5 核心闭环跑稳后再独立立项推进 |
+| **M4（已完成）** | 第 5 章本地 Multi-Agent 编排器与 TUI 可观测性：<br>• **M4-A（已完成）**：`orchestrator/` 确定性状态机 + Pydantic v2 强 Schema、独立 SQLite WAL `OrchestratorStore`（`task / run / event` 三表、原子租约认领与心跳、幂等事件链、有限返工/人工 `resume`）、`WorktreeManager`（真实 `git worktree` 物理隔离、新鲜度与 SHA-256 哈希核验、`.patch` 导出与冲突检测）<br>• **M4-B（已完成）**：单机常驻编排循环 `OrchestratorWorker`（支持有界并发 `max_concurrency`、按仓库互斥锁与心跳失租自停）、独立子进程无头 `SubprocessCodingExecutor`（`--role coding_worker` + `--emit-events` 有界分块事件流）、独立只读 `IndependentVerifier`（三重硬校验 + `PatchDeliverer`）与主 Agent 编排工具<br>• **M4-C（已完成）**：TUI 单轮思考/工具统一折叠组、编号 `Subagent #1, #2...` 实时思考卡片（零父上下文污染）、两档子 Agent（新增轻量并发只读 `run_subagents` 与重型 `dispatch_coding_task` 分工）及 System Prompt 自认知与 OS 适配升级 | 覆盖崩溃恢复、2 次返工转 `needs_human`、失租自停、补丁冲突拦截、独立 `sha256`/单测验收、轻量真并发重叠、自定义 `deny` 继承与父上下文零泄漏 |
+| **M5** | 第 4 章常驻事件路由与独立邮箱：<br>• **M5-A**：`daemon/` 常驻守护进程（`personal-agent daemon`）、统一 `event_queue` / `pending_approvals`、确定性 `EventRouter`、轻量 Cron、可插拔 `Notifier`（TUI `/inbox` + Windows 桌面通知 + 通用 Webhook 推手机）<br>• **M5-B**：小号 Gmail（OAuth2 / 可选 IMAP-SMTP）三层存储（`BlobStore` + SQLite WAL + FTS5）、线程归并、Prompt Injection 清洗隔离、L0 只读检索、语义简报与 L1 审批发信闸门 | 通过幂等去重、免打扰分级路由、Webhook/本地通知分发、线程回复头、Prompt Injection 清洗与审批闸门离线测试 |
+| **M6** | 第 6.3 节本机无头服务层与轻量桌面端：<br>• **M6-A**：`src/personal_agent/server/`（FastAPI / Starlette 本机 `127.0.0.1` HTTP + SSE 服务、一次性随机 Bearer Token 鉴权、会话/模型/审批/Run Telemetry/全局 `/api/events` 与 `LocalBlobStore` `/api/artifacts/{id}` 安全出图）<br>• **M6-B**：`apps/desktop/`（Electron + Next.js Static Export + TypeScript 轻量聊天窗）：IM 暗色气泡流、引用原问条、折叠思考/工具组、编号 `Subagent #N` 卡片、单行统计脚标、内联截图预览（兼容后续 `ego-lite`）、内联审批按钮、系统托盘常驻与原生桌面通知 | 后端 HTTP/SSE 与鉴权/越权测试全绿；桌面端零运行时 Node SSR 进程，一键拉起本机 Daemon 完成对话、并发子 Agent 展示、内联审批与截图渲染 |
+| **远期预留（暂搁置）** | 阿里云 ECS / Cloudflare 公网部署、Postgres / OSS / R2 远程存储切换与公网签名 Webhook 回调 | 待本地 M1–M6 核心闭环跑稳后再独立立项推进 |
