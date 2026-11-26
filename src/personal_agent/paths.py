@@ -52,6 +52,14 @@ class AgentPaths:
         return self.home / "daemon.lock"
 
     @property
+    def mail_db_path(self) -> Path:
+        return self.home / "mail.db"
+
+    @property
+    def mail_config_path(self) -> Path:
+        return self.home / "mail.json"
+
+    @property
     def extensions_dir(self) -> Path:
         return self.home / "extensions"
 

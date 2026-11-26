@@ -45,6 +45,14 @@ from .daemon import (
     NotificationLevel,
     make_orchestrator_terminal_hook,
 )
+from .mail import (
+    MailAdapter,
+    MailConfig,
+    MailStore,
+    build_mail_adapters_from_config,
+    create_mail_tools,
+    load_mail_config,
+)
 from .extensions import (
     ExtensionLockStore,
     MCPConnector,
@@ -221,6 +229,9 @@ class AgentRuntime:
         orchestrator_store: OrchestratorStore | None = None,
         orchestrator_worker: OrchestratorWorker | None = None,
         auto_start_orchestrator: bool = False,
+        mail_store: MailStore | None = None,
+        mail_config: MailConfig | None = None,
+        mail_adapters: dict[str, MailAdapter] | None = None,
     ) -> None:
         self.cwd = cwd.resolve()
         self.paths = paths or AgentPaths()
@@ -254,6 +265,9 @@ class AgentRuntime:
         self._orchestrator_stop: asyncio.Event | None = None
         self._orchestrator_task: asyncio.Task[None] | None = None
         self.blobs = LocalBlobStore(self.paths.blobs_dir)
+        self.mail_config: MailConfig = mail_config or load_mail_config(self.paths.mail_config_path)
+        self.mail_store: MailStore = mail_store or MailStore(self.paths.mail_db_path, blobs=self.blobs)
+        self._mail_adapters: dict[str, MailAdapter] | None = dict(mail_adapters) if mail_adapters is not None else None
         self.undo_stack = WorkspaceUndoStack(self.cwd, self.blobs)
         self.tool_role: ToolRole | None = tool_role
         self.harness = ContextHarness(
@@ -708,6 +722,11 @@ class AgentRuntime:
             result_tools.append(propose_approval)
         return result_tools
 
+    def get_mail_adapters(self) -> dict[str, MailAdapter]:
+        if self._mail_adapters is not None:
+            return dict(self._mail_adapters)
+        return build_mail_adapters_from_config(self.mail_config)
+
     def _assemble_builtin_tools(self, *, role: ToolRole | None = None) -> list[Any]:
         active_role = role or self.effective_tool_role
         coding = create_coding_tools(
@@ -725,6 +744,7 @@ class AgentRuntime:
             dns_resolver=self._web_dns_resolver,
             tavily_api_key=self._tavily_api_key,
         )
+        session_id_getter = lambda: self.session.id if getattr(self, "session", None) is not None else ""
         if active_role == "verifier":
             readonly_coding = [t for t in coding if getattr(t, "permission_tier", "") == "read-only"]
             readonly_harness = [
@@ -732,17 +752,26 @@ class AgentRuntime:
                 for t in self.harness.create_harness_tools(permission_gate=self.permissions)
                 if getattr(t, "permission_tier", "") == "read-only"
             ]
+            readonly_mail = create_mail_tools(
+                self.mail_store,
+                self.daemon_store,
+                mail_config=self.mail_config,
+                permission_gate=self.permissions,
+                include_drafts=False,
+                session_id_getter=session_id_getter,
+            )
             return [
                 *readonly_coding,
                 *web_tools,
                 *readonly_harness,
+                *readonly_mail,
                 *self._create_daemon_tools(include_propose=False),
                 self.skills_ext.create_skill_tool(permission_gate=self.permissions),
                 self._create_plan_tool(),
             ]
         if active_role == "router":
             # Strictly isolated Router role: NO workspace file reads (read/glob/grep), NO private ledger search,
-            # NO bash/write/edit/web, NO self-approval, NO subagent recursion — prevents prompt-injected exfiltration.
+            # NO mailbox search/send, NO bash/write/edit/web, NO self-approval, NO subagent recursion.
             readonly_orch = [
                 t
                 for t in create_orchestrator_tools(
@@ -764,6 +793,14 @@ class AgentRuntime:
             permission_gate=self.permissions,
             on_task_ready=self._on_orchestrator_task_ready,
         )
+        mail_tools = create_mail_tools(
+            self.mail_store,
+            self.daemon_store,
+            mail_config=self.mail_config,
+            permission_gate=self.permissions,
+            include_drafts=True,
+            session_id_getter=session_id_getter,
+        )
         lightweight_subagent_tool = create_lightweight_subagent_tool(
             cwd=self.cwd,
             private_dir=self.paths.home,
@@ -777,6 +814,7 @@ class AgentRuntime:
             *(t for t in coding if self.allow_shell or t.name != "bash"),
             *web_tools,
             *self.harness.create_harness_tools(permission_gate=self.permissions),
+            *mail_tools,
             lightweight_subagent_tool,
             *orchestrator_tools,
             *self._create_daemon_tools(include_propose=False),
