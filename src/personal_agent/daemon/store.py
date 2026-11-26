@@ -16,13 +16,15 @@ from .models import (
     EventPriority,
     EventRecord,
     EventStatus,
+    IllegalApprovalTransitionError,
     InboundEventSpec,
     NotificationLevel,
     NotificationRecord,
     assert_approval_transition,
+    validate_extra_attempts,
 )
 
-DAEMON_SCHEMA_VERSION = 1
+DAEMON_SCHEMA_VERSION = 2
 DEFAULT_EVENT_LEASE_SECONDS = 120
 
 
@@ -34,6 +36,24 @@ def _now_utc(now: datetime | None = None) -> datetime:
 
 def _fmt_ts(dt: datetime) -> str:
     return dt.astimezone(UTC).isoformat(timespec="seconds")
+
+
+def _parse_ts(raw: str) -> datetime:
+    clean = raw.strip()
+    if clean.endswith("Z") or clean.endswith("z"):
+        clean = clean[:-1] + "+00:00"
+    dt = datetime.fromisoformat(clean)
+    return _now_utc(dt)
+
+
+def _is_expired(expires_at: str, now_dt: datetime) -> bool:
+    clean = expires_at.strip()
+    if not clean:
+        return False
+    try:
+        return _parse_ts(clean) <= now_dt
+    except ValueError:
+        return False
 
 
 class DaemonStore:
@@ -159,14 +179,29 @@ class DaemonStore:
                     );
                     """
             )
-            # Backfill timezone column for any pre-existing v1 daemon.db
-            cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(cron_jobs);").fetchall()}
-            if "timezone" not in cols:
-                conn.execute("ALTER TABLE cron_jobs ADD COLUMN timezone TEXT NOT NULL DEFAULT 'local';")
-            conn.execute(
-                "INSERT OR REPLACE INTO daemon_meta(key, value) VALUES ('schema_version', ?);",
-                (str(DAEMON_SCHEMA_VERSION),),
-            )
+            row = conn.execute(
+                "SELECT value FROM daemon_meta WHERE key = 'schema_version';"
+            ).fetchone()
+            current_version = int(row["value"]) if row is not None and str(row["value"]).isdigit() else 0
+
+            # Migration v1 -> v2: add cron_jobs.timezone column (idempotent check for pre-existing v1 DBs)
+            if current_version < 2:
+                cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(cron_jobs);").fetchall()}
+                if "timezone" not in cols:
+                    conn.execute("ALTER TABLE cron_jobs ADD COLUMN timezone TEXT NOT NULL DEFAULT 'local';")
+
+            if current_version < DAEMON_SCHEMA_VERSION:
+                conn.execute(
+                    "INSERT OR REPLACE INTO daemon_meta(key, value) VALUES ('schema_version', ?);",
+                    (str(DAEMON_SCHEMA_VERSION),),
+                )
+
+    def schema_version(self) -> int:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT value FROM daemon_meta WHERE key = 'schema_version';"
+            ).fetchone()
+            return int(row["value"]) if row is not None and str(row["value"]).isdigit() else 0
 
     # --- Key-Value Daemon State (router_session_id, router_paused, ingestor cursors) ---
 
@@ -564,6 +599,11 @@ class DaemonStore:
         expires_at: str = "",
         now: datetime | None = None,
     ) -> tuple[ApprovalRecord, bool]:
+        clean_kind = kind.strip()
+        clean_payload = dict(payload or {})
+        if clean_kind == "task_resume" and "extra_attempts" in clean_payload:
+            clean_payload["extra_attempts"] = validate_extra_attempts(clean_payload["extra_attempts"])
+        normalized_expires = _fmt_ts(_parse_ts(expires_at)) if expires_at.strip() else ""
         now_iso = _fmt_ts(_now_utc(now))
         aid = f"apr_{uuid4().hex[:12]}"
         with self._connect() as conn:
@@ -572,7 +612,7 @@ class DaemonStore:
                 if source_event_id:
                     existing = conn.execute(
                         "SELECT * FROM pending_approvals WHERE source_event_id = ? AND kind = ?;",
-                        (source_event_id, kind),
+                        (source_event_id, clean_kind),
                     ).fetchone()
                     if existing is not None:
                         conn.execute("COMMIT;")
@@ -589,15 +629,15 @@ class DaemonStore:
                     """,
                     (
                         aid,
-                        kind.strip(),
+                        clean_kind,
                         source_event_id.strip(),
                         session_id.strip(),
                         title.strip()[:200],
                         summary.strip()[:4000],
-                        json.dumps(payload or {}, ensure_ascii=False, sort_keys=True),
+                        json.dumps(clean_payload, ensure_ascii=False, sort_keys=True),
                         json.dumps(list(artifact_ids), ensure_ascii=False),
                         ApprovalStatus.PENDING.value,
-                        expires_at,
+                        normalized_expires,
                         now_iso,
                         now_iso,
                     ),
@@ -634,6 +674,32 @@ class DaemonStore:
                 ).fetchall()
             return [self._row_to_approval(r) for r in rows]
 
+    def expire_stale_approvals(self, *, now: datetime | None = None) -> int:
+        """Transition all pending approvals whose expires_at <= now to `expired`."""
+        now_dt = _now_utc(now)
+        now_iso = _fmt_ts(now_dt)
+        expired_count = 0
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE;")
+            try:
+                rows = conn.execute(
+                    "SELECT id, expires_at FROM pending_approvals WHERE status = ? AND expires_at != '';",
+                    (ApprovalStatus.PENDING.value,),
+                ).fetchall()
+                for row in rows:
+                    if _is_expired(str(row["expires_at"]), now_dt):
+                        assert_approval_transition(ApprovalStatus.PENDING, ApprovalStatus.EXPIRED)
+                        conn.execute(
+                            "UPDATE pending_approvals SET status = ?, updated_at = ? WHERE id = ?;",
+                            (ApprovalStatus.EXPIRED.value, now_iso, str(row["id"])),
+                        )
+                        expired_count += 1
+                conn.execute("COMMIT;")
+                return expired_count
+            except Exception:
+                conn.execute("ROLLBACK;")
+                raise
+
     def decide_approval(
         self,
         approval_id: str,
@@ -642,8 +708,10 @@ class DaemonStore:
         note: str = "",
         now: datetime | None = None,
     ) -> ApprovalRecord:
-        now_iso = _fmt_ts(_now_utc(now))
+        now_dt = _now_utc(now)
+        now_iso = _fmt_ts(now_dt)
         target = ApprovalStatus.APPROVED if approve else ApprovalStatus.REJECTED
+        expired_at = ""
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE;")
             try:
@@ -651,22 +719,34 @@ class DaemonStore:
                 if row is None:
                     raise KeyError(f"Approval not found: {approval_id}")
                 current = ApprovalStatus(str(row["status"]))
-                assert_approval_transition(current, target)
-                conn.execute(
-                    """
-                    UPDATE pending_approvals
-                    SET status = ?, decision_note = ?, decided_at = ?, updated_at = ?
-                    WHERE id = ?;
-                    """,
-                    (target.value, note.strip()[:1000], now_iso, now_iso, approval_id),
-                )
-                updated = conn.execute("SELECT * FROM pending_approvals WHERE id = ?;", (approval_id,)).fetchone()
-                conn.execute("COMMIT;")
-                assert updated is not None
-                return self._row_to_approval(updated)
+                if current == ApprovalStatus.PENDING and _is_expired(str(row["expires_at"]), now_dt):
+                    assert_approval_transition(ApprovalStatus.PENDING, ApprovalStatus.EXPIRED)
+                    conn.execute(
+                        "UPDATE pending_approvals SET status = ?, updated_at = ? WHERE id = ?;",
+                        (ApprovalStatus.EXPIRED.value, now_iso, approval_id),
+                    )
+                    conn.execute("COMMIT;")
+                    expired_at = str(row["expires_at"])
+                else:
+                    assert_approval_transition(current, target)
+                    conn.execute(
+                        """
+                        UPDATE pending_approvals
+                        SET status = ?, decision_note = ?, decided_at = ?, updated_at = ?
+                        WHERE id = ?;
+                        """,
+                        (target.value, note.strip()[:1000], now_iso, now_iso, approval_id),
+                    )
+                    updated = conn.execute("SELECT * FROM pending_approvals WHERE id = ?;", (approval_id,)).fetchone()
+                    conn.execute("COMMIT;")
+                    assert updated is not None
+                    return self._row_to_approval(updated)
             except Exception:
                 conn.execute("ROLLBACK;")
                 raise
+        raise IllegalApprovalTransitionError(
+            f"Approval {approval_id} expired at {expired_at}; cannot transition to {target.value}"
+        )
 
     def claim_approval_for_execution(
         self,
@@ -1003,7 +1083,8 @@ class DaemonStore:
 
     # --- Diagnostics / Summary ---
 
-    def summary_counts(self) -> dict[str, Any]:
+    def summary_counts(self, *, now: datetime | None = None) -> dict[str, Any]:
+        now_dt = _now_utc(now)
         with self._connect() as conn:
             pending_events = int(
                 conn.execute(
@@ -1016,11 +1097,10 @@ class DaemonStore:
             unread_notifications = int(
                 conn.execute("SELECT COUNT(*) FROM notifications WHERE read_at = '';").fetchone()[0]
             )
-            pending_approvals = int(
-                conn.execute(
-                    "SELECT COUNT(*) FROM pending_approvals WHERE status = 'pending';"
-                ).fetchone()[0]
-            )
+            pending_rows = conn.execute(
+                "SELECT expires_at FROM pending_approvals WHERE status = 'pending';"
+            ).fetchall()
+            pending_approvals = sum(1 for r in pending_rows if not _is_expired(str(r["expires_at"]), now_dt))
             approved_waiting = int(
                 conn.execute(
                     "SELECT COUNT(*) FROM pending_approvals WHERE status = 'approved';"

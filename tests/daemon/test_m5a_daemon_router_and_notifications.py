@@ -897,3 +897,153 @@ async def test_pr24_second_round_fixes_cron_security_isolation_trust_env_and_ret
     assert retry_store.get_event(ev_r.id).status == EventStatus.DONE  # type: ignore[union-attr]
 
 
+@pytest.mark.asyncio
+async def test_approval_expiry_extra_attempts_validation_and_schema_v2_migration(tmp_path: Path) -> None:
+    import sqlite3
+    from pydantic import ValidationError
+    from personal_agent.daemon.models import ApprovalRecord, IllegalApprovalTransitionError
+    from personal_agent.orchestrator.tools import create_orchestrator_tools
+
+    # 1. Approval expires_at enforcement (normalization, summary_counts, decide_approval, expire_stale_approvals, run_once)
+    store = DaemonStore(tmp_path / "expiry.db")
+    assert store.schema_version() == 2
+
+    t0 = datetime(2026, 11, 26, 10, 0, 0, tzinfo=UTC)
+    with pytest.raises(ValueError):
+        store.create_approval(kind="mail_send", title="Bad expiry", expires_at="not-a-timestamp", now=t0)
+
+    # Accepts non-UTC ISO offset and normalizes to UTC
+    apr_expire_on_decide, _ = store.create_approval(
+        kind="mail_send",
+        title="Send draft A",
+        expires_at="2026-11-26T18:30:00+08:00",  # == 10:30:00+00:00
+        now=t0,
+    )
+    assert apr_expire_on_decide.expires_at == "2026-11-26T10:30:00+00:00"
+
+    apr_expire_by_sweep, _ = store.create_approval(
+        kind="mail_send",
+        title="Send draft B",
+        expires_at="2026-11-26T10:15:00Z",
+        now=t0,
+    )
+    apr_still_valid, _ = store.create_approval(
+        kind="mail_send",
+        title="Send draft C",
+        expires_at="2026-11-26T12:00:00+00:00",
+        now=t0,
+    )
+
+    assert store.summary_counts(now=t0 + timedelta(minutes=5))["pending_approvals"] == 3
+    # At 10:20, draft B is already expired so summary_counts excludes it even before sweep
+    assert store.summary_counts(now=t0 + timedelta(minutes=20))["pending_approvals"] == 2
+
+    swept = store.expire_stale_approvals(now=t0 + timedelta(minutes=20))
+    assert swept == 1
+    assert store.get_approval(apr_expire_by_sweep.id).status == ApprovalStatus.EXPIRED  # type: ignore[union-attr]
+    assert store.get_approval(apr_expire_on_decide.id).status == ApprovalStatus.PENDING  # type: ignore[union-attr]
+
+    # At 10:35, deciding on draft A must mark it EXPIRED in DB and reject approval
+    with pytest.raises(IllegalApprovalTransitionError, match="expired"):
+        store.decide_approval(apr_expire_on_decide.id, approve=True, now=t0 + timedelta(minutes=35))
+    assert store.get_approval(apr_expire_on_decide.id).status == ApprovalStatus.EXPIRED  # type: ignore[union-attr]
+
+    # Draft C is still valid at 10:35 and can be approved
+    approved_c = store.decide_approval(apr_still_valid.id, approve=True, now=t0 + timedelta(minutes=35))
+    assert approved_c.status == ApprovalStatus.APPROVED
+
+    # PersonalAgentDaemon.run_once() proactively sweeps already-expired approvals
+    past_apr, _ = store.create_approval(
+        kind="mail_send",
+        title="Already expired",
+        expires_at="2020-01-01T00:00:00+00:00",
+    )
+    runner = PersonalAgentDaemon(paths=AgentPaths(home=tmp_path / "run_once_home"), store=store, notifiers=[])
+    await runner.run_once()
+    assert store.get_approval(past_apr.id).status == ApprovalStatus.EXPIRED  # type: ignore[union-attr]
+
+    # 2. extra_attempts (1..5) validated consistently across InboundEventSpec, DaemonStore, Executor, and resume_task tool
+    for bad in (0, 6, -1, True, "2"):
+        with pytest.raises(ValidationError):
+            InboundEventSpec(
+                source="system",
+                event_type="orchestrator.needs_human",
+                dedupe_key=f"bad-ea-{bad!r}",
+                title="Bad extra attempts",
+                approval_kind="task_resume",
+                approval_payload={"task_id": "tsk_1", "extra_attempts": bad},
+            )
+        with pytest.raises(ValueError, match="extra_attempts"):
+            store.create_approval(
+                kind="task_resume",
+                title="Bad extra attempts",
+                payload={"task_id": "tsk_1", "extra_attempts": bad},
+            )
+
+    orch_store = OrchestratorStore(tmp_path / "orch_validate.db")
+    executor = TaskResumeApprovalExecutor(orch_store)
+    for bad in (0, 6, True):
+        crafted = ApprovalRecord(
+            id="apr_crafted",
+            kind="task_resume",
+            title="Crafted",
+            summary="",
+            payload={"task_id": "tsk_1", "extra_attempts": bad},
+            status=ApprovalStatus.EXECUTING,
+            created_at="2026-11-26T10:00:00+00:00",
+            updated_at="2026-11-26T10:00:00+00:00",
+        )
+        with pytest.raises(ValueError, match="extra_attempts"):
+            await executor.execute(crafted)
+
+    # resume_task tool validates extra_attempts BEFORE triggering permission_gate
+    gate_called = False
+
+    class _TrackingGate:
+        async def authorize(self, *_args: Any, **_kwargs: Any) -> None:
+            nonlocal gate_called
+            gate_called = True
+
+    tools = {t.name: t for t in create_orchestrator_tools(orch_store, repo_root=tmp_path, permission_gate=_TrackingGate())}
+    resume_tool = tools["resume_task"]
+    for bad in (0, 6, -1):
+        with pytest.raises(ValueError, match="extra_attempts"):
+            await resume_tool.execute({"task_id": "tsk_1", "extra_attempts": bad}, None)
+    assert not gate_called
+
+    # 3. Legacy v1 daemon.db (without cron_jobs.timezone) cleanly migrates to schema_version == 2
+    legacy_db = tmp_path / "legacy_v1.db"
+    conn = sqlite3.connect(str(legacy_db))
+    conn.executescript(
+        """
+        CREATE TABLE daemon_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        INSERT INTO daemon_meta(key, value) VALUES ('schema_version', '1');
+        CREATE TABLE cron_jobs (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL UNIQUE,
+            cron_expr TEXT NOT NULL,
+            event_type TEXT NOT NULL,
+            title TEXT NOT NULL,
+            payload_json TEXT NOT NULL DEFAULT '{}',
+            priority TEXT NOT NULL DEFAULT 'normal',
+            enabled INTEGER NOT NULL DEFAULT 1,
+            last_run_at TEXT NOT NULL DEFAULT '',
+            next_run_at TEXT NOT NULL DEFAULT '',
+            updated_at TEXT NOT NULL
+        );
+        INSERT INTO cron_jobs(id, name, cron_expr, event_type, title, updated_at)
+        VALUES ('crn_legacy', 'legacy_daily', '0 9 * * *', 'digest.daily', 'Legacy Daily', '2026-11-26T00:00:00+00:00');
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    migrated = DaemonStore(legacy_db)
+    assert migrated.schema_version() == 2
+    jobs = migrated.list_cron_jobs()
+    assert len(jobs) == 1
+    assert jobs[0].name == "legacy_daily"
+    assert jobs[0].timezone == "local"
+
+
+

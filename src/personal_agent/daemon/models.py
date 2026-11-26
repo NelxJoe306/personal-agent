@@ -6,7 +6,23 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+MIN_EXTRA_ATTEMPTS = 1
+MAX_EXTRA_ATTEMPTS = 5
+
+
+def validate_extra_attempts(value: Any) -> int:
+    """Validate task_resume extra_attempts is an integer in [1, 5] (rejecting bool/out-of-range)."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(
+            f"extra_attempts must be an integer between {MIN_EXTRA_ATTEMPTS} and {MAX_EXTRA_ATTEMPTS}"
+        )
+    if value < MIN_EXTRA_ATTEMPTS or value > MAX_EXTRA_ATTEMPTS:
+        raise ValueError(
+            f"extra_attempts must be between {MIN_EXTRA_ATTEMPTS} and {MAX_EXTRA_ATTEMPTS} (got {value})"
+        )
+    return value
 
 
 class DaemonError(Exception):
@@ -138,6 +154,12 @@ class InboundEventSpec(BaseModel):
     @classmethod
     def _check_artifacts(cls, values: tuple[str, ...]) -> tuple[str, ...]:
         return _validate_artifact_ids(values)
+
+    @model_validator(mode="after")
+    def _check_approval_payload(self) -> InboundEventSpec:
+        if self.approval_kind.strip() == "task_resume" and "extra_attempts" in self.approval_payload:
+            validate_extra_attempts(self.approval_payload["extra_attempts"])
+        return self
 
 
 class EventRecord(BaseModel):
