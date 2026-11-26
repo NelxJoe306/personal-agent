@@ -8,6 +8,7 @@ from typing import Protocol
 
 from pi_python import Agent, RunLimits, ScriptedProvider, ToolInvocation, tool
 
+from ..permissions import _is_hard_denied_shell
 from ..sandbox import ShellRunner
 from ..tools import scrub_subprocess_env
 from .models import (
@@ -49,14 +50,19 @@ async def _run_check_command(
     timeout_seconds: int,
     shell_runner: ShellRunner | None = None,
 ) -> tuple[int | None, str]:
+    denied_reason = _is_hard_denied_shell(command)
+    if denied_reason is not None:
+        raise PermissionError(f"Acceptance check command denied ({denied_reason}): {command}")
     if shell_runner is not None:
         res = await shell_runner.run(command, workspace=cwd, timeout_seconds=max(1, timeout_seconds))
         return (None if res.timed_out else res.exit_code), res.output[:MAX_CHECK_OUTPUT_CHARS]
 
+    env = scrub_subprocess_env()
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
     proc = await asyncio.create_subprocess_shell(
         command,
         cwd=str(cwd),
-        env=scrub_subprocess_env(),
+        env=env,
         stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.STDOUT,
@@ -248,6 +254,20 @@ class PatchDeliverer:
     ) -> tuple[DeliveryReceipt | None, str]:
         mgr = WorktreeManager(Path(task.spec.repo_path), worktrees_root=handle.path.parent)
         base_ref = run.base_commit or handle.base_commit or task.spec.base_ref
+
+        # Re-hash worktree right before exporting patch to ensure checks did not mutate/pollute artifacts.
+        rechecked = await mgr.inspect_artifacts(
+            handle.path,
+            started_at_epoch=0.0,
+            base_ref=base_ref,
+            exit_code=0,
+        )
+        if rechecked.artifacts_hash != verdict.artifacts_hash:
+            return None, (
+                f"Worktree modified after verification (expected hash {verdict.artifacts_hash}, "
+                f"got {rechecked.artifacts_hash}); refusing to export unverified patch."
+            )
+
         self.deliveries_dir.mkdir(parents=True, exist_ok=True)
         dest_patch = self.deliveries_dir / f"{task.id}-attempt{run.attempt}.patch"
         exported = await mgr.export_patch(handle.path, dest_patch, base_ref=base_ref)

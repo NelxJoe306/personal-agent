@@ -74,6 +74,9 @@ def build_coding_worker_prompt(task: TaskRecord, handle: WorktreeHandle) -> str:
                 snippet = v.strip()[:1200]
                 lines.append(f"  - [{k}]: {snippet}")
 
+    if task.resume_note:
+        lines.extend(["", "## Human Guidance", task.resume_note])
+
     lines.extend(
         [
             "",

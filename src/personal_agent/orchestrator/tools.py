@@ -8,7 +8,7 @@ from typing import Any
 
 from pi_python import tool
 
-from ..permissions import PermissionGate
+from ..permissions import PermissionGate, _is_hard_denied_shell
 from .models import (
     AcceptanceCheck,
     AcceptanceCriteria,
@@ -88,12 +88,6 @@ def create_orchestrator_tools(
         Only use when the task is multi-step/long-running, parallelizable, or requires worktree isolation + independent verification.
         Requires at least one deterministic check (`[{"name": "pytest", "command": "pytest -q"}]`) or `required_artifacts`.
         """
-        if permission_gate is not None:
-            await permission_gate.authorize(
-                "dispatch_coding_task",
-                "orchestrator-write",
-                {"title": title, "scope_paths": list(scope_paths or [])},
-            )
         parsed_checks = tuple(
             AcceptanceCheck(
                 name=str(c.get("name", "")),
@@ -102,6 +96,12 @@ def create_orchestrator_tools(
             )
             for c in (checks or [])
         )
+        for chk in parsed_checks:
+            denied_reason = _is_hard_denied_shell(chk.command)
+            if denied_reason is not None:
+                raise PermissionError(
+                    f"Acceptance check '{chk.name}' denied ({denied_reason}): {chk.command}"
+                )
         spec = TaskSpec(
             title=title,
             goal=goal,
@@ -115,20 +115,40 @@ def create_orchestrator_tools(
             checks=parsed_checks,
             required_artifacts=tuple(required_artifacts or ()),
         )
-        task = await asyncio.to_thread(store.create_task, spec, acceptance, auto_plan_done=True)
+        if permission_gate is not None:
+            await permission_gate.authorize(
+                "dispatch_coding_task",
+                "orchestrator-write",
+                {
+                    "title": spec.title,
+                    "scope_paths": list(spec.scope_paths),
+                    "checks": [f"{c.name}: {c.command}" for c in acceptance.checks],
+                },
+            )
+
+        def _create_and_summarize() -> tuple[str, dict[str, Any]]:
+            created = store.create_task(spec, acceptance, auto_plan_done=True)
+            return created.id, _summarize_task(created, store=store)
+
+        task_id, summary = await asyncio.to_thread(_create_and_summarize)
         if on_task_ready is not None:
-            on_task_ready(task.id)
-        return json.dumps(_summarize_task(task, store=store), ensure_ascii=False, indent=2)
+            on_task_ready(task_id)
+        return json.dumps(summary, ensure_ascii=False, indent=2)
 
     @tool
     async def get_task_status(task_id: str) -> str:
         """Get compact structured status, verdict, and delivery receipt for a dispatched background task."""
         if permission_gate is not None:
             await permission_gate.authorize("get_task_status", "read-only", {"task_id": task_id})
-        task = await asyncio.to_thread(store.get_task, task_id.strip())
-        if task is None:
+
+        def _fetch() -> dict[str, Any] | None:
+            task = store.get_task(task_id.strip())
+            return _summarize_task(task, store=store) if task is not None else None
+
+        summary = await asyncio.to_thread(_fetch)
+        if summary is None:
             raise KeyError(f"Background task not found: {task_id}")
-        return json.dumps(_summarize_task(task, store=store), ensure_ascii=False, indent=2)
+        return json.dumps(summary, ensure_ascii=False, indent=2)
 
     @tool
     async def list_tasks(status: str = "", limit: int = 10) -> str:
@@ -136,12 +156,14 @@ def create_orchestrator_tools(
         if permission_gate is not None:
             await permission_gate.authorize("list_tasks", "read-only", {"status": status})
         filter_status = TaskStatus(status.strip()) if status.strip() else None
-        tasks = await asyncio.to_thread(
-            store.list_tasks, status=filter_status, limit=max(1, min(limit, 50))
-        )
-        if not tasks:
+
+        def _fetch_all() -> list[dict[str, Any]]:
+            tasks = store.list_tasks(status=filter_status, limit=max(1, min(limit, 50)))
+            return [_summarize_task(t, store=store) for t in tasks]
+
+        rows = await asyncio.to_thread(_fetch_all)
+        if not rows:
             return "No background tasks found."
-        rows = [_summarize_task(t, store=store) for t in tasks]
         return json.dumps(rows, ensure_ascii=False, indent=2)
 
     @tool
@@ -151,17 +173,21 @@ def create_orchestrator_tools(
             await permission_gate.authorize(
                 "resume_task",
                 "orchestrator-write",
-                {"task_id": task_id, "extra_attempts": extra_attempts},
+                {"task_id": task_id, "extra_attempts": extra_attempts, "guidance": guidance[:120]},
             )
-        task = await asyncio.to_thread(
-            store.resume_task,
-            task_id.strip(),
-            note=guidance,
-            extra_attempts=extra_attempts,
-        )
+
+        def _resume_and_summarize() -> tuple[str, dict[str, Any]]:
+            resumed = store.resume_task(
+                task_id.strip(),
+                note=guidance,
+                extra_attempts=extra_attempts,
+            )
+            return resumed.id, _summarize_task(resumed, store=store)
+
+        resumed_id, summary = await asyncio.to_thread(_resume_and_summarize)
         if on_task_ready is not None:
-            on_task_ready(task.id)
-        return json.dumps(_summarize_task(task, store=store), ensure_ascii=False, indent=2)
+            on_task_ready(resumed_id)
+        return json.dumps(summary, ensure_ascii=False, indent=2)
 
     setattr(dispatch_coding_task, "permission_tier", "orchestrator-write")
     setattr(get_task_status, "permission_tier", "read-only")

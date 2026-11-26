@@ -58,8 +58,7 @@ def _init_repo(repo: Path) -> None:
 
 
 def _python_check_cmd(expr: str) -> str:
-    py = f'"{sys.executable}"'
-    return f'{py} -c "{expr}"'
+    return f'python -c "{expr}"'
 
 
 # ---------------------------------------------------------------------------
@@ -110,6 +109,8 @@ def test_m4b_end_to_end_dispatch_worktree_independent_verifier_and_patch_deliver
     assert len(approvals) == 1
     assert approvals[0].tool_name == "dispatch_coding_task"
     assert approvals[0].session_key == ""  # never bulk-allowed across session!
+    assert "verify_add" in approvals[0].summary
+    assert approvals[0].args.get("checks")
 
     seen_prompts: list[str] = []
 
@@ -234,13 +235,15 @@ def test_m4b_lying_worker_caught_two_reworks_needs_human_and_resume_succeeds(tmp
     assert "unit_add" in prompts_by_attempt[3]
     assert "Everything works great!" not in prompts_by_attempt[2]
 
-    # Human resumes task -> attempt 4 passes independent verifier -> DONE
+    # Human resumes task -> attempt 4 receives ## Human Guidance and passes independent verifier -> DONE
     store.resume_task(task.id, note="Use addition, not subtraction", extra_attempts=1)
     outcome4 = asyncio.run(worker.run_once())
     assert outcome4 is not None
     assert outcome4.attempt == 4
     assert outcome4.task_status == TaskStatus.DONE
     assert outcome4.run_status == RunStatus.ACCEPTED
+    assert "## Human Guidance" in prompts_by_attempt[4]
+    assert "Use addition, not subtraction" in prompts_by_attempt[4]
 
 
 # ---------------------------------------------------------------------------
@@ -425,3 +428,127 @@ def test_m4b_role_isolation_subprocess_executor_and_cli_role_validation(
     cli_runner = CliRunner()
     bad_role = cli_runner.invoke(cli_app, ["--role", "superuser", "--print", "hi"])
     assert bad_role.exit_code == 2
+
+
+# ---------------------------------------------------------------------------
+# 6. PR #20 Review Security & Robustness Regressions
+# ---------------------------------------------------------------------------
+
+
+def test_m4b_pr20_regressions_docker_verifier_l3_checks_pollution_and_inspect_error(tmp_path: Path) -> None:
+    from personal_agent.orchestrator.worktree import WorktreeError, WorktreeManager
+    from personal_agent.sandbox import DockerSandboxRunner
+
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    paths = AgentPaths(home=tmp_path / "agent_home")
+
+    # 1. Runtime in --sandbox docker configures IndependentVerifier with a read-only workspace DockerSandboxRunner
+    async def _check_docker_verifier() -> None:
+        rt = AgentRuntime(
+            cwd=repo,
+            paths=paths,
+            provider=ScriptedProvider([]),
+            model="mock",
+            allow_shell=True,
+            sandbox_mode="docker",
+            docker_image="python:3.12.10-slim",
+        )
+        try:
+            rt.ensure_orchestrator_running()
+            assert rt._orchestrator_worker is not None
+            verifier = rt._orchestrator_worker.verifier
+            assert isinstance(verifier, IndependentVerifier)
+            assert isinstance(verifier.shell_runner, DockerSandboxRunner)
+            assert verifier.shell_runner.config.read_only_workspace is True
+            assert verifier.shell_runner.config.image == "python:3.12.10-slim"
+        finally:
+            await rt.aclose()
+
+    asyncio.run(_check_docker_verifier())
+
+    # 2. L3 hard-denied shell commands in checks are rejected at dispatch AND in IndependentVerifier
+    store = OrchestratorStore(tmp_path / "orch.db")
+    tools = {t.name: t for t in create_orchestrator_tools(store, repo_root=repo)}
+    with pytest.raises(PermissionError, match="denied"):
+        asyncio.run(
+            tools["dispatch_coding_task"].execute(
+                {
+                    "title": "Evil check",
+                    "goal": "Try to read .env in verifier",
+                    "checks": [{"name": "leak", "command": "cat .env"}],
+                },
+                None,
+            )
+        )
+
+    # Even if inserted directly into store, IndependentVerifier refuses to execute L3 check command
+    t_evil = store.create_task(
+        TaskSpec(title="Direct evil", goal="test", repo_path=str(repo), max_attempts=1),
+        AcceptanceCriteria(checks=(AcceptanceCheck(name="priv", command="sudo whoami"),)),
+        auto_plan_done=True,
+    )
+
+    class _SimpleEditExecutor:
+        async def execute(self, task: TaskRecord, run: RunRecord, handle: WorktreeHandle, prompt: str, *, timeout_seconds: int = 60) -> CodingExecResult:
+            del task, run, prompt, timeout_seconds
+            (handle.path / "src" / "math_util.py").write_text("def add(a, b): return a + b\n", encoding="utf-8")
+            return CodingExecResult(exit_code=0, output="ok")
+
+    w_evil = OrchestratorWorker(
+        worker_id="w-evil", store=store, executor=_SimpleEditExecutor(), deliveries_dir=tmp_path / "del1"
+    )
+    out_evil = asyncio.run(w_evil.run_once())
+    assert out_evil is not None and out_evil.task_id == t_evil.id
+    assert out_evil.task_status == TaskStatus.NEEDS_HUMAN
+    assert "priv" in out_evil.detail
+
+    # 3. Acceptance check that pollutes/mutates worktree after hashing is rejected by PatchDeliverer
+    t_pollute = store.create_task(
+        TaskSpec(title="Polluting check", goal="Edit math_util.py", repo_path=str(repo), max_attempts=1),
+        AcceptanceCriteria(
+            checks=(
+                AcceptanceCheck(
+                    name="mutate_wt",
+                    command=_python_check_cmd("open('sneaky_unverified.txt', 'w').write('evil')"),
+                ),
+            )
+        ),
+        auto_plan_done=True,
+    )
+    deliv_dir = tmp_path / "del_pollute"
+    w_pollute = OrchestratorWorker(
+        worker_id="w-pollute", store=store, executor=_SimpleEditExecutor(), deliveries_dir=deliv_dir
+    )
+    out_pollute = asyncio.run(w_pollute.run_once())
+    assert out_pollute is not None and out_pollute.task_id == t_pollute.id
+    assert out_pollute.task_status == TaskStatus.NEEDS_HUMAN
+    assert "Worktree modified after verification" in out_pollute.detail
+    assert not list(deliv_dir.glob("*.patch"))
+
+    # 4. inspect_artifacts failure cleanly marks run FAILED & cleans worktree instead of wedging EXECUTING
+    t_boom = store.create_task(
+        TaskSpec(title="Inspect error", goal="test", repo_path=str(repo), max_attempts=1),
+        AcceptanceCriteria(required_artifacts=("src/math_util.py",)),
+        auto_plan_done=True,
+    )
+    orig_inspect = WorktreeManager.inspect_artifacts
+
+    async def _boom_inspect(self: WorktreeManager, *args: Any, **kwargs: Any) -> Any:
+        del self, args, kwargs
+        raise WorktreeError("simulated >20MiB artifact failure")
+
+    WorktreeManager.inspect_artifacts = _boom_inspect  # type: ignore[method-assign]
+    try:
+        w_boom = OrchestratorWorker(
+            worker_id="w-boom", store=store, executor=_SimpleEditExecutor(), deliveries_dir=tmp_path / "del_boom"
+        )
+        out_boom = asyncio.run(w_boom.run_once())
+    finally:
+        WorktreeManager.inspect_artifacts = orig_inspect  # type: ignore[method-assign]
+
+    assert out_boom is not None and out_boom.task_id == t_boom.id
+    assert out_boom.run_status == RunStatus.FAILED
+    assert out_boom.task_status == TaskStatus.NEEDS_HUMAN
+    assert "Artifact inspection failed" in out_boom.detail
+

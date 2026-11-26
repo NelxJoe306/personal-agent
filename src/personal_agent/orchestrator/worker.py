@@ -204,12 +204,28 @@ class OrchestratorWorker:
                 return RunOutcome(task.id, run.id, run.attempt, task.status, RunStatus.ABANDONED, str(lease_exc))
 
         # Hard rule: exit code 0 maps ONLY to artifact_ready -> verifying (NEVER directly to done!)
-        evidence = await mgr.inspect_artifacts(
-            handle.path,
-            started_at_epoch=started_epoch,
-            base_ref=handle.base_commit,
-            exit_code=0,
-        )
+        try:
+            evidence = await mgr.inspect_artifacts(
+                handle.path,
+                started_at_epoch=started_epoch,
+                base_ref=handle.base_commit,
+                exit_code=0,
+            )
+        except Exception as exc:
+            err_msg = f"Artifact inspection failed: {type(exc).__name__}: {exc}"
+            if self.cleanup_on_failure:
+                await mgr.cleanup_worktree(handle.path, branch=handle.branch, delete_branch=True)
+            try:
+                t_after, r_after = await asyncio.to_thread(
+                    self.store.mark_run_failed,
+                    run.id,
+                    self.worker_id,
+                    error=err_msg,
+                )
+                return RunOutcome(t_after.id, r_after.id, r_after.attempt, t_after.status, r_after.status, err_msg)
+            except LeaseLostError as lease_exc:
+                return RunOutcome(task.id, run.id, run.attempt, task.status, RunStatus.ABANDONED, str(lease_exc))
+
         try:
             task, run = await asyncio.to_thread(
                 self.store.mark_run_artifact_ready,

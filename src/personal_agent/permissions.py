@@ -464,7 +464,12 @@ def _extract_subject(tool_name: str, args: dict[str, Any]) -> str:
     if name == "web_search":
         return str(args.get("query", "")).strip()
     if name == "dispatch_coding_task":
-        return str(args.get("title", "")).strip()
+        title = str(args.get("title", "")).strip()
+        checks = args.get("checks")
+        if isinstance(checks, list) and checks:
+            chk_str = "; ".join(str(c) for c in checks[:4])
+            return f"{title} | checks: {chk_str}"
+        return title
     if name in {"get_task_status", "resume_task"}:
         return str(args.get("task_id", "")).strip()
     return json.dumps(args, ensure_ascii=False, sort_keys=True)

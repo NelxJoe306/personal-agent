@@ -45,6 +45,7 @@ from .extensions import (
 )
 from .harness import ContextHarness, RecallHit
 from .orchestrator import (
+    IndependentVerifier,
     OrchestratorStore,
     OrchestratorWorker,
     SubprocessCodingExecutor,
@@ -634,6 +635,16 @@ class AgentRuntime:
         except RuntimeError:
             return
         if self._orchestrator_worker is None:
+            verifier_runner: ShellRunner | None = self.shell_runner
+            if self.sandbox_mode == "docker" and isinstance(self.shell_runner, DockerSandboxRunner):
+                # Run independent verifier checks in a read-only workspace Docker container so untrusted code never escapes to host.
+                verifier_runner = DockerSandboxRunner(
+                    DockerSandboxConfig(
+                        image=self._docker_image or DEFAULT_DOCKER_IMAGE,
+                        read_only_workspace=True,
+                    ),
+                    private_dir=self.paths.home,
+                )
             self._orchestrator_worker = OrchestratorWorker(
                 worker_id=f"local-{uuid4().hex[:8]}",
                 store=self.orchestrator_store,
@@ -642,6 +653,7 @@ class AgentRuntime:
                     sandbox_mode=self.sandbox_mode,
                     docker_image=self._docker_image,
                 ),
+                verifier=IndependentVerifier(shell_runner=verifier_runner),
             )
         self._orchestrator_stop = asyncio.Event()
         self._orchestrator_task = loop.create_task(
