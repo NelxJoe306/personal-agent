@@ -48,6 +48,8 @@ from .orchestrator import (
     IndependentVerifier,
     OrchestratorStore,
     OrchestratorWorker,
+    SubagentEvent,
+    SubagentEventCallback,
     SubprocessCodingExecutor,
     create_orchestrator_tools,
 )
@@ -252,6 +254,7 @@ class AgentRuntime:
         )
         self.current_plan: list[PlanItem] = []
         self._plan_listeners: list[Callable[[list[PlanItem]], Any]] = []
+        self._subagent_listeners: list[SubagentEventCallback] = []
         self.extensions = ExtensionRegistry()
         self.extensions.register(self.harness)
         self.skills_ext = SkillsPromptsExtension(
@@ -654,7 +657,10 @@ class AgentRuntime:
                     docker_image=self._docker_image,
                 ),
                 verifier=IndependentVerifier(shell_runner=verifier_runner),
+                on_subagent_event=self._emit_subagent_event,
             )
+        elif self._orchestrator_worker.on_subagent_event is None:
+            self._orchestrator_worker.on_subagent_event = self._emit_subagent_event
         self._orchestrator_stop = asyncio.Event()
         self._orchestrator_task = loop.create_task(
             self._orchestrator_worker.run_forever(self._orchestrator_stop)
@@ -764,6 +770,17 @@ class AgentRuntime:
         self._listeners.append(listener)
         if self._agent is not None:
             self._unsubscribes.append(self._agent.subscribe(listener))
+
+    def subscribe_subagent(self, listener: SubagentEventCallback) -> Callable[[], None]:
+        self._subagent_listeners.append(listener)
+        return lambda: self._subagent_listeners.remove(listener) if listener in self._subagent_listeners else None
+
+    def _emit_subagent_event(self, event: SubagentEvent) -> None:
+        for listener in list(self._subagent_listeners):
+            try:
+                listener(event)
+            except Exception:
+                logger.debug("Subagent listener error ignored", exc_info=True)
 
     def _current_messages(self) -> list[Message]:
         if self._agent is not None:

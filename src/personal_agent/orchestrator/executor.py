@@ -4,9 +4,10 @@ import asyncio
 import json
 import os
 import sys
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
 
 from ..sandbox import SandboxMode
 from ..tools import MAX_BASH_CHARS, scrub_subprocess_env
@@ -14,6 +15,8 @@ from .models import RunRecord, TaskRecord
 from .worktree import WorktreeHandle
 
 DEFAULT_EXEC_TIMEOUT_SECONDS = 300
+EVENT_LINE_PREFIX = "__PA_EVENT__:"
+RawSubagentEventSink = Callable[[dict[str, Any]], Any]
 
 
 @dataclass(frozen=True, slots=True)
@@ -115,7 +118,7 @@ class SubprocessCodingExecutor:
         self.docker_image = docker_image
         self.python_executable = python_executable or sys.executable
 
-    def build_command(self, handle: WorktreeHandle) -> list[str]:
+    def build_command(self, handle: WorktreeHandle, *, emit_events: bool = True) -> list[str]:
         argv = [
             self.python_executable,
             "-m",
@@ -130,6 +133,8 @@ class SubprocessCodingExecutor:
             "--sandbox",
             self.sandbox_mode,
         ]
+        if emit_events:
+            argv.append("--emit-events")
         if self.sandbox_mode == "docker" and self.docker_image:
             argv.extend(["--docker-image", self.docker_image])
         return argv
@@ -142,36 +147,84 @@ class SubprocessCodingExecutor:
         prompt: str,
         *,
         timeout_seconds: int = DEFAULT_EXEC_TIMEOUT_SECONDS,
+        on_event: RawSubagentEventSink | None = None,
     ) -> CodingExecResult:
         del task, run
-        argv = self.build_command(handle)
+        argv = self.build_command(handle, emit_events=on_event is not None)
         proc = await asyncio.create_subprocess_exec(
             *argv,
             cwd=str(handle.path),
             env=_worker_subprocess_env(agent_home=self.agent_home),
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.STDOUT,
+            stderr=asyncio.subprocess.PIPE,
         )
+
+        stdout_chunks: list[bytes] = []
+        stderr_plain: list[str] = []
+
+        async def _feed_stdin() -> None:
+            if proc.stdin is None:
+                return
+            try:
+                proc.stdin.write(prompt.encode("utf-8"))
+                await proc.stdin.drain()
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            finally:
+                try:
+                    proc.stdin.close()
+                except Exception:
+                    pass
+
+        async def _drain_stdout() -> None:
+            if proc.stdout is None:
+                return
+            while True:
+                chunk = await proc.stdout.read(16_384)
+                if not chunk:
+                    break
+                stdout_chunks.append(chunk)
+
+        async def _drain_stderr() -> None:
+            if proc.stderr is None:
+                return
+            while True:
+                raw_line = await proc.stderr.readline()
+                if not raw_line:
+                    break
+                line = raw_line.decode("utf-8", errors="replace")
+                if line.startswith(EVENT_LINE_PREFIX):
+                    if on_event is not None:
+                        try:
+                            parsed = json.loads(line[len(EVENT_LINE_PREFIX) :].strip())
+                            if isinstance(parsed, dict):
+                                on_event(parsed)
+                        except Exception:
+                            pass
+                else:
+                    stderr_plain.append(line)
+
         try:
-            raw_out, _ = await asyncio.wait_for(
-                proc.communicate(prompt.encode("utf-8")),
-                timeout=max(5, timeout_seconds),
-            )
+            async with asyncio.timeout(max(5, timeout_seconds)):
+                await asyncio.gather(_feed_stdin(), _drain_stdout(), _drain_stderr())
+                await proc.wait()
         except (TimeoutError, asyncio.CancelledError) as exc:
             try:
                 proc.kill()
             except ProcessLookupError:
                 pass
             try:
-                await asyncio.wait_for(proc.communicate(), timeout=2.0)
+                await asyncio.wait_for(proc.wait(), timeout=2.0)
             except Exception:
                 pass
             if isinstance(exc, asyncio.CancelledError):
                 raise
             return CodingExecResult(exit_code=None, output="", timed_out=True)
 
-        text = raw_out.decode("utf-8", errors="replace").strip()
+        combined = b"".join(stdout_chunks).decode("utf-8", errors="replace").strip()
+        err_tail = "".join(stderr_plain).strip()
+        text = f"{combined}\n{err_tail}".strip() if err_tail else combined
         if len(text) > MAX_BASH_CHARS:
             text = "... [truncated]\n" + text[-MAX_BASH_CHARS:]
         return CodingExecResult(

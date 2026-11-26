@@ -1,13 +1,22 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from .executor import CodingExecutor, DEFAULT_EXEC_TIMEOUT_SECONDS, build_coding_worker_prompt
-from .models import LeaseLostError, RunStatus, TaskStatus
+from .models import (
+    LeaseLostError,
+    RunStatus,
+    SubagentEvent,
+    SubagentEventCallback,
+    SubagentEventKind,
+    TaskStatus,
+)
 from .store import DEFAULT_LEASE_SECONDS, OrchestratorStore
 from .verifier import ArtifactDeliverer, ArtifactVerifier, IndependentVerifier, PatchDeliverer
 from .worktree import WorktreeHandle, WorktreeManager
@@ -44,6 +53,7 @@ class OrchestratorWorker:
         poll_interval_seconds: float = 1.0,
         cleanup_on_failure: bool = True,
         cleanup_on_done: bool = True,
+        on_subagent_event: SubagentEventCallback | None = None,
     ) -> None:
         self.worker_id = worker_id
         self.store = store
@@ -61,6 +71,43 @@ class OrchestratorWorker:
         self.poll_interval_seconds = max(0.05, poll_interval_seconds)
         self.cleanup_on_failure = cleanup_on_failure
         self.cleanup_on_done = cleanup_on_done
+        self.on_subagent_event: SubagentEventCallback | None = on_subagent_event
+        self._subagent_seq: int = 0
+
+    def _next_subagent_index(self) -> int:
+        self._subagent_seq += 1
+        return self._subagent_seq
+
+    def _emit_subagent(
+        self,
+        *,
+        subagent_index: int,
+        task_id: str,
+        run_id: str,
+        attempt: int,
+        title: str,
+        kind: SubagentEventKind,
+        text: str = "",
+        status: str = "",
+    ) -> None:
+        cb = self.on_subagent_event
+        if cb is None:
+            return
+        try:
+            cb(
+                SubagentEvent(
+                    subagent_index=subagent_index,
+                    task_id=task_id,
+                    run_id=run_id,
+                    attempt=attempt,
+                    title=title,
+                    kind=kind,
+                    text=text,
+                    status=status,
+                )
+            )
+        except Exception:
+            logger.debug("Subagent event listener raised an error", exc_info=True)
 
     async def _heartbeat_loop(
         self,
@@ -97,10 +144,21 @@ class OrchestratorWorker:
         if claimed is None:
             return None
         task, run = claimed
+        subagent_index = self._next_subagent_index()
         repo_path = Path(task.spec.repo_path)
         mgr = WorktreeManager(repo_path, worktrees_root=self.worktrees_root)
         handle: WorktreeHandle | None = None
         started_epoch = time.time()
+
+        self._emit_subagent(
+            subagent_index=subagent_index,
+            task_id=task.id,
+            run_id=run.id,
+            attempt=run.attempt,
+            title=task.spec.title,
+            kind="started",
+            status="running",
+        )
 
         try:
             handle = await mgr.create_worktree(
@@ -120,6 +178,16 @@ class OrchestratorWorker:
         except LeaseLostError as exc:
             if handle is not None and self.cleanup_on_failure:
                 await mgr.cleanup_worktree(handle.path, branch=handle.branch, delete_branch=True)
+            self._emit_subagent(
+                subagent_index=subagent_index,
+                task_id=task.id,
+                run_id=run.id,
+                attempt=run.attempt,
+                title=task.spec.title,
+                kind="finished",
+                text=str(exc),
+                status="abandoned",
+            )
             return RunOutcome(task.id, run.id, run.attempt, task.status, RunStatus.ABANDONED, str(exc))
         except Exception as exc:
             if handle is not None and self.cleanup_on_failure:
@@ -130,19 +198,73 @@ class OrchestratorWorker:
                 self.worker_id,
                 error=f"Worktree setup failed: {type(exc).__name__}: {exc}",
             )
+            self._emit_subagent(
+                subagent_index=subagent_index,
+                task_id=t_after.id,
+                run_id=r_after.id,
+                attempt=r_after.attempt,
+                title=task.spec.title,
+                kind="finished",
+                text=r_after.error,
+                status=t_after.status.value,
+            )
             return RunOutcome(t_after.id, r_after.id, r_after.attempt, t_after.status, r_after.status, r_after.error)
 
         prompt = build_coding_worker_prompt(task, handle)
         lease_lost = asyncio.Event()
         stop_heartbeat = asyncio.Event()
+
+        def _forward_raw_event(payload: dict[str, Any]) -> None:
+            ev_type = str(payload.get("type", ""))
+            if ev_type == "thinking_delta":
+                delta = str(payload.get("delta", ""))
+                if delta:
+                    self._emit_subagent(
+                        subagent_index=subagent_index,
+                        task_id=task.id,
+                        run_id=run.id,
+                        attempt=run.attempt,
+                        title=task.spec.title,
+                        kind="thinking_delta",
+                        text=delta,
+                    )
+            elif ev_type == "tool_start":
+                name = str(payload.get("tool_name", "tool"))
+                short = str(payload.get("short_arg", ""))
+                label = f"{name}({short})" if short else name
+                self._emit_subagent(
+                    subagent_index=subagent_index,
+                    task_id=task.id,
+                    run_id=run.id,
+                    attempt=run.attempt,
+                    title=task.spec.title,
+                    kind="tool_start",
+                    text=label,
+                )
+            elif ev_type == "tool_end":
+                name = str(payload.get("tool_name", "tool"))
+                is_err = bool(payload.get("is_error"))
+                self._emit_subagent(
+                    subagent_index=subagent_index,
+                    task_id=task.id,
+                    run_id=run.id,
+                    attempt=run.attempt,
+                    title=task.spec.title,
+                    kind="tool_end",
+                    text=name,
+                    status="error" if is_err else "ok",
+                )
+
+        exec_kwargs: dict[str, Any] = {"timeout_seconds": self.exec_timeout_seconds}
+        try:
+            sig = inspect.signature(self.executor.execute)
+            if "on_event" in sig.parameters:
+                exec_kwargs["on_event"] = _forward_raw_event
+        except (TypeError, ValueError):
+            pass
+
         exec_task = asyncio.create_task(
-            self.executor.execute(
-                task,
-                run,
-                handle,
-                prompt,
-                timeout_seconds=self.exec_timeout_seconds,
-            )
+            self.executor.execute(task, run, handle, prompt, **exec_kwargs)
         )
         hb_task = asyncio.create_task(self._heartbeat_loop(run.id, exec_task, lease_lost, stop_heartbeat))
         try:
@@ -152,13 +274,24 @@ class OrchestratorWorker:
                 if self.cleanup_on_failure:
                     await mgr.cleanup_worktree(handle.path, branch=handle.branch, delete_branch=True)
                 latest_task = await asyncio.to_thread(self.store.get_task, task.id)
+                msg = "Lease lost during execution; self-stopped without committing."
+                self._emit_subagent(
+                    subagent_index=subagent_index,
+                    task_id=task.id,
+                    run_id=run.id,
+                    attempt=run.attempt,
+                    title=task.spec.title,
+                    kind="finished",
+                    text=msg,
+                    status="abandoned",
+                )
                 return RunOutcome(
                     task.id,
                     run.id,
                     run.attempt,
                     latest_task.status if latest_task is not None else task.status,
                     RunStatus.ABANDONED,
-                    "Lease lost during execution; self-stopped without committing.",
+                    msg,
                 )
             raise
         except Exception as exc:
@@ -171,8 +304,28 @@ class OrchestratorWorker:
                     self.worker_id,
                     error=f"Coding executor crashed: {type(exc).__name__}: {exc}",
                 )
+                self._emit_subagent(
+                    subagent_index=subagent_index,
+                    task_id=t_after.id,
+                    run_id=r_after.id,
+                    attempt=r_after.attempt,
+                    title=task.spec.title,
+                    kind="finished",
+                    text=r_after.error,
+                    status=t_after.status.value,
+                )
                 return RunOutcome(t_after.id, r_after.id, r_after.attempt, t_after.status, r_after.status, r_after.error)
             except LeaseLostError as lease_exc:
+                self._emit_subagent(
+                    subagent_index=subagent_index,
+                    task_id=task.id,
+                    run_id=run.id,
+                    attempt=run.attempt,
+                    title=task.spec.title,
+                    kind="finished",
+                    text=str(lease_exc),
+                    status="abandoned",
+                )
                 return RunOutcome(task.id, run.id, run.attempt, task.status, RunStatus.ABANDONED, str(lease_exc))
         finally:
             stop_heartbeat.set()
@@ -181,7 +334,18 @@ class OrchestratorWorker:
         if lease_lost.is_set():
             if self.cleanup_on_failure:
                 await mgr.cleanup_worktree(handle.path, branch=handle.branch, delete_branch=True)
-            return RunOutcome(task.id, run.id, run.attempt, task.status, RunStatus.ABANDONED, "Lease lost before artifact submission.")
+            msg = "Lease lost before artifact submission."
+            self._emit_subagent(
+                subagent_index=subagent_index,
+                task_id=task.id,
+                run_id=run.id,
+                attempt=run.attempt,
+                title=task.spec.title,
+                kind="finished",
+                text=msg,
+                status="abandoned",
+            )
+            return RunOutcome(task.id, run.id, run.attempt, task.status, RunStatus.ABANDONED, msg)
 
         # Coding worker timed out or exited non-zero -> record failure & allow bounded rework
         if exec_res.timed_out or exec_res.exit_code != 0:
@@ -199,8 +363,28 @@ class OrchestratorWorker:
                     self.worker_id,
                     error=err_msg,
                 )
+                self._emit_subagent(
+                    subagent_index=subagent_index,
+                    task_id=t_after.id,
+                    run_id=r_after.id,
+                    attempt=r_after.attempt,
+                    title=task.spec.title,
+                    kind="finished",
+                    text=err_msg,
+                    status=t_after.status.value,
+                )
                 return RunOutcome(t_after.id, r_after.id, r_after.attempt, t_after.status, r_after.status, err_msg)
             except LeaseLostError as lease_exc:
+                self._emit_subagent(
+                    subagent_index=subagent_index,
+                    task_id=task.id,
+                    run_id=run.id,
+                    attempt=run.attempt,
+                    title=task.spec.title,
+                    kind="finished",
+                    text=str(lease_exc),
+                    status="abandoned",
+                )
                 return RunOutcome(task.id, run.id, run.attempt, task.status, RunStatus.ABANDONED, str(lease_exc))
 
         # Hard rule: exit code 0 maps ONLY to artifact_ready -> verifying (NEVER directly to done!)
@@ -222,8 +406,28 @@ class OrchestratorWorker:
                     self.worker_id,
                     error=err_msg,
                 )
+                self._emit_subagent(
+                    subagent_index=subagent_index,
+                    task_id=t_after.id,
+                    run_id=r_after.id,
+                    attempt=r_after.attempt,
+                    title=task.spec.title,
+                    kind="finished",
+                    text=err_msg,
+                    status=t_after.status.value,
+                )
                 return RunOutcome(t_after.id, r_after.id, r_after.attempt, t_after.status, r_after.status, err_msg)
             except LeaseLostError as lease_exc:
+                self._emit_subagent(
+                    subagent_index=subagent_index,
+                    task_id=task.id,
+                    run_id=run.id,
+                    attempt=run.attempt,
+                    title=task.spec.title,
+                    kind="finished",
+                    text=str(lease_exc),
+                    status="abandoned",
+                )
                 return RunOutcome(task.id, run.id, run.attempt, task.status, RunStatus.ABANDONED, str(lease_exc))
 
         try:
@@ -236,9 +440,28 @@ class OrchestratorWorker:
         except LeaseLostError as lease_exc:
             if self.cleanup_on_failure:
                 await mgr.cleanup_worktree(handle.path, branch=handle.branch, delete_branch=True)
+            self._emit_subagent(
+                subagent_index=subagent_index,
+                task_id=task.id,
+                run_id=run.id,
+                attempt=run.attempt,
+                title=task.spec.title,
+                kind="finished",
+                text=str(lease_exc),
+                status="abandoned",
+            )
             return RunOutcome(task.id, run.id, run.attempt, task.status, RunStatus.ABANDONED, str(lease_exc))
 
         # Independent read-only verification (Stage 2 of Triple Hard Checks)
+        self._emit_subagent(
+            subagent_index=subagent_index,
+            task_id=task.id,
+            run_id=run.id,
+            attempt=run.attempt,
+            title=task.spec.title,
+            kind="verifying",
+            status="verifying",
+        )
         try:
             verdict = await self.verifier.verify(task, run, handle, started_at_epoch=started_epoch)
             task, run = await asyncio.to_thread(
@@ -256,11 +479,31 @@ class OrchestratorWorker:
                 payload={"error": err_detail, "run_id": run.id},
                 idempotency_key=f"{run.id}:verification.error",
             )
+            self._emit_subagent(
+                subagent_index=subagent_index,
+                task_id=task.id,
+                run_id=run.id,
+                attempt=run.attempt,
+                title=task.spec.title,
+                kind="finished",
+                text=err_detail,
+                status=task.status.value,
+            )
             return RunOutcome(task.id, run.id, run.attempt, task.status, RunStatus.ABANDONED, err_detail)
 
         if not verdict.passed:
             if self.cleanup_on_failure:
                 await mgr.cleanup_worktree(handle.path, branch=handle.branch, delete_branch=True)
+            self._emit_subagent(
+                subagent_index=subagent_index,
+                task_id=task.id,
+                run_id=run.id,
+                attempt=run.attempt,
+                title=task.spec.title,
+                kind="finished",
+                text=verdict.summary,
+                status=task.status.value,
+            )
             return RunOutcome(task.id, run.id, run.attempt, task.status, run.status, verdict.summary)
 
         # Delivery check & external receipt (Stage 3 of Triple Hard Checks)
@@ -279,18 +522,39 @@ class OrchestratorWorker:
                     payload={"detail": conflict_detail, "branch": handle.branch},
                     idempotency_key=f"{run.id}:delivery.conflict",
                 )
+                self._emit_subagent(
+                    subagent_index=subagent_index,
+                    task_id=task.id,
+                    run_id=run.id,
+                    attempt=run.attempt,
+                    title=task.spec.title,
+                    kind="finished",
+                    text=conflict_detail,
+                    status=task.status.value,
+                )
                 return RunOutcome(task.id, run.id, run.attempt, task.status, run.status, conflict_detail)
             task = await asyncio.to_thread(self.store.record_delivery_receipt, task.id, receipt)
 
         if self.cleanup_on_done:
             await mgr.cleanup_worktree(handle.path, branch=handle.branch, delete_branch=False)
+        final_detail = task.receipt.ref if task.receipt is not None else verdict.summary
+        self._emit_subagent(
+            subagent_index=subagent_index,
+            task_id=task.id,
+            run_id=run.id,
+            attempt=run.attempt,
+            title=task.spec.title,
+            kind="finished",
+            text=final_detail,
+            status=task.status.value,
+        )
         return RunOutcome(
             task.id,
             run.id,
             run.attempt,
             task.status,
             run.status,
-            task.receipt.ref if task.receipt is not None else verdict.summary,
+            final_detail,
         )
 
     async def run_until_idle(self, *, max_steps: int = 20) -> list[RunOutcome]:
