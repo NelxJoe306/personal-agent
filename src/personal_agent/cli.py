@@ -20,6 +20,13 @@ from .daemon import (
     probe_daemon_lock,
 )
 from .extensions.skills import SkillCommandError
+from .mail import (
+    MailEventIngestor,
+    MailSendApprovalExecutor,
+    MailStore,
+    build_mail_adapters_from_config,
+    load_mail_config,
+)
 from .orchestrator import IndependentVerifier, OrchestratorStore, OrchestratorWorker, SubprocessCodingExecutor
 from .orchestrator.executor import EVENT_LINE_PREFIX
 from .paths import AgentPaths
@@ -33,6 +40,7 @@ from .sandbox import (
     validate_docker_workspace_mount,
     validate_sandbox_mode,
 )
+from .storage.blobs import LocalBlobStore
 from .tui import PersonalAgentApp
 
 _VALID_ROLES: frozenset[str] = frozenset({"interactive", "coding_worker", "verifier", "router"})
@@ -186,13 +194,22 @@ def main(
     if daemon_status:
         running, pid = probe_daemon_lock(paths.daemon_lock_path)
         counts = DaemonStore(paths.daemon_db_path).summary_counts()
-        status_obj = {"running": running, "pid": pid, **counts}
+        mail_counts = MailStore(paths.mail_db_path, blobs=LocalBlobStore(paths.blobs_dir)).summary_counts()
+        status_obj = {"running": running, "pid": pid, **counts, "mail": mail_counts}
         typer.echo(json.dumps(status_obj, ensure_ascii=False, indent=2))
         raise typer.Exit(code=0)
     if daemon:
         daemon_cfg = load_daemon_config(paths.daemon_config_path)
         daemon_store = DaemonStore(paths.daemon_db_path)
         orch_store = OrchestratorStore(paths.orchestrator_db_path)
+        mail_cfg = load_mail_config(paths.mail_config_path)
+        mail_store = MailStore(paths.mail_db_path, blobs=LocalBlobStore(paths.blobs_dir))
+        mail_adapters = build_mail_adapters_from_config(mail_cfg)
+        mail_ingestors = [
+            MailEventIngestor(adapter, mail_store)
+            for adapter in mail_adapters.values()
+            if adapter.account.adapter == "imap_smtp"
+        ]
         verifier_runner = None
         if sandbox_mode == "docker":
             validate_docker_workspace_mount(workspace, private_dir=paths.home)
@@ -231,7 +248,14 @@ def main(
             config=daemon_cfg,
             store=daemon_store,
             router_handler=router_handler,
-            approval_executors=[TaskResumeApprovalExecutor(orch_store)],
+            ingestors=mail_ingestors,
+            approval_executors=[
+                TaskResumeApprovalExecutor(orch_store),
+                MailSendApprovalExecutor(
+                    adapters_getter=lambda: build_mail_adapters_from_config(load_mail_config(paths.mail_config_path)),
+                    mail_store=mail_store,
+                ),
+            ],
             orchestrator_worker=orch_worker,
         )
         try:
