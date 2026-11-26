@@ -61,6 +61,8 @@ class _SubagentCardState:
     steps_widget: Static
     started_at: float
     thinking_buf: str = ""
+    thinking_dirty: bool = False
+    title_phase: str = "running"
     steps: list[str] = field(default_factory=list)
     tool_count: int = 0
     finished: bool = False
@@ -378,6 +380,7 @@ class PersonalAgentApp(App[None]):
         self._active_activity_current: str = ""
         self._last_activity_group: Collapsible | None = None
         self._subagent_cards: dict[int, _SubagentCardState] = {}
+        self._subagent_flush_timer: Timer | None = None
         self._pending_approval: asyncio.Future[ApprovalOutcome] | None = None
         self._pending_approval_session_key: str = ""
         self._activity_phase = "Working"
@@ -674,6 +677,38 @@ class PersonalAgentApp(App[None]):
         self._subagent_cards[event.subagent_index] = state
         return state
 
+    def _ensure_subagent_flush_timer(self) -> None:
+        if self._subagent_flush_timer is None:
+            self._subagent_flush_timer = self.set_interval(0.12, self._flush_subagent_thinking)
+
+    def _stop_subagent_flush_timer(self) -> None:
+        if self._subagent_flush_timer is not None:
+            self._subagent_flush_timer.stop()
+            self._subagent_flush_timer = None
+
+    def _flush_subagent_thinking(self) -> None:
+        has_active_expanded_dirty = False
+        for state in self._subagent_cards.values():
+            if state.thinking_dirty and not state.card.collapsed:
+                state.thinking_widget.update(Text(state.thinking_buf))
+                state.thinking_dirty = False
+            if state.thinking_dirty and not state.finished:
+                has_active_expanded_dirty = True
+        if not has_active_expanded_dirty and all(
+            st.finished or st.card.collapsed for st in self._subagent_cards.values()
+        ):
+            self._stop_subagent_flush_timer()
+
+    def on_collapsible_expanded(self, event: Collapsible.Expanded) -> None:
+        for state in self._subagent_cards.values():
+            if state.card is event.collapsible:
+                if state.thinking_dirty and state.thinking_buf:
+                    state.thinking_widget.update(Text(state.thinking_buf))
+                    state.thinking_dirty = False
+                if not state.finished:
+                    self._ensure_subagent_flush_timer()
+                break
+
     def _on_subagent_event(self, event: SubagentEvent) -> None:
         try:
             state = self._ensure_subagent_card(event)
@@ -681,6 +716,7 @@ class PersonalAgentApp(App[None]):
             return
         safe_title = escape_markup(state.title[:56])
         if event.kind == "started":
+            state.title_phase = "running"
             state.steps.append(f"● Started attempt {event.attempt} (task={event.task_id})")
             state.steps_widget.update(Text("\n".join(state.steps)))
             state.card.title = (
@@ -690,13 +726,17 @@ class PersonalAgentApp(App[None]):
             state.thinking_buf += event.text
             if len(state.thinking_buf) > 16_000:
                 state.thinking_buf = "... [older thinking truncated]\n" + state.thinking_buf[-16_000:]
-            state.thinking_widget.update(Text(state.thinking_buf))
-            if not state.finished:
+            state.thinking_dirty = True
+            if not state.card.collapsed:
+                self._ensure_subagent_flush_timer()
+            if not state.finished and state.title_phase != "thinking":
+                state.title_phase = "thinking"
                 state.card.title = (
                     f"Subagent #{state.index} · {safe_title} · thinking... (click to expand)"
                 )
         elif event.kind == "tool_start":
             state.tool_count += 1
+            state.title_phase = "tool"
             state.steps.append(f"• {event.text}")
             state.steps_widget.update(Text("\n".join(state.steps[-40:])))
             if not state.finished:
@@ -708,6 +748,7 @@ class PersonalAgentApp(App[None]):
             state.steps.append(f"{icon} {event.text}")
             state.steps_widget.update(Text("\n".join(state.steps[-40:])))
         elif event.kind == "verifying":
+            state.title_phase = "verifying"
             state.steps.append("✦ Independent read-only verifier running...")
             state.steps_widget.update(Text("\n".join(state.steps[-40:])))
             state.card.title = (
@@ -715,6 +756,7 @@ class PersonalAgentApp(App[None]):
             )
         elif event.kind == "finished":
             state.finished = True
+            state.title_phase = "finished"
             elapsed = max(0.1, time.monotonic() - state.started_at)
             icon = "✔" if event.status == "done" else "⚠"
             if event.text:
@@ -722,12 +764,14 @@ class PersonalAgentApp(App[None]):
             else:
                 state.steps.append(f"{icon} [{event.status}]")
             state.steps_widget.update(Text("\n".join(state.steps[-40:])))
-            if not state.thinking_buf:
-                state.thinking_widget.update(Text("(no thinking stream emitted)"))
+            state.thinking_widget.update(Text(state.thinking_buf or "(no thinking stream emitted)"))
+            state.thinking_dirty = False
             state.card.title = (
                 f"{icon} Subagent #{state.index} · {safe_title} · {escape_markup(event.status or 'finished')} "
                 f"({elapsed:.1f}s · {state.tool_count} tools · click to expand)"
             )
+            if all(st.finished for st in self._subagent_cards.values()):
+                self._stop_subagent_flush_timer()
 
     def _on_plan_updated(self, items: list[PlanItem]) -> None:
         try:
@@ -1237,6 +1281,7 @@ class PersonalAgentApp(App[None]):
         self._last_tool_card = None
         self._tool_cards.clear()
         self._subagent_cards.clear()
+        self._stop_subagent_flush_timer()
         await self._transcript().remove_children()
 
     @work(exclusive=True)

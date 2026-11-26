@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 import sys
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -16,6 +17,9 @@ from .worktree import WorktreeHandle
 
 DEFAULT_EXEC_TIMEOUT_SECONDS = 300
 EVENT_LINE_PREFIX = "__PA_EVENT__:"
+_EVENT_PREFIX_BYTES = EVENT_LINE_PREFIX.encode("utf-8")
+_MAX_STREAM_BYTES = 2 * 1024 * 1024  # 2 MiB bounded tail buffer per stream
+_MAX_EVENT_LINE_BYTES = 64 * 1024  # 64 KiB cap for a single stderr line
 RawSubagentEventSink = Callable[[dict[str, Any]], Any]
 
 
@@ -160,8 +164,41 @@ class SubprocessCodingExecutor:
             stderr=asyncio.subprocess.PIPE,
         )
 
-        stdout_chunks: list[bytes] = []
-        stderr_plain: list[str] = []
+        stdout_chunks: deque[bytes] = deque()
+        stdout_size = 0
+        stderr_plain: deque[str] = deque()
+        stderr_size = 0
+
+        def _append_stdout(chunk: bytes) -> None:
+            nonlocal stdout_size
+            if len(chunk) > _MAX_STREAM_BYTES:
+                chunk = chunk[-_MAX_STREAM_BYTES:]
+            stdout_chunks.append(chunk)
+            stdout_size += len(chunk)
+            while stdout_size > _MAX_STREAM_BYTES and len(stdout_chunks) > 1:
+                stdout_size -= len(stdout_chunks.popleft())
+
+        def _append_stderr(text: str) -> None:
+            nonlocal stderr_size
+            if len(text) > _MAX_STREAM_BYTES:
+                text = text[-_MAX_STREAM_BYTES:]
+            stderr_plain.append(text)
+            stderr_size += len(text)
+            while stderr_size > _MAX_STREAM_BYTES and len(stderr_plain) > 1:
+                stderr_size -= len(stderr_plain.popleft())
+
+        def _handle_stderr_line(raw_line: bytes) -> None:
+            line = raw_line.decode("utf-8", errors="replace")
+            if line.startswith(EVENT_LINE_PREFIX):
+                if on_event is not None:
+                    try:
+                        parsed = json.loads(line[len(EVENT_LINE_PREFIX) :].strip())
+                        if isinstance(parsed, dict):
+                            on_event(parsed)
+                    except Exception:
+                        pass
+            else:
+                _append_stderr(line)
 
         async def _feed_stdin() -> None:
             if proc.stdin is None:
@@ -184,32 +221,43 @@ class SubprocessCodingExecutor:
                 chunk = await proc.stdout.read(16_384)
                 if not chunk:
                     break
-                stdout_chunks.append(chunk)
+                _append_stdout(chunk)
 
         async def _drain_stderr() -> None:
             if proc.stderr is None:
                 return
+            buf = bytearray()
+            discarding_long_line = False
             while True:
-                raw_line = await proc.stderr.readline()
-                if not raw_line:
+                chunk = await proc.stderr.read(16_384)
+                if not chunk:
                     break
-                line = raw_line.decode("utf-8", errors="replace")
-                if line.startswith(EVENT_LINE_PREFIX):
-                    if on_event is not None:
-                        try:
-                            parsed = json.loads(line[len(EVENT_LINE_PREFIX) :].strip())
-                            if isinstance(parsed, dict):
-                                on_event(parsed)
-                        except Exception:
-                            pass
-                else:
-                    stderr_plain.append(line)
+                if discarding_long_line:
+                    nl = chunk.find(b"\n")
+                    if nl == -1:
+                        continue
+                    chunk = chunk[nl + 1 :]
+                    discarding_long_line = False
+                    if not chunk:
+                        continue
+                buf.extend(chunk)
+                while True:
+                    nl = buf.find(b"\n")
+                    if nl == -1:
+                        break
+                    raw_line = bytes(buf[: nl + 1])
+                    del buf[: nl + 1]
+                    _handle_stderr_line(raw_line)
+                if len(buf) > _MAX_EVENT_LINE_BYTES:
+                    if not bytes(buf[: len(_EVENT_PREFIX_BYTES)]).startswith(_EVENT_PREFIX_BYTES):
+                        snippet = bytes(buf[:4096]).decode("utf-8", errors="replace")
+                        _append_stderr(f"{snippet}... [oversized stderr line truncated]\n")
+                    buf.clear()
+                    discarding_long_line = True
+            if buf and not discarding_long_line:
+                _handle_stderr_line(bytes(buf))
 
-        try:
-            async with asyncio.timeout(max(5, timeout_seconds)):
-                await asyncio.gather(_feed_stdin(), _drain_stdout(), _drain_stderr())
-                await proc.wait()
-        except (TimeoutError, asyncio.CancelledError) as exc:
+        async def _kill_and_reap() -> None:
             try:
                 proc.kill()
             except ProcessLookupError:
@@ -218,9 +266,17 @@ class SubprocessCodingExecutor:
                 await asyncio.wait_for(proc.wait(), timeout=2.0)
             except Exception:
                 pass
-            if isinstance(exc, asyncio.CancelledError):
-                raise
+
+        try:
+            async with asyncio.timeout(max(5, timeout_seconds)):
+                await asyncio.gather(_feed_stdin(), _drain_stdout(), _drain_stderr())
+                await proc.wait()
+        except TimeoutError:
+            await _kill_and_reap()
             return CodingExecResult(exit_code=None, output="", timed_out=True)
+        except BaseException:
+            await _kill_and_reap()
+            raise
 
         combined = b"".join(stdout_chunks).decode("utf-8", errors="replace").strip()
         err_tail = "".join(stderr_plain).strip()

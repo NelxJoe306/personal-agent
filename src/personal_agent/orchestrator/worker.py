@@ -78,6 +78,11 @@ class OrchestratorWorker:
         self._subagent_seq += 1
         return self._subagent_seq
 
+    @staticmethod
+    def _failure_event_status(task_status: TaskStatus) -> str:
+        """Map a failed run whose task will be retried (TaskStatus.RUNNING) to 'rework' for clear UI display."""
+        return "rework" if task_status == TaskStatus.RUNNING else task_status.value
+
     def _emit_subagent(
         self,
         *,
@@ -206,7 +211,7 @@ class OrchestratorWorker:
                 title=task.spec.title,
                 kind="finished",
                 text=r_after.error,
-                status=t_after.status.value,
+                status=self._failure_event_status(t_after.status),
             )
             return RunOutcome(t_after.id, r_after.id, r_after.attempt, t_after.status, r_after.status, r_after.error)
 
@@ -312,7 +317,7 @@ class OrchestratorWorker:
                     title=task.spec.title,
                     kind="finished",
                     text=r_after.error,
-                    status=t_after.status.value,
+                    status=self._failure_event_status(t_after.status),
                 )
                 return RunOutcome(t_after.id, r_after.id, r_after.attempt, t_after.status, r_after.status, r_after.error)
             except LeaseLostError as lease_exc:
@@ -371,7 +376,7 @@ class OrchestratorWorker:
                     title=task.spec.title,
                     kind="finished",
                     text=err_msg,
-                    status=t_after.status.value,
+                    status=self._failure_event_status(t_after.status),
                 )
                 return RunOutcome(t_after.id, r_after.id, r_after.attempt, t_after.status, r_after.status, err_msg)
             except LeaseLostError as lease_exc:
@@ -414,7 +419,7 @@ class OrchestratorWorker:
                     title=task.spec.title,
                     kind="finished",
                     text=err_msg,
-                    status=t_after.status.value,
+                    status=self._failure_event_status(t_after.status),
                 )
                 return RunOutcome(t_after.id, r_after.id, r_after.attempt, t_after.status, r_after.status, err_msg)
             except LeaseLostError as lease_exc:
@@ -502,7 +507,7 @@ class OrchestratorWorker:
                 title=task.spec.title,
                 kind="finished",
                 text=verdict.summary,
-                status=task.status.value,
+                status=self._failure_event_status(task.status),
             )
             return RunOutcome(task.id, run.id, run.attempt, task.status, run.status, verdict.summary)
 

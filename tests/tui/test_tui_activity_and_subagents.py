@@ -295,3 +295,149 @@ async def test_subprocess_executor_streams_pa_events_from_stderr_cleanly(
         {"type": "thinking_delta", "delta": "step 1"},
         {"type": "tool_start", "tool_name": "read", "short_arg": "a.py"},
     ]
+
+
+@pytest.mark.asyncio
+async def test_subprocess_executor_handles_oversized_stderr_line_above_64kib(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PR #21 fix #1: >64 KiB stderr line must not trigger StreamReader.readline() ValueError or leak process."""
+    executor = SubprocessCodingExecutor(agent_home=tmp_path / "home")
+    handle = WorktreeHandle(
+        task_id="task-big",
+        run_id="run-big",
+        attempt=1,
+        path=tmp_path,
+        branch="pa/task-big/run-big",
+        base_ref="HEAD",
+        base_commit="0" * 40,
+    )
+    helper_script = tmp_path / "big_stderr_worker.py"
+    helper_script.write_text(
+        "\n".join(
+            [
+                "import json, sys",
+                "sys.stdin.read()",
+                f"prefix = {EVENT_LINE_PREFIX!r}",
+                "sys.stderr.write('X' * 120_000 + '\\n')",
+                "sys.stderr.write(prefix + json.dumps({'type': 'thinking_delta', 'delta': 'after-big-line'}) + '\\n')",
+                "sys.stderr.flush()",
+                "sys.stdout.write('OK_DONE\\n')",
+                "sys.stdout.flush()",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        executor,
+        "build_command",
+        lambda _h, *, emit_events=True: [sys.executable, str(helper_script)],
+    )
+    store = OrchestratorStore(tmp_path / "orch-big.db")
+    store.create_task(
+        spec=TaskSpec(title="big", goal="g", repo_path=str(tmp_path)),
+        acceptance=AcceptanceCriteria(required_artifacts=("a.txt",)),
+        auto_plan_done=True,
+    )
+    claimed = store.claim_next_run(worker_id="w1")
+    assert claimed is not None
+    fake_task, fake_run = claimed
+
+    received: list[dict[str, Any]] = []
+    res = await executor.execute(fake_task, fake_run, handle, "go", on_event=received.append)
+    assert res.exit_code == 0
+    assert "OK_DONE" in res.output
+    assert "oversized stderr line truncated" in res.output
+    assert received == [{"type": "thinking_delta", "delta": "after-big-line"}]
+
+
+@pytest.mark.asyncio
+async def test_rework_emits_rework_status_redacts_cli_events_and_flushes_on_expand(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """PR #21 fixes #2, #3, #4: rework status != 'running', secret redaction in _emit_print_event, deferred TUI flush."""
+    from pi_python import Event
+    from personal_agent.cli import _emit_print_event
+    from personal_agent.orchestrator import SubagentEvent
+
+    # Fix #3: _emit_print_event redacts secrets in short_arg
+    _emit_print_event(
+        Event(
+            type="tool_execution_start",
+            run_id="r1",
+            turn_id="t1",
+            sequence=1,
+            data={
+                "tool_name": "bash",
+                "arguments": {"command": "curl -H 'Authorization: Bearer sk-1234567890abcdef1234' https://api.test"},
+            },
+        )
+    )
+    err_out = capsys.readouterr().err
+    assert EVENT_LINE_PREFIX in err_out
+    assert "sk-1234567890abcdef1234" not in err_out
+
+    # Fix #2: Failing attempt with rework budget emits status='rework', NOT 'running'
+    repo = tmp_path / "repo-rework"
+    _init_git_repo(repo)
+    store = OrchestratorStore(tmp_path / "orch-rework.db")
+    store.create_task(
+        spec=TaskSpec(
+            title="Rework task",
+            goal="Fail first attempt",
+            repo_path=str(repo),
+            scope_paths=("out.txt",),
+            max_attempts=2,
+        ),
+        acceptance=AcceptanceCriteria(required_artifacts=("out.txt",)),
+        auto_plan_done=True,
+    )
+
+    class _FailOnceExecutor:
+        async def execute(self, *args: Any, **kwargs: Any) -> CodingExecResult:
+            return CodingExecResult(exit_code=1, output="boom", timed_out=False)
+
+    events: list[SubagentEvent] = []
+    worker = OrchestratorWorker(
+        worker_id="w-rework",
+        store=store,
+        executor=_FailOnceExecutor(),
+        on_subagent_event=events.append,
+    )
+    outcome = await worker.run_once()
+    assert outcome is not None
+    finished_events = [e for e in events if e.kind == "finished"]
+    assert len(finished_events) == 1
+    assert finished_events[0].status == "rework"
+
+    # Fix #4: Collapsed subagent card defers thinking DOM redraw until expanded (or finished)
+    paths = AgentPaths(home=tmp_path / "pa-home-throttle")
+    runtime = AgentRuntime(cwd=repo, paths=paths, provider=ScriptedProvider([]), model="mock")
+    app = PersonalAgentApp(runtime)
+    async with app.run_test(size=(120, 36)) as pilot:
+        app._on_subagent_event(
+            SubagentEvent(subagent_index=1, task_id="t1", run_id="r1", attempt=1, title="Demo", kind="started")
+        )
+        app._on_subagent_event(
+            SubagentEvent(
+                subagent_index=1,
+                task_id="t1",
+                run_id="r1",
+                attempt=1,
+                title="Demo",
+                kind="thinking_delta",
+                text="deep reasoning...",
+            )
+        )
+        await pilot.pause(0.05)
+        state = app._subagent_cards[1]
+        assert state.card.collapsed is True
+        assert state.thinking_dirty is True
+        assert "waiting for thoughts" in str(state.thinking_widget.render())
+
+        # Expanding the card immediately flushes buffered thinking text
+        state.card.collapsed = False
+        await pilot.pause(0.05)
+        assert state.thinking_dirty is False
+        assert "deep reasoning..." in str(state.thinking_widget.render())
+

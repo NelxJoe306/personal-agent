@@ -12,6 +12,7 @@ from pi_python import AssistantMessage, Event, TextContent
 from .extensions.skills import SkillCommandError
 from .orchestrator.executor import EVENT_LINE_PREFIX
 from .paths import AgentPaths
+from .permissions import redact_audit_text
 from .runtime import AgentRuntime, ToolRole
 from .sandbox import SandboxMode, validate_sandbox_mode
 from .tui import PersonalAgentApp
@@ -49,7 +50,7 @@ def _emit_print_event(event: Event) -> None:
             for k in ("path", "command", "pattern", "query", "url"):
                 v = args.get(k)
                 if isinstance(v, str) and v.strip():
-                    short = " ".join(v.split())[:60]
+                    short = redact_audit_text(" ".join(v.split()))[:60]
                     break
         payload = {"type": "tool_start", "tool_name": name, "short_arg": short}
     elif event.type == "tool_execution_end":
