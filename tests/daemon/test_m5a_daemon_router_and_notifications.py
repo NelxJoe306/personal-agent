@@ -398,7 +398,7 @@ async def test_dedicated_ses_router_role_isolation_pause_reset_and_m4_approval_l
     assert "edit" not in router_tools
     assert "run_subagents" not in router_tools
     assert "dispatch_coding_task" not in router_tools
-    assert "propose_approval" in router_tools
+    assert "propose_approval" not in router_tools
     assert "list_inbox" in router_tools
 
     # 2. PersistentRouterSessionHandler reuses the same ses_router across 2 events without poisoning memory_jobs
@@ -505,16 +505,17 @@ async def test_dedicated_ses_router_role_isolation_pause_reset_and_m4_approval_l
     assert r_resume_router.action == "reload_transcript"
     assert rt_ui.session.id == saved_sid
 
-    # /approve list -> /approve yes <id> resumes the M4 task cleanly
-    pending_aprs = daemon_store.list_approvals(status=ApprovalStatus.PENDING)
-    assert len(pending_aprs) == 1
-    apr_id = pending_aprs[0].id
-    r_approve = await cmds.execute(rt_ui, f"/approve yes {apr_id} please fix x.txt")
-    assert not r_approve.is_error
-    resumed_task = orch_store.get_task(t_fail.id)
-    assert resumed_task is not None
-    assert resumed_task.status == TaskStatus.PLANNING_DONE
-    assert resumed_task.resume_note == "please fix x.txt"
+    # M4 needs_human emits an inbox notification with zero orphaned pending_approvals;
+    # user resumes via interactive `resume_task` tool (confirmed via [Y]/[N]).
+    assert daemon_store.list_approvals(status=ApprovalStatus.PENDING) == []
+    resumed = orch_store.resume_task(t_fail.id, note="please fix x.txt", extra_attempts=1)
+    assert resumed.status == TaskStatus.PLANNING_DONE
+    assert resumed.resume_note == "please fix x.txt"
+
+    # Also verify /inbox output parses cleanly as Rich markup (no MarkupError crash)
+    from rich.markup import render as render_rich_markup
+
+    render_rich_markup(r_inbox.output)
 
     await rt_router.aclose()
     await rt_ui.aclose()
@@ -571,21 +572,14 @@ async def test_pr24_review_fixes_connection_close_exact_id_cas_router_reset_aclo
         summary="resume",
         payload={"task_id": task.id, "extra_attempts": 1},
     )
-    rt_ui = AgentRuntime(
-        cwd=repo,
-        paths=paths,
-        provider=ScriptedProvider([]),
-        model="mock",
-        orchestrator_store=orch_store,
-        auto_start_orchestrator=False,
-    )
-    cmds = create_default_command_registry()
-    res = await cmds.execute(rt_ui, f"/approve yes {apr_resume.id} go ahead")
-    assert not res.is_error
+    daemon_store.decide_approval(apr_resume.id, approve=True, note="go ahead")
+    claimed_resume = daemon_store.claim_approval_for_execution(apr_resume.id)
+    assert claimed_resume is not None and claimed_resume.id == apr_resume.id
+    exec_msg = await TaskResumeApprovalExecutor(orch_store).execute(claimed_resume)
+    daemon_store.mark_approval_executed(claimed_resume.id, result=exec_msg, success=True)
     # Earlier mail_send MUST remain untouched in APPROVED (never stuck in EXECUTING!)
     assert daemon_store.get_approval(apr_mail.id).status == ApprovalStatus.APPROVED  # type: ignore[union-attr]
     assert daemon_store.get_approval(apr_resume.id).status == ApprovalStatus.EXECUTED  # type: ignore[union-attr]
-    await rt_ui.aclose()
 
     # 3. PersistentRouterSessionHandler awaits old_rt.aclose() when /router reset clears router_session_id
     closed_ids: list[str] = []

@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import tempfile
 from email.utils import parseaddr
 from pathlib import Path
 from typing import Any, Literal
@@ -15,6 +16,125 @@ _HEADER_CTRL_RE = re.compile(r"[\r\n\x00]")
 MailAdapterKind = Literal["imap_smtp", "gmail_api"]
 MailImportance = Literal["low", "normal", "high", "urgent"]
 ThreadStatus = Literal["open", "archived"]
+
+MAIL_PROVIDER_PRESETS: dict[str, dict[str, Any]] = {
+    "gmail": {
+        "domains": ("gmail.com", "googlemail.com"),
+        "imap_host": "imap.gmail.com",
+        "imap_port": 993,
+        "imap_use_ssl": True,
+        "smtp_host": "smtp.gmail.com",
+        "smtp_port": 465,
+        "smtp_use_ssl": True,
+        "smtp_starttls": False,
+    },
+    "qq": {
+        "domains": ("qq.com", "foxmail.com"),
+        "imap_host": "imap.qq.com",
+        "imap_port": 993,
+        "imap_use_ssl": True,
+        "smtp_host": "smtp.qq.com",
+        "smtp_port": 465,
+        "smtp_use_ssl": True,
+        "smtp_starttls": False,
+    },
+    "163": {
+        "domains": ("163.com",),
+        "imap_host": "imap.163.com",
+        "imap_port": 993,
+        "imap_use_ssl": True,
+        "smtp_host": "smtp.163.com",
+        "smtp_port": 465,
+        "smtp_use_ssl": True,
+        "smtp_starttls": False,
+    },
+    "126": {
+        "domains": ("126.com",),
+        "imap_host": "imap.126.com",
+        "imap_port": 993,
+        "imap_use_ssl": True,
+        "smtp_host": "smtp.126.com",
+        "smtp_port": 465,
+        "smtp_use_ssl": True,
+        "smtp_starttls": False,
+    },
+    "outlook": {
+        "domains": ("outlook.com", "hotmail.com", "live.com", "msn.com"),
+        "imap_host": "outlook.office365.com",
+        "imap_port": 993,
+        "imap_use_ssl": True,
+        "smtp_host": "smtp.office365.com",
+        "smtp_port": 587,
+        "smtp_use_ssl": False,
+        "smtp_starttls": True,
+    },
+}
+
+
+def infer_mail_provider_preset(email_address: str) -> tuple[str, dict[str, Any]] | None:
+    """Infer standard IMAP/SMTP TLS settings from common email provider domains."""
+    clean = email_address.strip().lower()
+    if "@" not in clean:
+        return None
+    domain = clean.rsplit("@", 1)[1]
+    for preset_name, spec in MAIL_PROVIDER_PRESETS.items():
+        if domain in spec["domains"]:
+            return preset_name, dict(spec)
+    return None
+
+
+def _atomic_write_json(path: Path, payload: dict[str, Any], *, restrict_mode: bool = False) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    raw = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(raw)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if restrict_mode and os.name != "nt":
+            try:
+                os.chmod(tmp_name, 0o600)
+            except OSError:
+                pass
+        os.replace(tmp_name, path)
+    finally:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+
+
+def load_mail_secrets(path: Path) -> dict[str, str]:
+    """Load per-account mail passwords stored separately from mail.json."""
+    if not path.is_file():
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    return {str(k).strip(): str(v) for k, v in raw.items() if isinstance(k, str) and isinstance(v, str) and v}
+
+
+def save_mail_secret(path: Path, account_id: str, password: str) -> None:
+    secrets_map = load_mail_secrets(path)
+    secrets_map[account_id.strip()] = password
+    _atomic_write_json(path, secrets_map, restrict_mode=True)
+
+
+def delete_mail_secret(path: Path, account_id: str) -> None:
+    secrets_map = load_mail_secrets(path)
+    if account_id.strip() in secrets_map:
+        secrets_map.pop(account_id.strip(), None)
+        _atomic_write_json(path, secrets_map, restrict_mode=True)
+
+
+def save_mail_config(path: Path, config: MailConfig) -> None:
+    """Persist MailConfig atomically to mail.json (never writing plaintext passwords)."""
+    data = config.model_dump(mode="json")
+    for acc in data.get("accounts", []):
+        acc.pop("password", None)
+    _atomic_write_json(path, data, restrict_mode=False)
 
 
 class MailError(Exception):
@@ -114,12 +234,16 @@ class MailAccountConfig(BaseModel):
     def effective_username(self) -> str:
         return self.username.strip() or self.email_address
 
-    def resolve_password(self) -> str:
-        """Resolve secret from environment variable first, falling back to configured password."""
+    def resolve_password(self, *, secrets_path: Path | None = None) -> str:
+        """Resolve secret from env var first, then ~/.personal-agent/mail_secrets.json, then inline fallback."""
         if self.password_env.strip():
             env_val = os.environ.get(self.password_env.strip(), "")
             if env_val:
                 return env_val
+        if secrets_path is not None:
+            stored = load_mail_secrets(secrets_path).get(self.id, "")
+            if stored:
+                return stored
         return self.password
 
 
@@ -235,7 +359,7 @@ class EmailDigestRecord(BaseModel):
 
 
 class OutboundEmailDraft(BaseModel):
-    """Validated outbound email draft stored inside pending_approvals(kind='mail_send')."""
+    """Validated outbound email payload sent after explicit interactive user confirmation."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -244,6 +368,7 @@ class OutboundEmailDraft(BaseModel):
     cc_addrs: tuple[str, ...] = ()
     subject: str = Field(min_length=1, max_length=300)
     body_text: str = Field(min_length=1, max_length=100_000)
+    attachment_paths: tuple[str, ...] = ()
     in_reply_to: str = Field(default="", max_length=512)
     references: tuple[str, ...] = ()
     reply_to_message_id: str = Field(default="", max_length=64)
@@ -284,6 +409,16 @@ class OutboundEmailDraft(BaseModel):
             if val and val not in cleaned:
                 cleaned.append(val)
         return tuple(cleaned[-20:])
+
+    @field_validator("attachment_paths")
+    @classmethod
+    def _check_attachment_paths(cls, values: tuple[str, ...]) -> tuple[str, ...]:
+        cleaned: list[str] = []
+        for item in values:
+            val = _reject_header_injection(item, "attachment_paths")
+            if val and val not in cleaned:
+                cleaned.append(val)
+        return tuple(cleaned)
 
 
 class SendReceipt(BaseModel):

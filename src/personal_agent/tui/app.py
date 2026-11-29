@@ -265,7 +265,7 @@ class PersonalAgentApp(App[None]):
         color: #cbd5e1;
     }
 
-    #approval-bar {
+    #approval-wrap {
         display: none;
         height: auto;
         padding: 0 2;
@@ -274,8 +274,40 @@ class PersonalAgentApp(App[None]):
         border-left: thick #f59e0b;
         color: #fde68a;
     }
+    #approval-wrap.visible {
+        display: block;
+    }
+    #approval-bar {
+        display: none;
+        height: auto;
+        color: #fde68a;
+    }
     #approval-bar.visible {
         display: block;
+    }
+    #approval-detail {
+        display: none;
+        margin: 0;
+        padding: 0;
+        background: #140f05;
+        border: none;
+        color: #e5e7eb;
+    }
+    #approval-detail.visible {
+        display: block;
+    }
+    #approval-detail CollapsibleTitle {
+        color: #a7f3f0;
+        padding: 0 1;
+    }
+    #approval-detail-scroll {
+        height: auto;
+        max-height: 16;
+        padding: 0 2 1 2;
+        background: #0d0a04;
+    }
+    #approval-detail-body {
+        color: #e5e7eb;
     }
 
     #activity-bar {
@@ -416,7 +448,14 @@ class PersonalAgentApp(App[None]):
         with Vertical(id="composer-wrap"):
             yield Static("", id="slash-suggestions")
             yield Collapsible(Static("", id="plan-body"), title="Plan", collapsed=False, id="plan-bar")
-            yield Static("", id="approval-bar")
+            with Vertical(id="approval-wrap"):
+                yield Static("", id="approval-bar")
+                yield Collapsible(
+                    VerticalScroll(Static("", id="approval-detail-body", markup=False), id="approval-detail-scroll"),
+                    title="查看完整内容",
+                    collapsed=True,
+                    id="approval-detail",
+                )
             yield Static("", id="activity-bar")
             yield Input(placeholder="› 输入消息，或输入 / 查看全部命令（F2 配置 · Ctrl+T 思考 · Ctrl+O 工具）...", id="composer")
             with Horizontal(id="status-bar"):
@@ -468,11 +507,9 @@ class PersonalAgentApp(App[None]):
                     int(counts["pending_approvals"]),
                 )
                 self._daemon_badge_checked_at = now_mono
-            unread_cnt, approve_cnt = self._daemon_badge_cache
+            unread_cnt, _approve_cnt = self._daemon_badge_cache
             if unread_cnt:
                 badge_parts.append(f"[#a7f3f0]inbox:{unread_cnt}[/]")
-            if approve_cnt:
-                badge_parts.append(f"[#f59e0b]approve:{approve_cnt}[/]")
         except Exception:
             pass
         badge_suffix = f"  [#526070]|[/]  {' · '.join(badge_parts)}" if badge_parts else ""
@@ -868,7 +905,10 @@ class PersonalAgentApp(App[None]):
             self._pending_approval_session_key = req.session_key
             composer = self.query_one("#composer", Input)
             composer.disabled = True
+            wrap = self.query_one("#approval-wrap", Vertical)
             bar = self.query_one("#approval-bar", Static)
+            detail_box = self.query_one("#approval-detail", Collapsible)
+            detail_body = self.query_one("#approval-detail-body", Static)
             safe_tool = escape_markup(req.tool_name)
             safe_summary = escape_markup(req.summary)
             session_opt = (
@@ -876,10 +916,23 @@ class PersonalAgentApp(App[None]):
                 if req.session_key
                 else ""
             )
+            has_detail = bool(req.detail_body.strip())
+            detail_opt = r"   [#a7f3f0]\[V] 展开/折叠完整内容[/]" if has_detail else ""
+            confirm_label = "确认发送" if req.tier == "mail-send" else "允许一次"
             bar.update(
                 f"[bold #f59e0b]⚠ 权限确认[/]  [#e5e7eb]{safe_tool}[/]: [#fde68a]{safe_summary}[/]\n"
-                rf"  [#9cffb1]\[Y] 允许一次[/]{session_opt}   [#ff4f4f]\[N / Esc] 拒绝[/]"
+                rf"  [#9cffb1]\[Y] {confirm_label}[/]{session_opt}{detail_opt}   [#ff4f4f]\[N / Esc] 拒绝[/]"
             )
+            if has_detail:
+                detail_box.title = req.detail_title or "查看完整内容"
+                detail_body.update(req.detail_body)
+                detail_box.collapsed = True
+                detail_box.add_class("visible")
+            else:
+                detail_body.update("")
+                detail_box.collapsed = True
+                detail_box.remove_class("visible")
+            wrap.add_class("visible")
             bar.add_class("visible")
             self._refresh_chrome(f"approve {req.tool_name}?")
             try:
@@ -887,7 +940,11 @@ class PersonalAgentApp(App[None]):
             finally:
                 self._pending_approval = None
                 self._pending_approval_session_key = ""
+                wrap.remove_class("visible")
                 bar.remove_class("visible")
+                detail_box.remove_class("visible")
+                detail_box.collapsed = True
+                detail_body.update("")
                 bar.update("")
                 composer.disabled = False
                 composer.focus()
@@ -1035,6 +1092,15 @@ class PersonalAgentApp(App[None]):
                 event.prevent_default()
                 event.stop()
                 return
+            if key in {"v", "e"}:
+                detail_box = self.query_one("#approval-detail", Collapsible)
+                if detail_box.has_class("visible"):
+                    detail_box.collapsed = not detail_box.collapsed
+                    if not detail_box.collapsed:
+                        self.query_one("#approval-detail-scroll", VerticalScroll).focus()
+                    event.prevent_default()
+                    event.stop()
+                    return
             if key in {"n", "escape"}:
                 self._pending_approval.set_result("deny")
                 event.prevent_default()

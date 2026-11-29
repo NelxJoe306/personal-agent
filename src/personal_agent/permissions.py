@@ -68,6 +68,7 @@ _SENSITIVE_FILENAMES_EXACT: frozenset[str] = frozenset({
     ".envrc",
     ".git-credentials",
     "credentials.json",
+    "mail_secrets.json",
     ".netrc",
     ".npmrc",
     ".pypirc",
@@ -369,6 +370,8 @@ class ApprovalRequest:
     summary: str
     args: dict[str, Any]
     session_key: str  # Empty string means '[A] allow for session' is disabled for this call
+    detail_title: str = ""
+    detail_body: str = ""
 
 
 ApprovalHandler = Callable[[ApprovalRequest], Awaitable[ApprovalOutcome]]
@@ -478,6 +481,24 @@ def _extract_subject(tool_name: str, args: dict[str, Any]) -> str:
         return f"{args.get('count', 1)} subagents"
     if name in {"get_task_status", "resume_task"}:
         return str(args.get("task_id", "")).strip()
+    if name in {"send_email", "reply_email"}:
+        to_str = str(args.get("to", "")).strip()
+        cc_str = str(args.get("cc", "")).strip()
+        subj_str = str(args.get("subject", "")).strip()
+        att_cnt = int(args.get("attachment_count", 0) or 0)
+        parts = [f"To: {to_str}"] if to_str else []
+        if cc_str:
+            parts.append(f"Cc: {cc_str}")
+        if subj_str:
+            parts.append(f"Subject: {subj_str}")
+        if att_cnt:
+            parts.append(f"Attachments: {att_cnt}")
+        return " | ".join(parts)
+    if name == "manage_mail_account":
+        act = str(args.get("action", "")).strip()
+        aid = str(args.get("account_id", "")).strip()
+        email_addr = str(args.get("email_address", "")).strip()
+        return f"{act} {aid or email_addr}".strip()
     return json.dumps(args, ensure_ascii=False, sort_keys=True)
 
 
@@ -527,8 +548,8 @@ def _session_allow_key(tool_name: str, subject: str) -> str:
     if name == "web_fetch":
         host = _extract_url_host(subject)
         return f"web_fetch:domain:{host}" if host else ""
-    if name in {"dispatch_coding_task", "resume_task"}:
-        # Never bulk-allow background worker dispatches across a session; require explicit per-dispatch approval.
+    if name in {"dispatch_coding_task", "resume_task", "send_email", "reply_email", "manage_mail_account"}:
+        # Never bulk-allow background worker dispatches, outbound emails, or mailbox config mutations across a session.
         return ""
     return f"{name}:*"
 
@@ -563,8 +584,14 @@ class PermissionGate:
             "memory-write",
             "mcp",
             "orchestrator-write",
+            "mail-send",
+            "mail-config",
         }:
             return "deny", "denied in plan mode (read-only)"
+        # Mandatory per-action interactive confirmation for outbound email & mailbox mutations:
+        # evaluated BEFORE session_allows and rules.allow so no allow rule can ever bypass [Y]/[N].
+        if tier in {"mail-send", "mail-config"}:
+            return "ask", f"explicit confirmation required ({tier})"
         for rule in self.rules.ask:
             if _match_rule(rule, tool_name, subject, per_segment=True):
                 return "ask", f"ask rule: {rule}"
@@ -600,14 +627,42 @@ class PermissionGate:
             return "ask", "shell execution requires approval"
         return "ask", f"approval required ({tier})"
 
-    async def authorize(self, tool_name: str, tier: str, args: dict[str, Any]) -> None:
+    async def authorize(
+        self,
+        tool_name: str,
+        tier: str,
+        args: dict[str, Any],
+        *,
+        detail_title: str = "",
+        detail_body: str = "",
+    ) -> None:
         if self.approval_handler is not None and self.evaluate(tool_name, tier, args)[0] == "ask":
             async with self._approval_lock:
-                await self._authorize(tool_name, tier, args)
+                await self._authorize(
+                    tool_name,
+                    tier,
+                    args,
+                    detail_title=detail_title,
+                    detail_body=detail_body,
+                )
         else:
-            await self._authorize(tool_name, tier, args)
+            await self._authorize(
+                tool_name,
+                tier,
+                args,
+                detail_title=detail_title,
+                detail_body=detail_body,
+            )
 
-    async def _authorize(self, tool_name: str, tier: str, args: dict[str, Any]) -> None:
+    async def _authorize(
+        self,
+        tool_name: str,
+        tier: str,
+        args: dict[str, Any],
+        *,
+        detail_title: str = "",
+        detail_body: str = "",
+    ) -> None:
         subject = _extract_subject(tool_name, args)
         decision, reason = self.evaluate(tool_name, tier, args)
         if decision == "allow":
@@ -638,9 +693,11 @@ class PermissionGate:
         req = ApprovalRequest(
             tool_name=tool_name,
             tier=tier,
-            summary=subject[:140] or tool_name,
+            summary=subject[:220] or tool_name,
             args=dict(args),
             session_key=sess_key,
+            detail_title=detail_title,
+            detail_body=detail_body,
         )
         outcome = await self.approval_handler(req)
         if outcome == "allow_session" and sess_key:

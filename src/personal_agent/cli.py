@@ -14,7 +14,6 @@ from .daemon import (
     DaemonStore,
     PersistentRouterSessionHandler,
     PersonalAgentDaemon,
-    TaskResumeApprovalExecutor,
     load_daemon_config,
     make_orchestrator_terminal_hook,
     probe_daemon_lock,
@@ -22,7 +21,6 @@ from .daemon import (
 from .extensions.skills import SkillCommandError
 from .mail import (
     MailEventIngestor,
-    MailSendApprovalExecutor,
     MailStore,
     build_mail_adapters_from_config,
     load_mail_config,
@@ -204,7 +202,7 @@ def main(
         orch_store = OrchestratorStore(paths.orchestrator_db_path)
         mail_cfg = load_mail_config(paths.mail_config_path)
         mail_store = MailStore(paths.mail_db_path, blobs=LocalBlobStore(paths.blobs_dir))
-        mail_adapters = build_mail_adapters_from_config(mail_cfg)
+        mail_adapters = build_mail_adapters_from_config(mail_cfg, secrets_path=paths.mail_secrets_path)
         mail_ingestors = [
             MailEventIngestor(adapter, mail_store)
             for adapter in mail_adapters.values()
@@ -249,13 +247,6 @@ def main(
             store=daemon_store,
             router_handler=router_handler,
             ingestors=mail_ingestors,
-            approval_executors=[
-                TaskResumeApprovalExecutor(orch_store),
-                MailSendApprovalExecutor(
-                    adapters_getter=lambda: build_mail_adapters_from_config(load_mail_config(paths.mail_config_path)),
-                    mail_store=mail_store,
-                ),
-            ],
             orchestrator_worker=orch_worker,
         )
         try:

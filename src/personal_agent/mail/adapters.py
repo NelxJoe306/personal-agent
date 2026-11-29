@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import imaplib
 import logging
+import mimetypes
 import re
 import select
 import smtplib
@@ -12,11 +13,13 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from email.message import EmailMessage
 from email.utils import format_datetime, formataddr, make_msgid
+from pathlib import Path
 from typing import Any, Protocol
 
 from ..daemon.models import EventPriority, EventRecord, InboundEventSpec
 from .models import (
     MailAccountConfig,
+    MailConfig,
     MailError,
     MailMessageRecord,
     OutboundEmailDraft,
@@ -29,47 +32,46 @@ from .store import MailStore
 logger = logging.getLogger(__name__)
 
 _UIDVALIDITY_RE = re.compile(r"UIDVALIDITY\s+(\d+)", re.IGNORECASE)
+MAX_OUTBOUND_ATTACHMENT_BYTES = 10 * 1024 * 1024  # 10 MiB per attachment
+MAX_OUTBOUND_TOTAL_ATTACHMENT_BYTES = 20 * 1024 * 1024  # 20 MiB total attachments
+
+
+def _maybe_disable_imap_file_buffering(conn: imaplib.IMAP4) -> None:
+    """On Python <3.14 (where imaplib reads via BufferedReader `self.file`), switch to buffering=0.
+
+    Python 3.14+ replaced `self.file` with an internal `self._readbuf` list and made `IMAP4.file`
+    a read-only deprecated property; on 3.14+ we leave `_readbuf` intact and inspect it in IDLE.
+    """
+    if hasattr(conn, "_readbuf") or isinstance(getattr(type(conn), "file", None), property):
+        return
+    if conn.sock is not None:
+        old_file = getattr(conn, "file", None)
+        conn.file = conn.sock.makefile("rb", buffering=0)
+        if old_file is not None:
+            try:
+                old_file.close()
+            except Exception:
+                pass
 
 
 class _UnbufferedIMAP4_SSL(imaplib.IMAP4_SSL):
-    """IMAP4_SSL with unbuffered socket reader so makefile() never hides IDLE bytes from select()/pending()."""
+    """IMAP4_SSL that avoids hidden BufferedReader read-ahead on Python <3.14 and works cleanly on 3.14+."""
 
     def open(self, host: str = "", port: int = imaplib.IMAP4_SSL_PORT, timeout: float | None = None) -> None:
         super().open(host, port, timeout)
-        if self.sock is not None:
-            old_file = getattr(self, "file", None)
-            self.file = self.sock.makefile("rb", buffering=0)
-            if old_file is not None:
-                try:
-                    old_file.close()
-                except Exception:
-                    pass
+        _maybe_disable_imap_file_buffering(self)
 
 
 class _UnbufferedIMAP4(imaplib.IMAP4):
-    """IMAP4 with unbuffered socket reader across open() and starttls() for safe RFC-2177 IDLE."""
+    """IMAP4 that avoids hidden BufferedReader read-ahead across open()/starttls() on Python <3.14."""
 
     def open(self, host: str = "", port: int = imaplib.IMAP4_PORT, timeout: float | None = None) -> None:
         super().open(host, port, timeout)
-        if self.sock is not None:
-            old_file = getattr(self, "file", None)
-            self.file = self.sock.makefile("rb", buffering=0)
-            if old_file is not None:
-                try:
-                    old_file.close()
-                except Exception:
-                    pass
+        _maybe_disable_imap_file_buffering(self)
 
     def starttls(self, ssl_context: ssl.SSLContext | None = None) -> tuple[str, list[bytes]]:
         res = super().starttls(ssl_context=ssl_context)
-        if self.sock is not None:
-            old_file = getattr(self, "file", None)
-            self.file = self.sock.makefile("rb", buffering=0)
-            if old_file is not None:
-                try:
-                    old_file.close()
-                except Exception:
-                    pass
+        _maybe_disable_imap_file_buffering(self)
         return res
 
 
@@ -154,6 +156,34 @@ def build_rfc5322_message(
         msg["References"] = " ".join(refs)
 
     msg.set_content(draft.body_text)
+
+    total_att_bytes = 0
+    for raw_path in draft.attachment_paths:
+        att_path = Path(raw_path)
+        if not att_path.is_file():
+            raise MailError(f"Outbound attachment file not found: {att_path}")
+        size = att_path.stat().st_size
+        if size > MAX_OUTBOUND_ATTACHMENT_BYTES:
+            raise MailError(
+                f"Attachment '{att_path.name}' ({size} bytes) exceeds per-file limit ({MAX_OUTBOUND_ATTACHMENT_BYTES} bytes)."
+            )
+        total_att_bytes += size
+        if total_att_bytes > MAX_OUTBOUND_TOTAL_ATTACHMENT_BYTES:
+            raise MailError(
+                f"Total outbound attachments ({total_att_bytes} bytes) exceed limit ({MAX_OUTBOUND_TOTAL_ATTACHMENT_BYTES} bytes)."
+            )
+        guessed, _enc = mimetypes.guess_type(att_path.name)
+        if guessed and "/" in guessed:
+            maintype, subtype = guessed.split("/", 1)
+        else:
+            maintype, subtype = "application", "octet-stream"
+        msg.add_attachment(
+            att_path.read_bytes(),
+            maintype=maintype,
+            subtype=subtype,
+            filename=att_path.name,
+        )
+
     return msg, rfc_msg_id
 
 
@@ -188,10 +218,12 @@ class ImapSmtpMailAdapter:
         self,
         account: MailAccountConfig,
         *,
+        secrets_path: Path | None = None,
         imap_factory: Callable[[MailAccountConfig], Any] | None = None,
         smtp_factory: Callable[[MailAccountConfig], Any] | None = None,
     ) -> None:
         self.account = account
+        self._secrets_path = secrets_path
         self._imap_factory = imap_factory
         self._smtp_factory = smtp_factory
 
@@ -204,11 +236,11 @@ class ImapSmtpMailAdapter:
             return self._imap_factory(self.account)
         if not self.account.imap_host:
             raise MailError(f"Mail account '{self.account.id}' is missing imap_host.")
-        password = self.account.resolve_password()
+        password = self.account.resolve_password(secrets_path=self._secrets_path)
         if not password:
             raise MailError(
                 f"Mail account '{self.account.id}' has no password configured "
-                f"(set env '{self.account.password_env}' or password)."
+                f"(configure via manage_mail_account or set env '{self.account.password_env}')."
             )
         ctx = ssl.create_default_context()
         if self.account.imap_use_ssl:
@@ -234,11 +266,11 @@ class ImapSmtpMailAdapter:
                 f"Mail account '{self.account.id}' must enable smtp_use_ssl or smtp_starttls; "
                 "cleartext SMTP authentication is forbidden."
             )
-        password = self.account.resolve_password()
+        password = self.account.resolve_password(secrets_path=self._secrets_path)
         if not password:
             raise MailError(
                 f"Mail account '{self.account.id}' has no password configured "
-                f"(set env '{self.account.password_env}' or password)."
+                f"(configure via manage_mail_account or set env '{self.account.password_env}')."
             )
         ctx = ssl.create_default_context()
         if self.account.smtp_use_ssl:
@@ -448,8 +480,10 @@ class ImapSmtpMailAdapter:
         eof_detected = False
         try:
             while time.monotonic() < deadline and not stop_check():
-                has_buffered = bool(callable(pending_fn) and pending_fn() > 0)
-                if not has_buffered:
+                readbuf = getattr(conn, "_readbuf", ())
+                has_imap_buf = bool(isinstance(readbuf, (list, tuple)) and any(readbuf))
+                has_ssl_buf = bool(callable(pending_fn) and pending_fn() > 0)
+                if not (has_imap_buf or has_ssl_buf):
                     step = min(0.5, max(0.05, deadline - time.monotonic()))
                     readable, _, _ = select.select([sock], [], [], step)
                     if not readable:
@@ -552,6 +586,33 @@ class ImapSmtpMailAdapter:
     async def send_email(self, draft: OutboundEmailDraft) -> tuple[SendReceipt, bytes]:
         return await asyncio.to_thread(self._send_email_sync, draft)
 
+    def _test_connection_sync(self) -> dict[str, Any]:
+        result: dict[str, Any] = {"account_id": self.account.id, "imap_ok": False, "idle_supported": False, "smtp_ok": False}
+        if self.account.imap_host:
+            conn = self._open_imap()
+            try:
+                result["imap_ok"] = True
+                result["idle_supported"] = self._supports_idle(conn)
+            finally:
+                try:
+                    conn.logout()
+                except Exception:
+                    pass
+        if self.account.smtp_host:
+            smtp = self._open_smtp()
+            try:
+                code, _resp = smtp.noop()
+                result["smtp_ok"] = int(code) == 250
+            finally:
+                try:
+                    smtp.quit()
+                except Exception:
+                    pass
+        return result
+
+    async def test_connection(self) -> dict[str, Any]:
+        return await asyncio.to_thread(self._test_connection_sync)
+
 
 class GmailApiMailAdapter:
     """Reserved Gmail API (OAuth2 + history.list / PubSub Pull) adapter interface for future activation."""
@@ -608,3 +669,20 @@ class MailEventIngestor:
         enqueue: Callable[[InboundEventSpec], tuple[EventRecord, bool]],
     ) -> None:
         await self.adapter.watch_and_enqueue(stop_event, self.store, enqueue)
+
+
+def build_mail_adapters_from_config(
+    config: MailConfig,
+    *,
+    secrets_path: Path | None = None,
+) -> dict[str, MailAdapter]:
+    """Instantiate configured mail adapters keyed by account_id."""
+    adapters: dict[str, MailAdapter] = {}
+    for acc in config.accounts:
+        if not acc.enabled:
+            continue
+        if acc.adapter == "imap_smtp":
+            adapters[acc.id] = ImapSmtpMailAdapter(acc, secrets_path=secrets_path)
+        elif acc.adapter == "gmail_api":
+            adapters[acc.id] = GmailApiMailAdapter(acc)
+    return adapters

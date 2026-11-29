@@ -78,12 +78,13 @@ def make_orchestrator_terminal_hook(daemon_store: DaemonStore) -> Callable[[Any]
                 source="orchestrator",
                 event_type="orchestrator.needs_human",
                 dedupe_key=f"orch:{outcome.task_id}:{outcome.run_id}:needs_human",
-                title=f"Coding task {outcome.task_id} needs human approval/guidance",
-                summary=str(outcome.detail or "Escalated to needs_human after verification/delivery issue."),
+                title=f"Coding task {outcome.task_id} needs human guidance",
+                summary=(
+                    f"{outcome.detail or 'Escalated to needs_human after verification/delivery issue.'}\n"
+                    f"Ask the interactive agent to resume task {outcome.task_id} (confirmed via [Y]/[N])."
+                ),
                 priority=EventPriority.HIGH,
                 payload={"task_id": outcome.task_id, "run_id": outcome.run_id, "attempt": outcome.attempt},
-                approval_kind="task_resume",
-                approval_payload={"task_id": outcome.task_id, "extra_attempts": 1},
             )
             daemon_store.enqueue_event(spec)
 
