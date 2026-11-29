@@ -72,18 +72,36 @@ class SkillsPromptsExtension:
         global_skills_dir: Path,
         global_prompts_dir: Path,
         workspace: Path,
+        extra_skill_paths: Sequence[Path | str] = (),
         trusted_workspaces_path: Path | None = None,
         trust_workspace: bool = False,
     ) -> None:
         self.global_skills_dir = global_skills_dir
         self.global_prompts_dir = global_prompts_dir
         self.workspace = workspace.resolve()
+        self.extra_skill_paths: tuple[Path, ...] = self._normalize_extra_paths(extra_skill_paths)
         self.trusted_workspaces_path = trusted_workspaces_path
         self._explicit_trust = trust_workspace
         self.skills: list[Skill] = []
         self.prompts: list[PromptTemplate] = []
         self.diagnostics: list[str] = []
+        self._skill_roots_by_key: dict[str, Path] = {}
         self.reload()
+
+    @staticmethod
+    def _normalize_extra_paths(paths: Sequence[Path | str]) -> tuple[Path, ...]:
+        result: list[Path] = []
+        for raw in paths:
+            text = str(raw).strip()
+            if not text:
+                continue
+            candidate = Path(text).expanduser()
+            if candidate not in result:
+                result.append(candidate)
+        return tuple(result)
+
+    def set_extra_skill_paths(self, paths: Sequence[Path | str]) -> None:
+        self.extra_skill_paths = self._normalize_extra_paths(paths)
 
     @property
     def is_workspace_trusted(self) -> bool:
@@ -109,8 +127,10 @@ class SkillsPromptsExtension:
 
     @property
     def skill_roots(self) -> tuple[tuple[str, Path], ...]:
-        """Global skills always load; workspace skills (.personal-agent/skills & outer skills/) require trust."""
+        """Global & configured external skills always load; workspace skills require trust."""
         roots: list[tuple[str, Path]] = [("global", self.global_skills_dir)]
+        for ext_path in self.extra_skill_paths:
+            roots.append(("external", ext_path))
         if self.is_workspace_trusted:
             roots.append(("workspace-hidden", self.workspace / ".personal-agent" / "skills"))
             roots.append(("workspace", self.workspace / "skills"))
@@ -127,25 +147,39 @@ class SkillsPromptsExtension:
 
     def reload(self) -> tuple[list[Skill], list[PromptTemplate], list[str]]:
         diagnostics: list[str] = []
-        # Case-insensitive keys; global items cannot be silently shadowed by workspace items.
+        # Case-insensitive keys; precedence: global > external (config.json) > workspace.
         skills_by_key: dict[str, Skill] = {}
+        skill_roots_by_key: dict[str, Path] = {}
         for source_label, root in self.skill_roots:
             if not root.exists():
+                if source_label == "external":
+                    diagnostics.append(f"Skipped external skill path (not found): {root}")
                 continue
-            for item in load_skills(root, source_label, diagnostics):
-                if not _is_safe_contained_file(item.path, root):
+            # For explicitly configured external skill roots (e.g. versioned app junctions such as
+            # ~/.agents/skills/ego-browser -> active_version_dir), resolve the root boundary once while
+            # still rejecting any symlink/junction inside the skill directory from escaping it.
+            effective_root = root.resolve() if source_label == "external" else root
+            for item in load_skills(effective_root, source_label, diagnostics):
+                if not _is_safe_contained_file(item.path, effective_root):
                     diagnostics.append(
-                        f"Skipped skill '{item.name}' ({source_label}): symlink or path outside {root}"
+                        f"Skipped skill '{item.name}' ({source_label}): symlink or path outside {effective_root}"
                     )
                     continue
                 key = item.name.lower()
                 existing = skills_by_key.get(key)
-                if existing is not None and existing.plugin == "global" and source_label != "global":
-                    diagnostics.append(
-                        f"Skipped workspace skill '{item.name}': cannot override global skill '{existing.name}'"
-                    )
-                    continue
+                if existing is not None:
+                    if existing.plugin == "global" and source_label != "global":
+                        diagnostics.append(
+                            f"Skipped {source_label} skill '{item.name}': cannot override global skill '{existing.name}'"
+                        )
+                        continue
+                    if existing.plugin == "external" and source_label not in {"global", "external"}:
+                        diagnostics.append(
+                            f"Skipped workspace skill '{item.name}': cannot override external skill '{existing.name}'"
+                        )
+                        continue
                 skills_by_key[key] = item
+                skill_roots_by_key[key] = effective_root
 
         prompts_by_key: dict[str, PromptTemplate] = {}
         for source_label, root in self.prompt_roots:
@@ -167,6 +201,7 @@ class SkillsPromptsExtension:
                 prompts_by_key[key] = item
 
         self.skills = sorted(skills_by_key.values(), key=lambda s: s.name.lower())
+        self._skill_roots_by_key = skill_roots_by_key
         self.prompts = sorted(prompts_by_key.values(), key=lambda p: p.name.lower())
         self.diagnostics = diagnostics
         return self.skills, self.prompts, self.diagnostics
@@ -243,7 +278,7 @@ class SkillsPromptsExtension:
                 raise PermissionError(
                     f"Skill '{skill.name}' has disable_model_invocation=true; only the user may invoke /skill:{skill.name}."
                 )
-            root = dict(ext.skill_roots).get(skill.plugin)
+            root = ext._skill_roots_by_key.get(skill.name.lower()) or dict(ext.skill_roots).get(skill.plugin)
             if root is None or not _is_safe_contained_file(skill.path, root):
                 raise PermissionError(f"Skill '{skill.name}' is outside its allowed directory.")
             if path is None:

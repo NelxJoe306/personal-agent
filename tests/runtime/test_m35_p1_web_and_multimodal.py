@@ -353,69 +353,7 @@ def test_web_fetch_allowlist_rule_matches_exact_and_subdomain(tmp_path: Path) ->
 
 
 # ---------------------------------------------------------------------------
-# 3. web_search (Tavily Key + MCP Guidance)
-# ---------------------------------------------------------------------------
-
-
-def test_web_search_unconfigured_guides_tavily_or_mcp(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv("TAVILY_API_KEY", raising=False)
-    gate = PermissionGate(mode="default")
-    tools = create_web_tools(permission_gate=gate)
-    web_search = _tool_by_name(tools, "web_search")
-
-    msg = _text_of(_exec_tool(web_search, query="python 3.14 release notes"))
-    assert "TAVILY_API_KEY" in msg
-    assert "mcp.json" in msg
-
-
-def test_web_search_tavily_success_and_strict_mode_gate(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:9")
-    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:9")
-    captured: list[dict[str, Any]] = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        captured.append(json.loads(request.content.decode("utf-8")))
-        return httpx.Response(
-            200,
-            json={
-                "answer": "Python 3.14 adds deferred annotations.",
-                "results": [
-                    {
-                        "title": "What's New in Python 3.14",
-                        "url": "https://docs.python.org/3.14/whatsnew/",
-                        "content": "PEP 649 deferred evaluation of annotations.",
-                    }
-                ],
-            },
-        )
-
-    gate_default = PermissionGate(mode="default")
-    tools = create_web_tools(
-        permission_gate=gate_default,
-        transport=httpx.MockTransport(handler),
-        tavily_api_key="tvly-test-key",
-    )
-    web_search = _tool_by_name(tools, "web_search")
-    out = _text_of(_exec_tool(web_search, query="python 3.14", max_results=3))
-    assert '<untrusted_web_search query="python 3.14">' in out
-    assert "PEP 649 deferred evaluation of annotations." in out
-    assert "https://docs.python.org/3.14/whatsnew/" in out
-    assert captured[0]["api_key"] == "tvly-test-key"
-    assert captured[0]["max_results"] == 3
-
-    # Strict mode requires approval for web_search
-    gate_strict = PermissionGate(mode="strict")
-    strict_tools = create_web_tools(
-        permission_gate=gate_strict,
-        transport=httpx.MockTransport(handler),
-        tavily_api_key="tvly-test-key",
-    )
-    with pytest.raises(PermissionError, match="Approval required"):
-        _exec_tool(_tool_by_name(strict_tools, "web_search"), query="python 3.14")
-
-
-# ---------------------------------------------------------------------------
-# 4. Multimodal Images + Word / PPT / Excel / PDF Reading
+# 3. Multimodal Images + Word / PPT / Excel / PDF Reading
 # ---------------------------------------------------------------------------
 
 
@@ -591,10 +529,12 @@ def test_role_tool_assembly_mounts_web_tools_for_interactive_and_verifier_not_wo
         verifier_names = {t.name for t in rt._assemble_tools(role="verifier")}
         worker_names = {t.name for t in rt._assemble_tools(role="coding_worker")}
 
-        assert {"web_search", "web_fetch"}.issubset(interactive_names)
-        assert {"web_search", "web_fetch"}.issubset(verifier_names)
-        assert "web_search" not in worker_names
+        assert "web_fetch" in interactive_names
+        assert "web_fetch" in verifier_names
         assert "web_fetch" not in worker_names
+        assert "web_search" not in interactive_names
+        assert "web_search" not in verifier_names
+        assert "web_search" not in worker_names
     finally:
         asyncio.run(rt.aclose())
 
