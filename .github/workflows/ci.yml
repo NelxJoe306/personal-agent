@@ -57,4 +57,4 @@ jobs:
 
       - name: Run tests
         working-directory: personal-agent
-        run: uv run --no-sync pytest -q
+        run: uv run --no-sync pytest -n auto --maxprocesses=4 -q
