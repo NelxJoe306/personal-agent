@@ -763,6 +763,25 @@ async def test_pr27_review_fixes_idle_ssl_pending_eof_oversized_eml_executor_exp
     assert not select_called
     assert b"DONE\r\n" in ssl_conn.sent
 
+    # 1a-bis. Python 3.14+ imaplib._readbuf buffered bytes also wake IDLE immediately without select()
+    class _RawReadbufConn(_RawIdleConn):
+        def __init__(self, sock: Any, lines: list[bytes]) -> None:
+            super().__init__(sock, lines)
+            self._readbuf = [b"* 8 EXISTS\r\n"]
+
+        def _get_line(self) -> bytes:
+            line = super()._get_line()
+            if line == b"* 8 EXISTS":
+                self._readbuf.clear()
+            return line
+
+    readbuf_conn = _RawReadbufConn(
+        _FakeSSLSocket(pending_bytes=0),
+        [b"+ idling", b"* 8 EXISTS", b"A001 OK IDLE terminated"],
+    )
+    assert adapter._idle_wait_once_sync(readbuf_conn, lambda: False) is True
+    assert not select_called
+
     # 1b. _idle_wait_once_sync immediately raises MailError on remote EOF (b"") instead of 100% CPU spin
     monkeypatch.setattr(_select, "select", lambda r, _w, _e, _t: (r, [], []))
     eof_conn = _RawIdleConn(_FakeSSLSocket(pending_bytes=0), [b"+ idling", b""])

@@ -31,45 +31,42 @@ logger = logging.getLogger(__name__)
 _UIDVALIDITY_RE = re.compile(r"UIDVALIDITY\s+(\d+)", re.IGNORECASE)
 
 
+def _maybe_disable_imap_file_buffering(conn: imaplib.IMAP4) -> None:
+    """On Python <3.14 (where imaplib reads via BufferedReader `self.file`), switch to buffering=0.
+
+    Python 3.14+ replaced `self.file` with an internal `self._readbuf` list and made `IMAP4.file`
+    a read-only deprecated property; on 3.14+ we leave `_readbuf` intact and inspect it in IDLE.
+    """
+    if hasattr(conn, "_readbuf") or isinstance(getattr(type(conn), "file", None), property):
+        return
+    if conn.sock is not None:
+        old_file = getattr(conn, "file", None)
+        conn.file = conn.sock.makefile("rb", buffering=0)
+        if old_file is not None:
+            try:
+                old_file.close()
+            except Exception:
+                pass
+
+
 class _UnbufferedIMAP4_SSL(imaplib.IMAP4_SSL):
-    """IMAP4_SSL with unbuffered socket reader so makefile() never hides IDLE bytes from select()/pending()."""
+    """IMAP4_SSL that avoids hidden BufferedReader read-ahead on Python <3.14 and works cleanly on 3.14+."""
 
     def open(self, host: str = "", port: int = imaplib.IMAP4_SSL_PORT, timeout: float | None = None) -> None:
         super().open(host, port, timeout)
-        if self.sock is not None:
-            old_file = getattr(self, "file", None)
-            self.file = self.sock.makefile("rb", buffering=0)
-            if old_file is not None:
-                try:
-                    old_file.close()
-                except Exception:
-                    pass
+        _maybe_disable_imap_file_buffering(self)
 
 
 class _UnbufferedIMAP4(imaplib.IMAP4):
-    """IMAP4 with unbuffered socket reader across open() and starttls() for safe RFC-2177 IDLE."""
+    """IMAP4 that avoids hidden BufferedReader read-ahead across open()/starttls() on Python <3.14."""
 
     def open(self, host: str = "", port: int = imaplib.IMAP4_PORT, timeout: float | None = None) -> None:
         super().open(host, port, timeout)
-        if self.sock is not None:
-            old_file = getattr(self, "file", None)
-            self.file = self.sock.makefile("rb", buffering=0)
-            if old_file is not None:
-                try:
-                    old_file.close()
-                except Exception:
-                    pass
+        _maybe_disable_imap_file_buffering(self)
 
     def starttls(self, ssl_context: ssl.SSLContext | None = None) -> tuple[str, list[bytes]]:
         res = super().starttls(ssl_context=ssl_context)
-        if self.sock is not None:
-            old_file = getattr(self, "file", None)
-            self.file = self.sock.makefile("rb", buffering=0)
-            if old_file is not None:
-                try:
-                    old_file.close()
-                except Exception:
-                    pass
+        _maybe_disable_imap_file_buffering(self)
         return res
 
 
@@ -448,8 +445,10 @@ class ImapSmtpMailAdapter:
         eof_detected = False
         try:
             while time.monotonic() < deadline and not stop_check():
-                has_buffered = bool(callable(pending_fn) and pending_fn() > 0)
-                if not has_buffered:
+                readbuf = getattr(conn, "_readbuf", ())
+                has_imap_buf = bool(isinstance(readbuf, (list, tuple)) and any(readbuf))
+                has_ssl_buf = bool(callable(pending_fn) and pending_fn() > 0)
+                if not (has_imap_buf or has_ssl_buf):
                     step = min(0.5, max(0.05, deadline - time.monotonic()))
                     readable, _, _ = select.select([sock], [], [], step)
                     if not readable:
