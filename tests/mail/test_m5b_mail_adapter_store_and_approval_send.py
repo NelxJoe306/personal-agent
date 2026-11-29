@@ -1375,16 +1375,172 @@ async def test_manage_mail_account_presets_secrets_and_tui_collapsible_approval(
         assert "notes.txt" in detail_text
         assert "Final tail marker XYZ123" in detail_text
 
-        # Press 'v' to expand collapsible email preview, then 'y' to confirm and send!
+        # Press 'v' to expand collapsible email preview (auto-focusing scroll area), then 'y' to confirm and send!
         await pilot.press("v")
         await pilot.pause()
         assert detail.collapsed is False
+        assert app.focused is app.query_one("#approval-detail-scroll")
 
         await pilot.press("y")
         result_json = json.loads(await send_task)
         assert result_json["status"] == "sent"
         assert len(sent_log) == 1
         assert detail.has_class("visible") is False
+
+
+@pytest.mark.asyncio
+async def test_pr28_review_fixes_allow_bypass_mail_config_update_ports_secrets_focus_and_dedup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from personal_agent.mail import save_mail_config, save_mail_secret
+    from personal_agent.mail import tools as mail_tools_mod
+    from personal_agent.permissions import PermissionRules, is_sensitive_workspace_path
+
+    # P2 #1: mail_secrets.json is hard-denied as L3 sensitive file
+    assert is_sensitive_workspace_path("mail_secrets.json") is True
+    assert is_sensitive_workspace_path("sub/mail_secrets.json") is True
+
+    paths = AgentPaths(home=tmp_path / "pr28_rev_home")
+    existing_acc = MailAccountConfig(
+        id="corp_mail",
+        adapter="imap_smtp",
+        email_address="alice@corp.example",
+        display_name="Alice Corp",
+        imap_host="imap.corp.example",
+        imap_port=993,
+        imap_use_ssl=True,
+        imap_folder="WorkInbox",
+        smtp_host="smtp.corp.example",
+        smtp_port=465,
+        smtp_use_ssl=True,
+        smtp_starttls=False,
+        username="corp\\alice_login",
+        password_env="CORP_MAIL_PW",
+        idle_enabled=False,
+    )
+    save_mail_config(paths.mail_config_path, MailConfig(accounts=(existing_acc,)))
+    save_mail_secret(paths.mail_secrets_path, "corp_mail", "existing-secret")
+
+    sent_log: list[dict[str, Any]] = []
+    adapter = ImapSmtpMailAdapter(
+        existing_acc,
+        secrets_path=paths.mail_secrets_path,
+        smtp_factory=lambda _acc: _FakeSMTPClient(sent_log),
+    )
+
+    rt = AgentRuntime(
+        cwd=tmp_path,
+        paths=paths,
+        provider=ScriptedProvider([]),
+        model="mock",
+        auto_start_orchestrator=False,
+        mail_adapters={"corp_mail": adapter},
+    )
+    try:
+        # P1 #1: Broad allow rules MUST NOT bypass mail-send or mail-config confirmation (even headless)
+        rt.permissions.rules = PermissionRules(allow=("*", "send_email(*)", "manage_mail_account(*)"))
+        tools = {t.name: t for t in rt._tools}
+        with pytest.raises(PermissionError, match="Approval required"):
+            await tools["send_email"].execute(
+                {"to": "bob@example.org", "subject": "No Bypass", "body": "Blocked"},
+                None,
+            )
+        with pytest.raises(PermissionError, match="Approval required"):
+            await tools["manage_mail_account"].execute(
+                {"action": "set", "email_address": "alice@corp.example", "display_name": "New Name"},
+                None,
+            )
+        assert len(sent_log) == 0
+
+        # Attach interactive approver for remaining assertions
+        reqs: list[Any] = []
+
+        async def _approve(req: Any) -> Any:
+            reqs.append(req)
+            return "allow_once"
+
+        rt.set_approval_handler(_approve)
+
+        # P1 #3: Updating existing account by email_address ONLY (omitting account_id) preserves custom fields!
+        upd = json.loads(
+            await tools["manage_mail_account"].execute(
+                {"action": "set", "email_address": "alice@corp.example", "display_name": "Alice Updated"},
+                None,
+            )
+        )
+        assert upd["status"] == "updated"
+        assert upd["account_id"] == "corp_mail"
+        assert "更新已有账号" in reqs[-1].detail_body
+        assert "保留已有密码" in reqs[-1].detail_body
+        reloaded = load_mail_config(paths.mail_config_path).get_account("corp_mail")
+        assert reloaded is not None
+        assert reloaded.display_name == "Alice Updated"
+        assert reloaded.username == "corp\\alice_login"
+        assert reloaded.imap_folder == "WorkInbox"
+        assert reloaded.password_env == "CORP_MAIL_PW"
+        assert reloaded.idle_enabled is False
+
+        # P1 #4a: Explicit smtp_port=587 on Gmail uses STARTTLS; explicit smtp_port=465 on Outlook uses SSL
+        await tools["manage_mail_account"].execute(
+            {
+                "action": "set",
+                "account_id": "g587",
+                "email_address": "test@gmail.com",
+                "smtp_host": "smtp.gmail.com",
+                "smtp_port": 587,
+            },
+            None,
+        )
+        g587 = load_mail_config(paths.mail_config_path).get_account("g587")
+        assert g587 is not None and g587.smtp_starttls is True and g587.smtp_use_ssl is False
+
+        await tools["manage_mail_account"].execute(
+            {
+                "action": "set",
+                "account_id": "o465",
+                "email_address": "test@outlook.com",
+                "smtp_port": 465,
+            },
+            None,
+        )
+        o465 = load_mail_config(paths.mail_config_path).get_account("o465")
+        assert o465 is not None and o465.smtp_use_ssl is True and o465.smtp_starttls is False
+
+        # P1 #4b: Custom domain without imap_host/smtp_host raises ValueError instead of saving broken empty hosts
+        with pytest.raises(ValueError, match="explicit imap_host and smtp_host"):
+            await tools["manage_mail_account"].execute(
+                {"action": "set", "email_address": "me@unknown-corp.example"},
+                None,
+            )
+
+        # P2 #1 & #3: mail_secrets.json blocked as attachment; duplicate attachment paths deduplicated before size check
+        (tmp_path / "mail_secrets.json").write_text('{"x": "secret"}', encoding="utf-8")
+        with pytest.raises(PermissionError, match="L3 sensitive"):
+            await tools["send_email"].execute(
+                {"to": "bob@example.org", "subject": "Secret", "body": "no", "attachments": ["mail_secrets.json"]},
+                None,
+            )
+
+        small_file = tmp_path / "dup.bin"
+        small_file.write_bytes(b"A" * 60)
+        monkeypatch.setattr(mail_tools_mod, "MAX_OUTBOUND_TOTAL_ATTACHMENT_BYTES", 100)
+        dup_send = json.loads(
+            await tools["send_email"].execute(
+                {
+                    "to": "bob@example.org",
+                    "subject": "Dedup Att",
+                    "body": "ok",
+                    "account_id": "corp_mail",
+                    "attachments": ["dup.bin", "./dup.bin"],
+                },
+                None,
+            )
+        )
+        assert dup_send["status"] == "sent"
+        assert len(dup_send["attachments"]) == 1
+    finally:
+        await rt.aclose()
 
 
 

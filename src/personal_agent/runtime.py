@@ -633,8 +633,8 @@ class AgentRuntime:
             return "router"
         return "verifier" if self.permissions.mode == "plan" else "interactive"
 
-    def _create_daemon_tools(self, *, include_propose: bool = False) -> list[Any]:
-        """Read-only inbox/approval inspection tools (models can NEVER self-approve pending_approvals)."""
+    def _create_daemon_tools(self) -> list[Any]:
+        """Read-only inbox inspection tools."""
         import json as _json
 
         runtime = self
@@ -667,39 +667,7 @@ class AgentRuntime:
             return _json.dumps(payload, ensure_ascii=False, indent=2)
 
         setattr(list_inbox, "permission_tier", "read-only")
-        result_tools: list[Any] = [list_inbox]
-
-        if include_propose:
-            @tool
-            async def propose_approval(
-                kind: str,
-                title: str,
-                summary: str,
-                payload: dict[str, Any] | None = None,
-            ) -> str:
-                """Propose a non-privileged action draft into pending_approvals for explicit human approval."""
-                clean_kind = kind.strip().lower()
-                if clean_kind in {"task_resume", "mail_send"}:
-                    raise PermissionError(
-                        f"Router role cannot directly propose privileged approval kind '{clean_kind}'; use 'custom' or 'mail_draft'."
-                    )
-                await runtime.permissions.authorize("propose_approval", "session-state", {"kind": clean_kind, "title": title})
-                rec, created = await asyncio.to_thread(
-                    runtime.daemon_store.create_approval,
-                    kind=clean_kind or "custom",
-                    title=title,
-                    summary=summary,
-                    payload=payload or {},
-                    session_id=runtime.session.id,
-                )
-                return _json.dumps(
-                    {"id": rec.id, "status": rec.status.value, "created": created},
-                    ensure_ascii=False,
-                )
-
-            setattr(propose_approval, "permission_tier", "session-state")
-            result_tools.append(propose_approval)
-        return result_tools
+        return [list_inbox]
 
     def reload_mail_config(self) -> MailConfig:
         """Hot-reload ~/.personal-agent/mail.json unless a MailConfig was explicitly injected."""
@@ -759,7 +727,7 @@ class AgentRuntime:
                 *web_tools,
                 *readonly_harness,
                 *readonly_mail,
-                *self._create_daemon_tools(include_propose=False),
+                *self._create_daemon_tools(),
                 self.skills_ext.create_skill_tool(permission_gate=self.permissions),
                 self._create_plan_tool(),
             ]
@@ -777,7 +745,7 @@ class AgentRuntime:
             ]
             return [
                 *readonly_orch,
-                *self._create_daemon_tools(include_propose=True),
+                *self._create_daemon_tools(),
             ]
         if active_role == "coding_worker":
             return [t for t in coding if self.allow_shell or t.name != "bash"]
@@ -815,7 +783,7 @@ class AgentRuntime:
             *mail_tools,
             lightweight_subagent_tool,
             *orchestrator_tools,
-            *self._create_daemon_tools(include_propose=False),
+            *self._create_daemon_tools(),
             self.skills_ext.create_skill_tool(permission_gate=self.permissions),
             self._create_plan_tool(),
         ]

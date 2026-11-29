@@ -74,6 +74,9 @@ def _resolve_safe_attachments(
             raise PermissionError(f"Refusing to attach L3 sensitive secret file: {rel_posix}")
         if not candidate.is_file():
             raise FileNotFoundError(f"Attachment file not found: {rel_posix}")
+        resolved_str = str(candidate)
+        if resolved_str in resolved_paths:
+            continue
         size = candidate.stat().st_size
         if size > MAX_OUTBOUND_ATTACHMENT_BYTES:
             raise ValueError(
@@ -84,10 +87,8 @@ def _resolve_safe_attachments(
             raise ValueError(
                 f"Total attachment size ({total_size} bytes) exceeds max allowed ({MAX_OUTBOUND_TOTAL_ATTACHMENT_BYTES} bytes)."
             )
-        resolved_str = str(candidate)
-        if resolved_str not in resolved_paths:
-            resolved_paths.append(resolved_str)
-            display_lines.append(f"{candidate.name} ({size:,} bytes · {rel_posix})")
+        resolved_paths.append(resolved_str)
+        display_lines.append(f"{candidate.name} ({size:,} bytes · {rel_posix})")
     return tuple(resolved_paths), display_lines
 
 
@@ -538,12 +539,16 @@ def create_mail_tools(
 
         # act == "set" (create or update)
         disk_cfg = load_mail_config(mail_config_path)
-        existing = disk_cfg.get_account(account_id) if account_id.strip() else None
+        existing = disk_cfg.get_account(account_id.strip()) if account_id.strip() else None
+        if existing is None and email_address.strip():
+            existing = disk_cfg.get_account(email_address.strip())
         resolved_email = validate_email_address(
             email_address.strip() or (existing.email_address if existing is not None else ""),
             field_name="email_address",
         )
         resolved_id = account_id.strip() or (existing.id if existing is not None else _default_account_id(resolved_email))
+        if existing is None:
+            existing = disk_cfg.get_account(resolved_id)
 
         preset_info = infer_mail_provider_preset(resolved_email)
         preset_name = preset_info[0] if preset_info is not None else "custom"
@@ -555,10 +560,16 @@ def create_mail_tools(
 
         final_smtp_host = smtp_host.strip() or (existing.smtp_host if existing is not None else "") or str(preset.get("smtp_host", ""))
         final_smtp_port = smtp_port if smtp_port > 0 else (existing.smtp_port if existing is not None else int(preset.get("smtp_port", 465)))
-        if smtp_starttls:
+        if not final_imap_host or not final_smtp_host:
+            raise ValueError(
+                f"No built-in IMAP/SMTP preset for '{resolved_email}'; "
+                "please provide explicit imap_host and smtp_host."
+            )
+
+        if smtp_starttls or smtp_port == 587:
             final_smtp_ssl, final_smtp_starttls = False, True
-        elif smtp_port == 587 and not smtp_host.strip():
-            final_smtp_ssl, final_smtp_starttls = False, True
+        elif smtp_port == 465:
+            final_smtp_ssl, final_smtp_starttls = True, False
         elif existing is not None and not smtp_host.strip() and smtp_port <= 0:
             final_smtp_ssl, final_smtp_starttls = existing.smtp_use_ssl, existing.smtp_starttls
         elif preset:
@@ -569,6 +580,11 @@ def create_mail_tools(
             final_smtp_starttls = final_smtp_port == 587
 
         final_display = display_name.strip() or (existing.display_name if existing is not None else "Personal Agent")
+        final_username = (
+            existing.username
+            if (existing is not None and resolved_email.lower() == existing.email_address.lower() and existing.username)
+            else resolved_email
+        )
         clean_pw = password.strip()
         if preset_name == "gmail" and clean_pw:
             # Strip spaces from Google's 16-char App Password format (xxxx xxxx xxxx xxxx)
@@ -589,7 +605,7 @@ def create_mail_tools(
             smtp_port=final_smtp_port,
             smtp_use_ssl=final_smtp_ssl,
             smtp_starttls=final_smtp_starttls,
-            username=resolved_email,
+            username=final_username,
             password_env=existing.password_env if existing is not None else "",
             idle_enabled=existing.idle_enabled if existing is not None else True,
             enabled=enabled,
@@ -623,9 +639,11 @@ def create_mail_tools(
             ),
         )
 
+        # Re-read disk config after async approval prompt to avoid TOCTOU clobbering concurrent changes
+        latest_cfg = load_mail_config(mail_config_path)
         updated_accounts: list[MailAccountConfig] = []
         replaced = False
-        for a in disk_cfg.accounts:
+        for a in latest_cfg.accounts:
             if a.id == new_account.id:
                 updated_accounts.append(new_account)
                 replaced = True
@@ -634,7 +652,7 @@ def create_mail_tools(
         if not replaced:
             updated_accounts.append(new_account)
 
-        new_cfg = disk_cfg.model_copy(update={"accounts": tuple(updated_accounts)})
+        new_cfg = latest_cfg.model_copy(update={"accounts": tuple(updated_accounts)})
         await asyncio.to_thread(save_mail_config, mail_config_path, new_cfg)
         if clean_pw:
             await asyncio.to_thread(save_mail_secret, mail_secrets_path, new_account.id, clean_pw)

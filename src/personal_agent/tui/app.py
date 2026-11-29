@@ -1096,6 +1096,8 @@ class PersonalAgentApp(App[None]):
                 detail_box = self.query_one("#approval-detail", Collapsible)
                 if detail_box.has_class("visible"):
                     detail_box.collapsed = not detail_box.collapsed
+                    if not detail_box.collapsed:
+                        self.query_one("#approval-detail-scroll", VerticalScroll).focus()
                     event.prevent_default()
                     event.stop()
                     return

@@ -68,6 +68,7 @@ _SENSITIVE_FILENAMES_EXACT: frozenset[str] = frozenset({
     ".envrc",
     ".git-credentials",
     "credentials.json",
+    "mail_secrets.json",
     ".netrc",
     ".npmrc",
     ".pypirc",
@@ -587,6 +588,10 @@ class PermissionGate:
             "mail-config",
         }:
             return "deny", "denied in plan mode (read-only)"
+        # Mandatory per-action interactive confirmation for outbound email & mailbox mutations:
+        # evaluated BEFORE session_allows and rules.allow so no allow rule can ever bypass [Y]/[N].
+        if tier in {"mail-send", "mail-config"}:
+            return "ask", f"explicit confirmation required ({tier})"
         for rule in self.rules.ask:
             if _match_rule(rule, tool_name, subject, per_segment=True):
                 return "ask", f"ask rule: {rule}"
@@ -620,8 +625,6 @@ class PermissionGate:
             if self.mode == "default" and _is_safe_readonly_shell(subject):
                 return "allow", "safe read-only shell command"
             return "ask", "shell execution requires approval"
-        if tier in {"mail-send", "mail-config"}:
-            return "ask", f"explicit confirmation required ({tier})"
         return "ask", f"approval required ({tier})"
 
     async def authorize(

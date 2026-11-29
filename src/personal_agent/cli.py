@@ -14,7 +14,6 @@ from .daemon import (
     DaemonStore,
     PersistentRouterSessionHandler,
     PersonalAgentDaemon,
-    TaskResumeApprovalExecutor,
     load_daemon_config,
     make_orchestrator_terminal_hook,
     probe_daemon_lock,
@@ -248,9 +247,6 @@ def main(
             store=daemon_store,
             router_handler=router_handler,
             ingestors=mail_ingestors,
-            approval_executors=[
-                TaskResumeApprovalExecutor(orch_store),
-            ],
             orchestrator_worker=orch_worker,
         )
         try:
