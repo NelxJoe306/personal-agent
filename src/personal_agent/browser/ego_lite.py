@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import sys
 from pathlib import Path
 
 from .base import BrowserConfig, BrowserStatus, ResolvedBrowserPaths
+
+_SKILL_NAME_RE = re.compile(r"(?m)^\s*name\s*:\s*['\"]?([^'\"\r\n#]+?)['\"]?\s*$")
 
 
 def _strip_user_path(raw: str) -> str:
@@ -29,8 +32,21 @@ def _find_binary_in_dir(directory: Path) -> Path | None:
     return None
 
 
-def _has_skill_md(directory: Path) -> bool:
-    return directory.is_dir() and (directory / "SKILL.md").is_file()
+def _has_matching_skill_md(directory: Path, expected_skill_name: str) -> bool:
+    skill_md = directory / "SKILL.md"
+    if not (directory.is_dir() and skill_md.is_file()):
+        return False
+    try:
+        head = skill_md.read_text(encoding="utf-8")[:2048]
+    except OSError:
+        return False
+    if not head.lstrip().startswith("---"):
+        return False
+    parts = head.split("---", 2)
+    if len(parts) < 3:
+        return False
+    match = _SKILL_NAME_RE.search(parts[1])
+    return match is not None and match.group(1).strip().lower() == expected_skill_name.lower()
 
 
 class EgoLiteBrowserAdapter:
@@ -93,9 +109,15 @@ class EgoLiteBrowserAdapter:
                         return found
         return None
 
-    def _detect_skill_dir(self, extra_candidates: list[Path] | None = None) -> Path | None:
-        for candidate in [*(extra_candidates or []), *self._default_skill_candidates()]:
-            if _has_skill_md(candidate):
+    def _detect_skill_dir(
+        self,
+        extra_candidates: list[Path] | None = None,
+        *,
+        include_defaults: bool = True,
+    ) -> Path | None:
+        pool = [*(extra_candidates or []), *(self._default_skill_candidates() if include_defaults else [])]
+        for candidate in pool:
+            if _has_matching_skill_md(candidate, self.skill_name):
                 return candidate
         return None
 
@@ -132,15 +154,16 @@ class EgoLiteBrowserAdapter:
 
         extra_bin_dirs: list[Path] = []
         extra_skill_dirs: list[Path] = []
+        matched_binary_in_user_path = False
 
         if candidate.is_file():
             if candidate.name.lower() == "skill.md":
                 skill_dir = candidate.parent
                 extra_skill_dirs.append(skill_dir)
-                # Walk up to check sibling binary (e.g. <version>/ego-skills/ego-browser/SKILL.md)
                 for anc in (skill_dir.parent, skill_dir.parent.parent):
                     extra_bin_dirs.append(anc)
             elif candidate.name.lower() in {n.lower() for n in _binary_names()}:
+                matched_binary_in_user_path = True
                 bin_dir = candidate.parent
                 extra_bin_dirs.append(bin_dir)
                 extra_skill_dirs.extend(self._skill_candidates_from_dir(bin_dir))
@@ -151,19 +174,23 @@ class EgoLiteBrowserAdapter:
                 )
         else:
             # Directory: could be skill dir, ego-skills dir, active_version_dir, or Application dir
-            extra_bin_dirs.append(candidate)
+            candidate_bin_dirs: list[Path] = [candidate]
             if candidate.is_dir():
                 for child in sorted(candidate.iterdir(), reverse=True):
                     if child.is_dir():
-                        extra_bin_dirs.append(child)
+                        candidate_bin_dirs.append(child)
+            matched_binary_in_user_path = any(_find_binary_in_dir(d) is not None for d in candidate_bin_dirs)
+            extra_bin_dirs.extend(candidate_bin_dirs)
             extra_skill_dirs.extend(self._skill_candidates_from_dir(candidate))
             # Also check parent/grandparent if user pasted a nested ego-skills/ego-browser dir
             extra_bin_dirs.extend([candidate.parent, candidate.parent.parent])
 
-        skill_path = self._detect_skill_dir(extra_skill_dirs)
+        # Only fall back to default ~/.agents/skills/ego-browser when the user pasted an ego-browser
+        # executable or install dir containing ego-browser(.exe) — never silently accept unrelated folders!
+        skill_path = self._detect_skill_dir(extra_skill_dirs, include_defaults=matched_binary_in_user_path)
         if skill_path is None:
             raise ValueError(
-                f"Could not find ego-browser SKILL.md under '{candidate}' or standard Ego Lite directories. "
+                f"Could not find a valid '{self.skill_name}' SKILL.md under '{candidate}'. "
                 f"Please complete first-run onboarding in {self.display_name} ({self.install_url}) "
                 "and paste either the ego-browser skill directory (e.g. ~/.agents/skills/ego-browser) "
                 "or the Ego Lite application folder."
@@ -190,7 +217,7 @@ class EgoLiteBrowserAdapter:
         )
 
         # If configured, check configured skill_path first
-        if configured_skill is not None and _has_skill_md(configured_skill):
+        if configured_skill is not None and _has_matching_skill_md(configured_skill, self.skill_name):
             binary = self._detect_binary(
                 [
                     *configured_bin_dirs,

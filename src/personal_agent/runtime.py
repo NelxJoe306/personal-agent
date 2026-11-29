@@ -293,7 +293,7 @@ class AgentRuntime:
             if permission_mode is not None
             else (
                 validate_permission_mode(self.config.permission_mode)
-                if self.config.permission_mode
+                if tool_role is None and self.config.permission_mode
                 else "default"
             )
         )

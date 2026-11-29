@@ -245,6 +245,7 @@ def main(
                 paths=paths,
                 session_id=sid,
                 allow_shell=False,
+                permission_mode="default",
                 tool_role="router",
                 auto_start_orchestrator=False,
             ),

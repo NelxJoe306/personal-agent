@@ -35,7 +35,7 @@ class BrowserRegistry:
 
 
 def ensure_binary_dir_on_path(binary_dir: str) -> None:
-    """Prepend a connected browser binary directory to current process PATH so it works without restarting shell."""
+    """Append a connected browser binary directory to current process PATH without shadowing system binaries."""
     clean = binary_dir.strip()
     if not clean:
         return
@@ -44,7 +44,7 @@ def ensure_binary_dir_on_path(binary_dir: str) -> None:
     norm_clean = os.path.normcase(os.path.normpath(clean))
     if any(os.path.normcase(os.path.normpath(p)) == norm_clean for p in parts):
         return
-    os.environ["PATH"] = f"{clean}{os.pathsep}{current}" if current else clean
+    os.environ["PATH"] = f"{current}{os.pathsep}{clean}" if current else clean
 
 
 def create_browser_tools(

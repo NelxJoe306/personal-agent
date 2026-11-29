@@ -343,13 +343,30 @@ _PRIVILEGE_ESCALATION_COMMANDS = frozenset({
     "bcdedit",
 })
 _HARD_DENY_POWERSHELL_RUNAS_RE = re.compile(
-    r"\b(?:start-process|saps|start)\b[^\n]*-verb\s+['\"]?runas['\"]?",
+    r"\b(?:start-process|saps|start)\b[^\n]*-verb[:\s]+['\"]?runas['\"]?",
     re.IGNORECASE,
 )
-_HARD_DENY_WIN_PRIV_RE = re.compile(
-    r"^(?:net\s+(?:user|localgroup\s+administrators)\b|reg\s+(?:add|delete)\s+hklm\\|sc(?:\.exe)?\s+(?:create|config|delete)\b)",
-    re.IGNORECASE,
-)
+
+
+def _is_win_privilege_subcommand(cmd_head: str, args: list[str]) -> bool:
+    lower_args = [a.lower() for a in args]
+    if not lower_args:
+        return False
+    sub = lower_args[0]
+    if cmd_head in {"net", "net1"}:
+        if sub == "user":
+            return True
+        if sub == "localgroup" and len(lower_args) >= 2 and lower_args[1] == "administrators":
+            return True
+    if cmd_head == "reg" and sub in {"add", "delete", "import", "restore", "save"}:
+        return any(
+            arg in {"hklm", "hkey_local_machine"}
+            or arg.startswith(("hklm\\", "hkey_local_machine\\", "hklm/", "hkey_local_machine/"))
+            for arg in lower_args[1:]
+        )
+    if cmd_head == "sc" and sub in {"create", "config", "delete", "sdset"}:
+        return True
+    return False
 
 
 def _is_hard_denied_shell(command: str) -> str | None:
@@ -371,7 +388,7 @@ def _is_hard_denied_shell(command: str) -> str | None:
             for arg in tokens[1:]
         ):
             return "privilege escalation denied (setuid/setgid chmod)"
-        if _HARD_DENY_WIN_PRIV_RE.search(" ".join(tokens)):
+        if _is_win_privilege_subcommand(cmd_head, tokens[1:]):
             return "privilege escalation denied"
         if any(_has_sensitive_shell_path(arg) for arg in tokens[1:]):
             return "hard-denied sensitive credential or agent state path"
@@ -580,8 +597,15 @@ def _session_allow_key(tool_name: str, subject: str) -> str:
     if name == "web_fetch":
         host = _extract_url_host(subject)
         return f"web_fetch:domain:{host}" if host else ""
-    if name in {"dispatch_coding_task", "resume_task", "send_email", "reply_email", "manage_mail_account"}:
-        # Never bulk-allow background worker dispatches, outbound emails, or mailbox config mutations across a session.
+    if name in {
+        "dispatch_coding_task",
+        "resume_task",
+        "send_email",
+        "reply_email",
+        "manage_mail_account",
+        "manage_browser",
+    }:
+        # Never bulk-allow background worker dispatches, outbound emails, mailbox or browser config mutations across a session.
         return ""
     return f"{name}:*"
 
@@ -621,9 +645,9 @@ class PermissionGate:
             "browser-config",
         }:
             return "deny", "denied in plan mode (read-only)"
-        # Mandatory per-action interactive confirmation for outbound email & mailbox mutations:
+        # Mandatory per-action interactive confirmation for outbound email, mailbox & browser mutations:
         # evaluated BEFORE turbo mode, session_allows, and rules.allow so nothing can bypass [Y]/[N].
-        if tier in {"mail-send", "mail-config"}:
+        if tier in {"mail-send", "mail-config", "browser-config"}:
             return "ask", f"explicit confirmation required ({tier})"
         for rule in self.rules.ask:
             if _match_rule(rule, tool_name, subject, per_segment=True):
