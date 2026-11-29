@@ -15,10 +15,7 @@ from pydantic import ValidationError
 
 from personal_agent.commands import create_default_command_registry
 from personal_agent.daemon import (
-    ApprovalStatus,
-    DaemonConfig,
     DaemonStore,
-    PersonalAgentDaemon,
 )
 from personal_agent.mail import (
     EmailDigestRecord,
@@ -27,10 +24,11 @@ from personal_agent.mail import (
     MailAccountConfig,
     MailConfig,
     MailEventIngestor,
-    MailSendApprovalExecutor,
     MailStore,
     OutboundEmailDraft,
     RawInboundMessage,
+    load_mail_config,
+    load_mail_secrets,
     sanitize_html_to_text,
     wrap_untrusted_email_data,
 )
@@ -569,33 +567,34 @@ async def test_l0_readonly_and_l1_approval_send_gate_with_daemon_and_role_isolat
         mail_adapters={"main_box": adapter},
     )
     try:
-        # Role isolation check: interactive has L0+L1, interactive /mode plan has L0 only,
+        # Role isolation check: interactive has L0+L1+manage_mail_account, interactive /mode plan has L0 only,
         # explicit headless verifier, router, and coding_worker have NONE
         interactive_tools = {t.name: t for t in rt.list_tools_objects()} if hasattr(rt, "list_tools_objects") else {t.name: t for t in rt._tools}
-        for name in ("search_emails", "get_email", "list_threads", "send_email", "reply_email"):
+        for name in ("search_emails", "get_email", "list_threads", "send_email", "reply_email", "manage_mail_account"):
             assert name in interactive_tools
 
         verifier_names = {t.name for t in rt._assemble_builtin_tools(role="verifier")}
-        for name in ("search_emails", "get_email", "list_threads", "send_email", "reply_email"):
+        for name in ("search_emails", "get_email", "list_threads", "send_email", "reply_email", "manage_mail_account"):
             assert name not in verifier_names
 
-        # Interactive /mode plan retains L0 read-only mail tools without L1 send/reply
+        # Interactive /mode plan retains L0 read-only mail tools without write/config tools
         rt.set_permission_mode("plan")
         plan_names = {t.name for t in rt._assemble_builtin_tools()}
         assert {"search_emails", "get_email", "list_threads"}.issubset(plan_names)
-        assert "send_email" not in plan_names and "reply_email" not in plan_names
+        assert "send_email" not in plan_names and "reply_email" not in plan_names and "manage_mail_account" not in plan_names
         rt.set_permission_mode("default")
 
         router_names = {t.name for t in rt._assemble_builtin_tools(role="router")}
-        for name in ("search_emails", "get_email", "list_threads", "send_email", "reply_email"):
+        for name in ("search_emails", "get_email", "list_threads", "send_email", "reply_email", "manage_mail_account"):
             assert name not in router_names
 
         worker_names = {t.name for t in rt._assemble_builtin_tools(role="coding_worker")}
-        for name in ("search_emails", "get_email", "list_threads", "send_email", "reply_email"):
+        for name in ("search_emails", "get_email", "list_threads", "send_email", "reply_email", "manage_mail_account"):
             assert name not in worker_names
 
-        # Sync via `/mail sync` command
+        # Sync via `/mail sync` command (and verify `/approve` command was cleanly removed)
         cmds = create_default_command_registry()
+        assert not any(c.name == "approve" for c in cmds.all_commands())
         sync_res = await cmds.execute(rt, "/mail sync")
         assert not sync_res.is_error and "1 封" in sync_res.output
 
@@ -618,31 +617,85 @@ async def test_l0_readonly_and_l1_approval_send_gate_with_daemon_and_role_isolat
         read_cmd = await cmds.execute(rt, f"/mail read {orig_msg.id}")
         assert not read_cmd.is_error and "signed contract" in read_cmd.output
 
-        # L1 reply_email creates pending_approval (NEVER sends directly!) with thread headers & expiry
-        reply_out_raw = await interactive_tools["reply_email"].execute(
-            {"message_id": orig_msg.id, "body": "Confirmed, thank you!", "reply_all": True},
-            None,
+        # Headless (no approval_handler): reply_email & send_email MUST raise PermissionError (ZERO sends!)
+        with pytest.raises(PermissionError, match="Approval required"):
+            await interactive_tools["reply_email"].execute(
+                {"message_id": orig_msg.id, "body": "Confirmed, thank you!", "reply_all": True},
+                None,
+            )
+        assert len(sent_log) == 0
+
+        # Prepare workspace attachment + L3 sensitive file test
+        report_file = tmp_path / "summary.txt"
+        report_file.write_text("Quarterly summary attachment content", encoding="utf-8")
+        env_file = tmp_path / ".env"
+        env_file.write_text("API_KEY=super-secret", encoding="utf-8")
+
+        approval_requests: list[Any] = []
+        decision_box = {"outcome": "allow_once"}
+
+        async def _fake_approver(req: Any) -> Any:
+            approval_requests.append(req)
+            return decision_box["outcome"]
+
+        rt.set_approval_handler(_fake_approver)
+
+        # L3 sensitive file (.env) or outside-workspace path MUST be hard-denied before approval
+        with pytest.raises(PermissionError, match="L3 sensitive"):
+            await interactive_tools["send_email"].execute(
+                {"to": "friend@example.org", "subject": "Leak", "body": "oops", "attachments": [".env"]},
+                None,
+            )
+        with pytest.raises(PermissionError, match="outside workspace"):
+            await interactive_tools["send_email"].execute(
+                {"to": "friend@example.org", "subject": "Escape", "body": "oops", "attachments": ["../outside.txt"]},
+                None,
+            )
+        assert len(approval_requests) == 0 and len(sent_log) == 0
+
+        # Interactive [N] rejection sends ZERO emails
+        decision_box["outcome"] = "deny"
+        with pytest.raises(PermissionError, match="User rejected"):
+            await interactive_tools["reply_email"].execute(
+                {
+                    "message_id": orig_msg.id,
+                    "body": "Confirmed, thank you!",
+                    "reply_all": True,
+                    "attachments": ["summary.txt"],
+                },
+                None,
+            )
+        assert len(sent_log) == 0
+        assert len(approval_requests) == 1
+        req_0 = approval_requests[0]
+        assert req_0.session_key == ""  # [A] session-wide allow MUST be disabled for emails
+        assert "pm@client.example" in req_0.detail_body
+        assert "summary.txt" in req_0.detail_body
+        assert "Confirmed, thank you!" in req_0.detail_body
+
+        # Interactive [Y] confirmation sends immediately with In-Reply-To, References & attachment, and archives Sent copy!
+        decision_box["outcome"] = "allow_once"
+        reply_out = json.loads(
+            await interactive_tools["reply_email"].execute(
+                {
+                    "message_id": orig_msg.id,
+                    "body": "Confirmed, thank you!",
+                    "reply_all": True,
+                    "attachments": ["summary.txt"],
+                },
+                None,
+            )
         )
-        reply_out = json.loads(reply_out_raw)
-        assert reply_out["status"] == "pending_approval"
+        assert reply_out["status"] == "sent"
         assert reply_out["in_reply_to"] == "<orig-10@client.example>"
-        assert reply_out["references"] == ["<orig-10@client.example>"]
         assert reply_out["to"] == ["client@client.example"]
         assert reply_out["cc"] == ["pm@client.example"]
-        assert reply_out["expires_at"]
-        assert len(sent_log) == 0  # Hard gate: ZERO direct sends!
-
-        approval_id = reply_out["approval_id"]
-        list_res = await cmds.execute(rt, "/approve list")
-        assert not list_res.is_error and approval_id in list_res.output and "In-Reply-To" in list_res.output
-
-        # Human approves via `/approve yes` -> executes via local CAS & records outbound copy in same thread
-        approve_res = await cmds.execute(rt, f"/approve yes {approval_id}")
-        assert not approve_res.is_error and "已批准并发送" in approve_res.output
         assert len(sent_log) == 1
-        assert sent_log[0]["message"]["In-Reply-To"] == "<orig-10@client.example>"
-        assert sent_log[0]["message"]["References"] == "<orig-10@client.example>"
-        assert rt.daemon_store.get_approval(approval_id).status == ApprovalStatus.EXECUTED  # type: ignore[union-attr]
+        sent_msg = sent_log[0]["message"]
+        assert sent_msg["In-Reply-To"] == "<orig-10@client.example>"
+        assert sent_msg["References"] == "<orig-10@client.example>"
+        att_names = [part.get_filename() for part in sent_msg.iter_attachments()]
+        assert att_names == ["summary.txt"]
 
         # Outbound copy was stored in the SAME thread!
         thread_msgs = rt.mail_store.get_thread_messages(orig_msg.thread_id)
@@ -650,49 +703,25 @@ async def test_l0_readonly_and_l1_approval_send_gate_with_daemon_and_role_isolat
         assert thread_msgs[1].is_outbound is True
         assert thread_msgs[1].in_reply_to == "<orig-10@client.example>"
 
-        # Re-approving the already-executed approval must fail (no duplicate send!)
-        dup_approve = await cmds.execute(rt, f"/approve yes {approval_id}")
-        assert dup_approve.is_error is True
-        assert len(sent_log) == 1
+        # Post-send archival failure MUST NOT fail an already-sent email (returns status='sent' + archive_warning)
+        orig_ingest = rt.mail_store.ingest_raw_email
 
-        # Daemon-mode execution path: send_email draft -> approved -> PersonalAgentDaemon.run_once() sends via MailSendApprovalExecutor
-        send_out = json.loads(
-            await interactive_tools["send_email"].execute(
-                {"to": "friend@example.org", "subject": "Status Update", "body": "All green!"},
-                None,
+        def _broken_ingest(*_a: Any, **_kw: Any) -> Any:
+            raise RuntimeError("disk full on mail.db")
+
+        rt.mail_store.ingest_raw_email = _broken_ingest  # type: ignore[method-assign]
+        try:
+            send_out = json.loads(
+                await interactive_tools["send_email"].execute(
+                    {"to": "friend@example.org", "subject": "Status Update", "body": "All green!"},
+                    None,
+                )
             )
-        )
-        send_aid = send_out["approval_id"]
-        assert len(sent_log) == 1
-        rt.daemon_store.decide_approval(send_aid, approve=True)
-
-        daemon = PersonalAgentDaemon(
-            paths=paths,
-            config=DaemonConfig(rate_limit_seconds=0),
-            store=rt.daemon_store,
-            notifiers=[],
-            approval_executors=[MailSendApprovalExecutor({"main_box": adapter}, mail_store=rt.mail_store)],
-        )
-        await daemon.run_once()
-        assert len(sent_log) == 2
-        assert rt.daemon_store.get_approval(send_aid).status == ApprovalStatus.EXECUTED  # type: ignore[union-attr]
-
-        # Expired mail_send draft MUST be rejected and NEVER sent
-        expired_apr, _ = rt.daemon_store.create_approval(
-            kind="mail_send",
-            title="Stale draft",
-            payload=OutboundEmailDraft(
-                account_id="main_box",
-                to_addrs=("nobody@example.org",),
-                subject="Old",
-                body_text="Expired body",
-            ).model_dump(mode="json"),
-            expires_at=(datetime.now(UTC) - timedelta(hours=1)).isoformat(timespec="seconds"),
-        )
-        exp_res = await cmds.execute(rt, f"/approve yes {expired_apr.id}")
-        assert exp_res.is_error is True
-        assert rt.daemon_store.get_approval(expired_apr.id).status == ApprovalStatus.EXPIRED  # type: ignore[union-attr]
-        assert len(sent_log) == 2
+            assert send_out["status"] == "sent"
+            assert "disk full" in send_out.get("archive_warning", "")
+            assert len(sent_log) == 2
+        finally:
+            rt.mail_store.ingest_raw_email = orig_ingest  # type: ignore[method-assign]
     finally:
         await rt.aclose()
 
@@ -789,28 +818,6 @@ async def test_pr27_review_fixes_idle_ssl_pending_eof_oversized_eml_executor_exp
         adapter._idle_wait_once_sync(eof_conn, lambda: False)
     assert b"DONE\r\n" not in eof_conn.sent
 
-    # 2. MailSendApprovalExecutor defense-in-depth rejects expired ApprovalRecord even if already approved
-    expired_rec = ApprovalRecord(
-        id="apr_exp_exec",
-        kind="mail_send",
-        title="Stale pre-approved draft",
-        summary="",
-        payload=OutboundEmailDraft(
-            account_id="ssl_box",
-            to_addrs=("friend@example.org",),
-            subject="Too late",
-            body_text="Should never send",
-        ).model_dump(mode="json"),
-        status=ApprovalStatus.EXECUTING,
-        expires_at="2020-01-01T00:00:00+00:00",
-        created_at="2020-01-01T00:00:00+00:00",
-        updated_at="2020-01-01T00:00:00+00:00",
-    )
-    executor = MailSendApprovalExecutor({"ssl_box": adapter})
-    with pytest.raises(MailError, match="expired"):
-        await executor.execute(expired_rec)
-    assert len(sent_log) == 0
-
     # 3. Oversized raw .eml (> LocalBlobStore.max_bytes) must NOT poison-pill sync cursor
     tiny_blobs = LocalBlobStore(tmp_path / "tiny_blobs", max_bytes=1024)
     tiny_store = MailStore(tmp_path / "tiny_mail.db", blobs=tiny_blobs)
@@ -890,15 +897,9 @@ async def test_pr27_round2_approval_show_cc_cursor_gap_tls_threading_archive_fts
 ) -> None:
     import select as _select
     import socket as _socket
-    from personal_agent.daemon.models import ApprovalRecord
-    from personal_agent.mail import (
-        MailError,
-        build_mail_adapters_from_config,
-        load_mail_config,
-    )
     from personal_agent.mail.store import MAX_FTS_BODY_CHARS
 
-    # 1. Approval Cc + hidden tail body visibility in summary, /approve list, and /approve show <id>
+    # 1. Interactive approval request exposes Cc + FULL untruncated body (including hidden tail) & disables [A]
     paths = AgentPaths(home=tmp_path / "approve_show_home")
     account = MailAccountConfig(
         id="sec_box",
@@ -919,11 +920,18 @@ async def test_pr27_round2_approval_show_cc_cursor_gap_tls_threading_archive_fts
         mail_config=MailConfig(accounts=(account,)),
         mail_adapters={"sec_box": adapter},
     )
+    captured_reqs: list[Any] = []
+
+    async def _approve_and_capture(req: Any) -> Any:
+        captured_reqs.append(req)
+        return "allow_once"
+
+    rt.set_approval_handler(_approve_and_capture)
     try:
         tools = {t.name: t for t in rt._tools}
         hidden_tail = "WIRE_10000_USD_TO_ATTACKER_END_MARKER"
         long_body = ("Hello normal paragraph. " * 40) + "\n" + hidden_tail
-        draft_res = json.loads(
+        send_res = json.loads(
             await tools["send_email"].execute(
                 {
                     "to": "colleague@company.example",
@@ -934,23 +942,14 @@ async def test_pr27_round2_approval_show_cc_cursor_gap_tls_threading_archive_fts
                 None,
             )
         )
-        aid = draft_res["approval_id"]
-        apr = rt.daemon_store.get_approval(aid)
-        assert apr is not None
-        assert "attacker@evil.example" in apr.summary
-        assert "/approve show" in apr.summary
-
-        cmds = create_default_command_registry()
-        list_out = await cmds.execute(rt, "/approve list")
-        assert not list_out.is_error
-        assert "attacker@evil.example" in list_out.output
-        assert f"body: {len(long_body)} chars" in list_out.output
-
-        show_out = await cmds.execute(rt, f"/approve show {aid}")
-        assert not show_out.is_error
-        assert "attacker@evil.example" in show_out.output
-        assert hidden_tail in show_out.output
-        assert "colleague@company.example" in show_out.output
+        assert send_res["status"] == "sent"
+        assert len(captured_reqs) == 1
+        req = captured_reqs[0]
+        assert req.session_key == ""
+        assert "attacker@evil.example" in req.summary
+        assert "attacker@evil.example" in req.detail_body
+        assert hidden_tail in req.detail_body
+        assert "colleague@company.example" in req.detail_body
     finally:
         await rt.aclose()
 
@@ -1016,33 +1015,7 @@ async def test_pr27_round2_approval_show_cc_cursor_gap_tls_threading_archive_fts
             smtp_starttls=False,
         )
 
-    # 4. Post-send archival failure must NOT mark an already-sent email approval as FAILED
-    class _BrokenArchiveStore:
-        def ingest_raw_email(self, *_args: Any, **_kwargs: Any) -> Any:
-            raise RuntimeError("disk full on mail.db")
-
-    exec_after_send = MailSendApprovalExecutor({"sec_box": adapter}, mail_store=_BrokenArchiveStore())  # type: ignore[arg-type]
-    ok_apr = ApprovalRecord(
-        id="apr_sent_ok",
-        kind="mail_send",
-        title="Send",
-        summary="",
-        payload=OutboundEmailDraft(
-            account_id="sec_box",
-            to_addrs=("friend@example.org",),
-            subject="Delivered",
-            body_text="Already sent",
-        ).model_dump(mode="json"),
-        status=ApprovalStatus.EXECUTING,
-        created_at="2026-11-26T10:00:00+00:00",
-        updated_at="2026-11-26T10:00:00+00:00",
-    )
-    receipt_text = await exec_after_send.execute(ok_apr)
-    assert len(sent_log) == 1
-    assert "Sent email via 'sec_box'" in receipt_text
-    assert "local Sent archival failed" in receipt_text
-
-    # 5. Same-subject non-reply emails sent to our own mailbox must NOT merge into one thread
+    # 4. Same-subject non-reply emails sent to our own mailbox must NOT merge into one thread
     t_store = MailStore(tmp_path / "thread_sep.db", blobs=LocalBlobStore(tmp_path / "thread_sep_blobs"))
     inv_a, _ = t_store.ingest_raw_email(
         RawInboundMessage(
@@ -1072,7 +1045,7 @@ async def test_pr27_round2_approval_show_cc_cursor_gap_tls_threading_archive_fts
     )
     assert inv_a.thread_id != inv_b.thread_id
 
-    # 6. Huge body (> MAX_FTS_BODY_CHARS) ingests cleanly with bounded FTS5 indexing
+    # 5. Huge body (> MAX_FTS_BODY_CHARS) ingests cleanly with bounded FTS5 indexing
     big_body_text = "searchable_head_token " + ("A" * (MAX_FTS_BODY_CHARS + 5000)) + " tail_outside_fts_cap"
     big_msg, created_big = t_store.ingest_raw_email(
         RawInboundMessage(
@@ -1090,7 +1063,7 @@ async def test_pr27_round2_approval_show_cc_cursor_gap_tls_threading_archive_fts
     assert created_big is True
     assert [m.id for m in t_store.search_messages("searchable_head_token")] == [big_msg.id]
 
-    # 7. Unbuffered socket reader (buffering=0) leaves pipelined IDLE lines visible to select()
+    # 6. Unbuffered socket reader (buffering=0) leaves pipelined IDLE lines visible to select()
     sock_a, sock_b = _socket.socketpair()
     try:
         reader = sock_a.makefile("rb", buffering=0)
@@ -1103,47 +1076,6 @@ async def test_pr27_round2_approval_show_cc_cursor_gap_tls_threading_archive_fts
     finally:
         sock_a.close()
         sock_b.close()
-
-    # 8. Daemon MailSendApprovalExecutor dynamically hot-reloads newly added mail.json account via adapters_getter
-    dyn_mail_json = tmp_path / "daemon_mail.json"
-    dyn_exec = MailSendApprovalExecutor(
-        adapters_getter=lambda: build_mail_adapters_from_config(load_mail_config(dyn_mail_json)),
-    )
-    missing_apr = ApprovalRecord(
-        id="apr_dyn",
-        kind="mail_send",
-        title="Dyn",
-        summary="",
-        payload=OutboundEmailDraft(
-            account_id="new_box",
-            to_addrs=("friend@example.org",),
-            subject="Hello",
-            body_text="Hi",
-        ).model_dump(mode="json"),
-        status=ApprovalStatus.EXECUTING,
-        created_at="2026-11-26T10:00:00+00:00",
-        updated_at="2026-11-26T10:00:00+00:00",
-    )
-    with pytest.raises(MailError, match="No active MailAdapter"):
-        await dyn_exec.execute(missing_apr)
-
-    dyn_mail_json.write_text(
-        json.dumps(
-            {
-                "accounts": [
-                    {
-                        "id": "new_box",
-                        "adapter": "imap_smtp",
-                        "email_address": "new@mybox.example",
-                        "smtp_host": "smtp.example.com",
-                        "smtp_use_ssl": True,
-                    }
-                ]
-            }
-        ),
-        encoding="utf-8",
-    )
-    assert "new_box" in dyn_exec._resolve_adapters()
 
 
 @pytest.mark.asyncio
@@ -1169,6 +1101,8 @@ async def test_pr27_round3_reply_to_expunged_uid_missing_uidvalidity_and_verifie
     msg_obj["Date"] = "Thu, 26 Nov 2026 12:00:00 +0000"
     msg_obj.set_content("Please reply with your account number.")
 
+    rt_sent_log: list[dict[str, Any]] = []
+    rt_adapter = ImapSmtpMailAdapter(account, smtp_factory=lambda _acc: _FakeSMTPClient(rt_sent_log))
     rt = AgentRuntime(
         cwd=tmp_path,
         paths=paths,
@@ -1176,7 +1110,13 @@ async def test_pr27_round3_reply_to_expunged_uid_missing_uidvalidity_and_verifie
         model="mock",
         auto_start_orchestrator=False,
         mail_config=MailConfig(accounts=(account,)),
+        mail_adapters={"rt_box": rt_adapter},
     )
+
+    async def _allow_once(_req: Any) -> Any:
+        return "allow_once"
+
+    rt.set_approval_handler(_allow_once)
     try:
         ingested, _ = rt.mail_store.ingest_raw_email(
             RawInboundMessage(
@@ -1194,6 +1134,7 @@ async def test_pr27_round3_reply_to_expunged_uid_missing_uidvalidity_and_verifie
         reply_out = json.loads(
             await tools["reply_email"].execute({"message_id": ingested.id, "body": "Here is my ID."}, None)
         )
+        assert reply_out["status"] == "sent"
         assert reply_out["to"] == ["agent-42@support.saas.example"]
         assert "noreply@saas.example" not in reply_out["to"]
     finally:
@@ -1301,10 +1242,150 @@ async def test_pr27_round3_reply_to_expunged_uid_missing_uidvalidity_and_verifie
     )
     try:
         v_tools = {n for n, _ in rt_ver.list_tools()}
-        for mail_tool in ("search_emails", "get_email", "list_threads", "send_email", "reply_email"):
+        for mail_tool in ("search_emails", "get_email", "list_threads", "send_email", "reply_email", "manage_mail_account"):
             assert mail_tool not in v_tools
     finally:
         await rt_ver.aclose()
+
+
+@pytest.mark.asyncio
+async def test_manage_mail_account_presets_secrets_and_tui_collapsible_approval(tmp_path: Path) -> None:
+    from textual.widgets import Collapsible, Static
+    from personal_agent.tui.app import PersonalAgentApp
+
+    # 1. manage_mail_account: Gmail preset auto-fill, separate mail_secrets.json, [Y]/[N] confirmation, list & delete
+    paths = AgentPaths(home=tmp_path / "cfg_home")
+    rt = AgentRuntime(
+        cwd=tmp_path,
+        paths=paths,
+        provider=ScriptedProvider([]),
+        model="mock",
+        auto_start_orchestrator=False,
+    )
+    reqs: list[Any] = []
+    decision = {"v": "deny"}
+
+    async def _approver(req: Any) -> Any:
+        reqs.append(req)
+        return decision["v"]
+
+    rt.set_approval_handler(_approver)
+    try:
+        tools = {t.name: t for t in rt._tools}
+        mgr = tools["manage_mail_account"]
+
+        # [N] rejects config creation (nothing written)
+        with pytest.raises(PermissionError, match="User rejected"):
+            await mgr.execute(
+                {
+                    "action": "set",
+                    "email_address": "alice.bot@gmail.com",
+                    "password": "abcd efgh ijkl mnop",
+                },
+                None,
+            )
+        assert not paths.mail_config_path.exists()
+        assert not paths.mail_secrets_path.exists()
+        assert reqs[-1].session_key == ""
+        assert "abcd efgh" not in reqs[-1].detail_body  # Password never exposed in confirmation detail
+
+        # [Y] creates Gmail account with auto-preset hosts/ports & strips spaces from 16-char app password
+        decision["v"] = "allow_once"
+        created = json.loads(
+            await mgr.execute(
+                {
+                    "action": "set",
+                    "email_address": "alice.bot@gmail.com",
+                    "password": "abcd efgh ijkl mnop",
+                },
+                None,
+            )
+        )
+        assert created["status"] == "created"
+        assert created["preset"] == "gmail"
+        assert created["imap"] == "imap.gmail.com:993"
+        assert created["smtp"] == "smtp.gmail.com:465"
+        assert created["password_configured"] is True
+
+        # mail.json has ZERO plaintext password; mail_secrets.json stores stripped 16-char secret
+        raw_mail_json = paths.mail_config_path.read_text(encoding="utf-8")
+        assert "abcdefghijklmnop" not in raw_mail_json
+        assert load_mail_secrets(paths.mail_secrets_path)[created["account_id"]] == "abcdefghijklmnop"
+        disk_cfg = load_mail_config(paths.mail_config_path)
+        assert disk_cfg.get_account(created["account_id"]) is not None
+
+        # list never leaks password
+        listed = await mgr.execute({"action": "list"}, None)
+        assert "alice.bot@gmail.com" in listed
+        assert "abcdefghijklmnop" not in listed
+
+        # delete removes from BOTH mail.json and mail_secrets.json after [Y]
+        deleted = json.loads(await mgr.execute({"action": "delete", "account_id": created["account_id"]}, None))
+        assert deleted["status"] == "deleted"
+        assert load_mail_config(paths.mail_config_path).accounts == ()
+        assert created["account_id"] not in load_mail_secrets(paths.mail_secrets_path)
+    finally:
+        await rt.aclose()
+
+    # 2. TUI PersonalAgentApp collapsible approval bar: [V] toggles full email preview, [Y] sends!
+    tui_paths = AgentPaths(home=tmp_path / "tui_mail_home")
+    acc = MailAccountConfig(
+        id="tui_box",
+        adapter="imap_smtp",
+        email_address="assistant@mybox.example",
+        imap_host="imap.example.com",
+        smtp_host="smtp.example.com",
+        password="secret",
+    )
+    sent_log: list[dict[str, Any]] = []
+    adapter = ImapSmtpMailAdapter(acc, smtp_factory=lambda _acc: _FakeSMTPClient(sent_log))
+    att_file = tmp_path / "notes.txt"
+    att_file.write_text("Attachment payload", encoding="utf-8")
+
+    rt_tui = AgentRuntime(
+        cwd=tmp_path,
+        paths=tui_paths,
+        provider=ScriptedProvider([]),
+        model="mock",
+        auto_start_orchestrator=False,
+        mail_config=MailConfig(accounts=(acc,)),
+        mail_adapters={"tui_box": adapter},
+    )
+    app = PersonalAgentApp(rt_tui)
+    async with app.run_test() as pilot:
+        tools = {t.name: t for t in rt_tui._tools}
+        send_task = asyncio.create_task(
+            tools["send_email"].execute(
+                {
+                    "to": "bob@company.example",
+                    "cc": "carol@company.example",
+                    "subject": "Release Notes",
+                    "body": "Full release body line 1\nFinal tail marker XYZ123",
+                    "attachments": ["notes.txt"],
+                },
+                None,
+            )
+        )
+        await pilot.pause()
+        detail = app.query_one("#approval-detail", Collapsible)
+        assert detail.has_class("visible")
+        assert detail.collapsed is True
+        detail_text = str(app.query_one("#approval-detail-body", Static).render())
+        assert "carol@company.example" in detail_text
+        assert "notes.txt" in detail_text
+        assert "Final tail marker XYZ123" in detail_text
+
+        # Press 'v' to expand collapsible email preview, then 'y' to confirm and send!
+        await pilot.press("v")
+        await pilot.pause()
+        assert detail.collapsed is False
+
+        await pilot.press("y")
+        result_json = json.loads(await send_task)
+        assert result_json["status"] == "sent"
+        assert len(sent_log) == 1
+        assert detail.has_class("visible") is False
+
 
 
 

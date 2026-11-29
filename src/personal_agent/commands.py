@@ -7,13 +7,7 @@ from typing import Any, Literal
 
 from rich.markup import escape as escape_markup
 
-from .daemon import (
-    ApprovalStatus,
-    IllegalApprovalTransitionError,
-    TaskResumeApprovalExecutor,
-    probe_daemon_lock,
-)
-from .mail import MailSendApprovalExecutor
+from .daemon import probe_daemon_lock
 from .runtime import AgentRuntime
 
 CommandAction = Literal[
@@ -575,184 +569,13 @@ def create_default_command_registry() -> CommandRegistry:
             meta = f" [#667085]({' · '.join(extra)})[/]" if extra else ""
             body_preview = " ".join(r.body.split())[:140]
             lines.append(
-                f"  {mark} [#a7f3f0]{escape_markup(r.id)}[/] [[#d8dee9]{escape_markup(r.level.value)}[/]] "
+                f"  {mark} [#a7f3f0]{escape_markup(r.id)}[/] \\[[#d8dee9]{escape_markup(r.level.value)}[/]] "
                 f"[bold #e5e7eb]{escape_markup(r.title)}[/]{meta}"
             )
             if body_preview and body_preview != r.title:
                 lines.append(f"      [#aab4c2]{escape_markup(body_preview)}[/]")
-        lines.append("  [#667085]提示：/inbox read-all 一键已读 · /resume <session_id> 查看 Router 对话 · /approve 处理待批项[/]")
+        lines.append("  [#667085]提示：/inbox read-all 一键已读 · /resume <session_id> 查看 Router 对话[/]")
         return CommandResult(output="\n".join(lines))
-
-    async def _approve(runtime: AgentRuntime, args: str) -> CommandResult:
-        parts = args.strip().split(maxsplit=2)
-        if not parts or parts[0].lower() == "list":
-            await asyncio.to_thread(runtime.daemon_store.expire_stale_approvals)
-            rows = await asyncio.to_thread(
-                runtime.daemon_store.list_approvals,
-                status=ApprovalStatus.PENDING,
-                limit=20,
-            )
-            if not rows:
-                return CommandResult(output="[#667085]当前没有待审批项。[/]")
-            lines = [f"[bold #f59e0b]待人工审批队列（{len(rows)} 条）[/]"]
-            for r in rows:
-                sess = f" · session:{r.session_id}" if r.session_id else ""
-                exp = f" · expires:{r.expires_at}" if r.expires_at else ""
-                lines.append(
-                    f"  [#a7f3f0]{escape_markup(r.id)}[/] [[#fde68a]{escape_markup(r.kind)}[/]] "
-                    f"[bold #e5e7eb]{escape_markup(r.title)}[/][#667085]{escape_markup(sess)}{escape_markup(exp)}[/]"
-                )
-                if r.kind == "mail_send" and isinstance(r.payload, dict):
-                    to_preview = ", ".join(str(x) for x in r.payload.get("to_addrs", ()))
-                    cc_list = [str(x) for x in r.payload.get("cc_addrs", ()) if str(x).strip()]
-                    subj_preview = str(r.payload.get("subject", ""))
-                    reply_preview = str(r.payload.get("in_reply_to", ""))
-                    body_len = len(str(r.payload.get("body_text", "")))
-                    meta = f"To: {to_preview}"
-                    if cc_list:
-                        meta += f" · Cc: {', '.join(cc_list)}"
-                    meta += f" · Subject: {subj_preview} · body: {body_len} chars"
-                    if reply_preview:
-                        meta += f" · In-Reply-To: {reply_preview}"
-                    lines.append(f"      [#9cffb1]{escape_markup(meta)}[/]")
-                if r.summary:
-                    lines.append(f"      [#aab4c2]{escape_markup(' '.join(r.summary.split())[:200])}[/]")
-            lines.append("  [#667085]用法：/approve show <id> 查看完整收件人与正文 · /approve yes <id> [备注] · /approve no <id> [原因][/]")
-            return CommandResult(output="\n".join(lines))
-
-        verb = parts[0].lower()
-        if verb == "show":
-            if len(parts) < 2 or not parts[1].strip():
-                return CommandResult(output="用法：/approve show <id>", is_error=True)
-            aid = parts[1].strip()
-            await asyncio.to_thread(runtime.daemon_store.expire_stale_approvals)
-            rec = await asyncio.to_thread(runtime.daemon_store.get_approval, aid)
-            if rec is None:
-                return CommandResult(output=f"未找到审批项：{escape_markup(aid)}", is_error=True)
-            lines = [
-                f"[bold #f59e0b]审批详情：{escape_markup(rec.id)}[/] [[#fde68a]{escape_markup(rec.kind)}[/]]",
-                f"  状态：{escape_markup(rec.status.value)}  ·  标题：{escape_markup(rec.title)}",
-                f"  创建：{escape_markup(rec.created_at)}  ·  过期：{escape_markup(rec.expires_at or '(无)')}",
-            ]
-            if rec.session_id:
-                lines.append(f"  会话：{escape_markup(rec.session_id)}")
-            if rec.kind == "mail_send" and isinstance(rec.payload, dict):
-                to_addrs = ", ".join(str(x) for x in rec.payload.get("to_addrs", ())) or "(none)"
-                cc_addrs = ", ".join(str(x) for x in rec.payload.get("cc_addrs", ())) or "(none)"
-                refs = " ".join(str(x) for x in rec.payload.get("references", ()))
-                lines.extend(
-                    [
-                        f"  账号：{escape_markup(str(rec.payload.get('account_id', '')))}",
-                        f"  To：{escape_markup(to_addrs)}",
-                        f"  Cc：{escape_markup(cc_addrs)}",
-                        f"  Subject：{escape_markup(str(rec.payload.get('subject', '')))}",
-                    ]
-                )
-                if rec.payload.get("in_reply_to"):
-                    lines.append(f"  In-Reply-To：{escape_markup(str(rec.payload.get('in_reply_to')))}")
-                if refs:
-                    lines.append(f"  References：{escape_markup(refs)}")
-                full_body = str(rec.payload.get("body_text", ""))
-                lines.extend(
-                    [
-                        f"  正文全文（{len(full_body)} 字符）：",
-                        "  ---",
-                        escape_markup(full_body),
-                        "  ---",
-                    ]
-                )
-            else:
-                import json as _json
-
-                if rec.summary:
-                    lines.append(f"  摘要：{escape_markup(rec.summary)}")
-                lines.append(f"  载荷：\n{escape_markup(_json.dumps(rec.payload, ensure_ascii=False, indent=2))}")
-            lines.append(f"  [#667085]确认执行：/approve yes {escape_markup(rec.id)}  ·  拒绝：/approve no {escape_markup(rec.id)}[/]")
-            return CommandResult(output="\n".join(lines))
-
-        if verb not in {"yes", "no", "approve", "reject"} or len(parts) < 2:
-            return CommandResult(
-                output="用法：/approve [list | show <id> | yes <id> [note] | no <id> [note]]",
-                is_error=True,
-            )
-        approve = verb in {"yes", "approve"}
-        approval_id = parts[1].strip()
-        note = parts[2].strip() if len(parts) > 2 else ""
-        try:
-            decided = await asyncio.to_thread(
-                runtime.daemon_store.decide_approval,
-                approval_id,
-                approve=approve,
-                note=note,
-            )
-        except (KeyError, IllegalApprovalTransitionError) as exc:
-            return CommandResult(output=f"审批失败：{escape_markup(str(exc))}", is_error=True)
-
-        if not approve:
-            return CommandResult(output=f"[#ff4f4f]✖[/] 已拒绝审批项 [#a7f3f0]{escape_markup(decided.id)}[/]。")
-
-        # If daemon is not running separately, execute local `task_resume` or `mail_send` immediately via exact-ID CAS.
-        running, _pid = probe_daemon_lock(runtime.paths.daemon_lock_path)
-        if not running and decided.kind == "task_resume":
-            claimed = await asyncio.to_thread(runtime.daemon_store.claim_approval_for_execution, decided.id)
-            if claimed is not None:
-                try:
-                    exec_res = await TaskResumeApprovalExecutor(runtime.orchestrator_store).execute(claimed)
-                    await asyncio.to_thread(
-                        runtime.daemon_store.mark_approval_executed,
-                        claimed.id,
-                        result=exec_res,
-                        success=True,
-                    )
-                    runtime.ensure_orchestrator_running()
-                    return CommandResult(
-                        output=f"[#9cffb1]✔[/] 已批准并执行 [#a7f3f0]{escape_markup(claimed.id)}[/]：{escape_markup(exec_res)}"
-                    )
-                except Exception as exc:
-                    await asyncio.to_thread(
-                        runtime.daemon_store.mark_approval_executed,
-                        claimed.id,
-                        result=f"{type(exc).__name__}: {exc}",
-                        success=False,
-                    )
-                    return CommandResult(
-                        output=f"已批准但执行失败：{escape_markup(str(exc))}",
-                        is_error=True,
-                    )
-        if not running and decided.kind == "mail_send":
-            adapters = runtime.get_mail_adapters()
-            account_id = str(decided.payload.get("account_id", "")).strip() if isinstance(decided.payload, dict) else ""
-            if account_id and account_id in adapters:
-                claimed = await asyncio.to_thread(runtime.daemon_store.claim_approval_for_execution, decided.id)
-                if claimed is not None:
-                    try:
-                        exec_res = await MailSendApprovalExecutor(
-                            adapters,
-                            mail_store=runtime.mail_store,
-                        ).execute(claimed)
-                        await asyncio.to_thread(
-                            runtime.daemon_store.mark_approval_executed,
-                            claimed.id,
-                            result=exec_res,
-                            success=True,
-                        )
-                        return CommandResult(
-                            output=f"[#9cffb1]✔[/] 已批准并发送 [#a7f3f0]{escape_markup(claimed.id)}[/]：{escape_markup(exec_res)}"
-                        )
-                    except Exception as exc:
-                        await asyncio.to_thread(
-                            runtime.daemon_store.mark_approval_executed,
-                            claimed.id,
-                            result=f"{type(exc).__name__}: {exc}",
-                            success=False,
-                        )
-                        return CommandResult(
-                            output=f"已批准但发信失败：{escape_markup(str(exc))}",
-                            is_error=True,
-                        )
-        return CommandResult(
-            output=f"[#9cffb1]✔[/] 已批准 [#a7f3f0]{escape_markup(decided.id)}[/]（等待常驻 Daemon 消费执行）。"
-        )
 
     async def _mail(runtime: AgentRuntime, args: str) -> CommandResult:
         parts = args.strip().split(maxsplit=1)
@@ -764,12 +587,13 @@ def create_default_command_registry() -> CommandRegistry:
             accs = mail_cfg.accounts
             acc_lines = (
                 [
-                    f"    • {escape_markup(a.id)} ({escape_markup(a.email_address)}) [{escape_markup(a.adapter)}, "
-                    f"{'enabled' if a.enabled else 'disabled'}]"
+                    f"    • {escape_markup(a.id)} ({escape_markup(a.email_address)}) "
+                    f"\\[{escape_markup(a.adapter)}, {'enabled' if a.enabled else 'disabled'}, "
+                    f"pw:{'ok' if a.resolve_password(secrets_path=runtime.paths.mail_secrets_path) else 'missing'}]"
                     for a in accs
                 ]
                 if accs
-                else ["    （尚未配置邮箱账号；在 ~/.personal-agent/mail.json 添加 accounts 即可启用）"]
+                else ["    （尚未配置邮箱账号；直接告诉 Agent 你的邮箱和应用密码即可自动完成配置）"]
             )
             return CommandResult(
                 output="\n".join(
@@ -876,7 +700,7 @@ def create_default_command_registry() -> CommandRegistry:
                         f"  守护进程：{lock_label}  ·  路由开关：{pause_label}",
                         f"  专属会话：[bold #e5e7eb]{escape_markup(sid)}[/]",
                         f"  队列积压：{counts['pending_events']} pending / {counts['dead_events']} dead  ·  Cron：{counts['cron_enabled']} 启用",
-                        f"  未读通知：{counts['unread_notifications']}  ·  待审批：{counts['pending_approvals']}",
+                        f"  未读通知：{counts['unread_notifications']}",
                         "  [#667085]子命令：/router start | pause | resume | reset  ·  独立启动：personal-agent --daemon[/]",
                     ]
                 )
@@ -951,7 +775,6 @@ def create_default_command_registry() -> CommandRegistry:
     registry.register(SlashCommand("undo", "/undo", "回滚当前会话最近一次 write/edit 文件修改", _undo))
     registry.register(SlashCommand("audit", "/audit [limit]", "查看最近工具调用权限审计日志", _audit))
     registry.register(SlashCommand("inbox", "/inbox [all|read-all]", "查看 Daemon 收件箱通知与简报", _inbox))
-    registry.register(SlashCommand("approve", "/approve [list|show <id>|yes <id>|no <id>]", "查看完整待审批内容并人工批准/拒绝", _approve))
     registry.register(SlashCommand("mail", "/mail [status|threads|search|read|sync]", "查看、搜索、阅读或手动同步独立邮箱", _mail))
     registry.register(SlashCommand("router", "/router [status|start|pause|resume|reset]", "查看或控制常驻 Daemon 与专属 Router 会话", _router))
     registry.register(SlashCommand("health", "/health", "查看 Runtime 超时、有界队列、故障转移与扩展状态", _health))
