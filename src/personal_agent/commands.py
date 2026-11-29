@@ -371,13 +371,13 @@ def create_default_command_registry() -> CommandRegistry:
     async def _mode(runtime: AgentRuntime, args: str) -> CommandResult:
         if not args:
             return CommandResult(
-                output=f"当前权限模式：[#a7f3f0]{runtime.permissions.mode}[/]（可选：default / strict / plan）"
+                output=f"当前权限模式：[#a7f3f0]{runtime.permissions.mode}[/]（可选：default / strict / plan / turbo）"
             )
         try:
-            new_mode = runtime.set_permission_mode(args)
+            new_mode = runtime.set_permission_mode(args, persist=True)
         except Exception as exc:
             return CommandResult(output=str(exc), is_error=True)
-        return CommandResult(output=f"已切换权限模式至：[#9cffb1]{new_mode}[/]")
+        return CommandResult(output=f"已切换权限模式至：[#9cffb1]{new_mode}[/]（已写入配置）")
 
     async def _audit(runtime: AgentRuntime, args: str) -> CommandResult:
         limit = 20
@@ -441,7 +441,7 @@ def create_default_command_registry() -> CommandRegistry:
         lines = [f"[bold #a7f3f0]已加载 Skills（{len(skills)} 个 · 默认仅注入索引，按需展开）[/]"]
         for s in skills:
             lines.append(
-                f"  [#9cffb1]{escape_markup(s.name):<20}[/] [#667085][{escape_markup(s.plugin or 'local')}][/]  "
+                f"  [#9cffb1]{escape_markup(s.name):<20}[/] [#667085]\\[{escape_markup(s.plugin or 'local')}][/]  "
                 f"[#aab4c2]{escape_markup(s.description)}[/]"
             )
         if trust_hint:
@@ -771,7 +771,7 @@ def create_default_command_registry() -> CommandRegistry:
     registry.register(SlashCommand("checkpoint", "/checkpoint [task_id]", "查看、切换或保存跨会话任务检查点", _checkpoint))
     registry.register(SlashCommand("search", "/search <query>", "通过 FTS5 + 向量 + 联想图三路召回历史账本", _search))
     registry.register(SlashCommand("topics", "/topics [distill|<topic>]", "查看或触发后台提炼 topics/ 语义事实", _topics))
-    registry.register(SlashCommand("mode", "/mode [default|strict|plan]", "查看或切换工具权限模式", _mode))
+    registry.register(SlashCommand("mode", "/mode [default|strict|plan|turbo]", "查看或切换工具权限模式", _mode))
     registry.register(SlashCommand("undo", "/undo", "回滚当前会话最近一次 write/edit 文件修改", _undo))
     registry.register(SlashCommand("audit", "/audit [limit]", "查看最近工具调用权限审计日志", _audit))
     registry.register(SlashCommand("inbox", "/inbox [all|read-all]", "查看 Daemon 收件箱通知与简报", _inbox))

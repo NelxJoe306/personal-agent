@@ -27,8 +27,9 @@ from .mail import (
 )
 from .orchestrator import IndependentVerifier, OrchestratorStore, OrchestratorWorker, SubprocessCodingExecutor
 from .orchestrator.executor import EVENT_LINE_PREFIX
+from .config import load_config
 from .paths import AgentPaths
-from .permissions import redact_audit_text
+from .permissions import PermissionMode, redact_audit_text, validate_permission_mode
 from .runtime import AgentRuntime, ToolRole
 from .sandbox import (
     DEFAULT_DOCKER_IMAGE,
@@ -98,6 +99,7 @@ async def _run_print(
     session_id: str | None,
     *,
     allow_shell: bool = False,
+    permission_mode: PermissionMode = "default",
     sandbox_mode: SandboxMode = "host",
     docker_image: str | None = None,
     tool_role: ToolRole | None = None,
@@ -110,6 +112,7 @@ async def _run_print(
             session_id=session_id,
             require_existing_session=session_id is not None,
             allow_shell=allow_shell,
+            permission_mode=permission_mode,
             sandbox_mode=sandbox_mode,
             docker_image=docker_image,
             tool_role=tool_role,
@@ -156,6 +159,10 @@ def main(
         bool,
         typer.Option("--allow-shell", help="Allow model-requested shell commands with your local user permissions."),
     ] = False,
+    mode: Annotated[
+        str | None,
+        typer.Option("--mode", help="Permission mode: 'turbo' (interactive default), 'default', 'strict', or 'plan'."),
+    ] = None,
     sandbox: Annotated[
         str,
         typer.Option("--sandbox", help="Shell execution sandbox: 'host' (default) or 'docker' (networkless container)."),
@@ -184,6 +191,7 @@ def main(
     try:
         sandbox_mode = validate_sandbox_mode(sandbox)
         tool_role = _validate_role(role)
+        explicit_mode = validate_permission_mode(mode) if mode is not None and mode.strip() else None
     except ValueError as exc:
         typer.echo(f"错误：{exc}", err=True)
         raise typer.Exit(code=2)
@@ -270,6 +278,7 @@ def main(
                 workspace,
                 resume,
                 allow_shell=allow_shell,
+                permission_mode=explicit_mode or "default",
                 sandbox_mode=sandbox_mode,
                 docker_image=docker_image,
                 tool_role=tool_role,
@@ -278,13 +287,19 @@ def main(
         )
         raise typer.Exit(code=code)
     try:
-        # Interactive TUI registers bash by default and gates every non-readonly command via [Y]/[A]/[N] approval
+        # Interactive TUI defaults to turbo (persisted in config.json; overrideable via --mode or /mode).
+        persisted_mode = load_config(paths).permission_mode
+        tui_mode: PermissionMode = (
+            explicit_mode
+            or (validate_permission_mode(persisted_mode) if persisted_mode else "turbo")
+        )
         runtime = AgentRuntime(
             cwd=workspace,
-            paths=AgentPaths(),
+            paths=paths,
             session_id=resume,
             require_existing_session=resume is not None,
             allow_shell=True,
+            permission_mode=tui_mode,
             sandbox_mode=sandbox_mode,
             docker_image=docker_image,
             tool_role=tool_role,

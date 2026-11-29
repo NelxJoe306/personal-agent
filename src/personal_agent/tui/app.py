@@ -513,10 +513,16 @@ class PersonalAgentApp(App[None]):
         except Exception:
             pass
         badge_suffix = f"  [#526070]|[/]  {' · '.join(badge_parts)}" if badge_parts else ""
+        mode_str = self.runtime.permissions.mode
+        mode_tag = (
+            "[bold #f59e0b]mode:TURBO[/]"
+            if mode_str == "turbo"
+            else f"[#667085]mode:{escape_markup(mode_str)}[/]"
+        )
         status_left.update(
             f"[{dot_color}]●[/] [#aab4c2]{escape_markup(state)}[/]  [#526070]|[/]  "
             f"[#9cffb1]{safe_label}[/]  [#526070]|[/]  "
-            f"[#667085]mode:{escape_markup(self.runtime.permissions.mode)} · {escape_markup(self.runtime.session.id)}[/]"
+            f"{mode_tag} [#667085]· {escape_markup(self.runtime.session.id)}[/]"
             f"{badge_suffix}"
         )
 

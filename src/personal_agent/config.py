@@ -24,7 +24,9 @@ from pi_python.providers import (
     OpenAIProvider,
 )
 
+from .browser.base import BrowserConfig
 from .paths import AgentPaths
+from .permissions import PERMISSION_MODES
 from .provider_router import FailoverProvider, ProviderTarget
 from .runtime_ext import RuntimeTimeouts
 
@@ -143,6 +145,8 @@ class AppConfig:
     profiles: dict[str, ModelProfile] = field(default_factory=dict)
     timeouts: RuntimeTimeouts = field(default_factory=RuntimeTimeouts)
     extra_skill_paths: list[str] = field(default_factory=list)
+    browser: BrowserConfig | None = None
+    permission_mode: str = ""
     schema_version: int = CONFIG_SCHEMA_VERSION
     recovery_notice: str = ""
 
@@ -308,6 +312,24 @@ def _parse_extra_skill_paths(raw: Any) -> list[str]:
     return result
 
 
+def _parse_browser_config(raw: Any) -> BrowserConfig | None:
+    if not isinstance(raw, dict):
+        return None
+    skill_path = str(raw.get("skill_path", "")).strip()
+    binary_dir = str(raw.get("binary_dir", "")).strip()
+    adapter = str(raw.get("adapter", "ego_lite")).strip().lower() or "ego_lite"
+    if not skill_path and not binary_dir:
+        return None
+    return BrowserConfig(adapter=adapter, skill_path=skill_path, binary_dir=binary_dir)
+
+
+def _parse_permission_mode(raw: Any) -> str:
+    if not isinstance(raw, str):
+        return ""
+    clean = raw.strip().lower()
+    return clean if clean in PERMISSION_MODES else ""
+
+
 def _load_config_file(path: Path, paths: AgentPaths, *, legacy_credentials: bool = True) -> AppConfig:
     raw = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(raw, dict):
@@ -322,6 +344,8 @@ def _load_config_file(path: Path, paths: AgentPaths, *, legacy_credentials: bool
     version = int(raw.get("schema_version", 1))
     timeouts = _parse_timeouts(raw.get("timeouts"))
     extra_skill_paths = _parse_extra_skill_paths(raw.get("extra_skill_paths"))
+    browser_cfg = _parse_browser_config(raw.get("browser"))
+    perm_mode = _parse_permission_mode(raw.get("permission_mode"))
 
     # v2 multi-profile schema
     profiles_raw = raw.get("profiles")
@@ -338,6 +362,8 @@ def _load_config_file(path: Path, paths: AgentPaths, *, legacy_credentials: bool
             profiles=profiles,
             timeouts=timeouts,
             extra_skill_paths=extra_skill_paths,
+            browser=browser_cfg,
+            permission_mode=perm_mode,
             schema_version=max(version, CONFIG_SCHEMA_VERSION),
         )
 
@@ -350,12 +376,16 @@ def _load_config_file(path: Path, paths: AgentPaths, *, legacy_credentials: bool
             profiles={"default": profile},
             timeouts=timeouts,
             extra_skill_paths=extra_skill_paths,
+            browser=browser_cfg,
+            permission_mode=perm_mode,
             schema_version=CONFIG_SCHEMA_VERSION,
         )
 
     return AppConfig(
         timeouts=timeouts,
         extra_skill_paths=extra_skill_paths,
+        browser=browser_cfg,
+        permission_mode=perm_mode,
         schema_version=CONFIG_SCHEMA_VERSION,
     )
 
@@ -431,6 +461,11 @@ def _snapshot_config(config: AppConfig, paths: AgentPaths) -> dict[str, Any]:
     }
     if config.extra_skill_paths:
         payload["extra_skill_paths"] = _parse_extra_skill_paths(config.extra_skill_paths)
+    if config.browser is not None and config.browser.is_configured:
+        payload["browser"] = asdict(config.browser)
+    clean_mode = _parse_permission_mode(config.permission_mode)
+    if clean_mode:
+        payload["permission_mode"] = clean_mode
     return payload
 
 
