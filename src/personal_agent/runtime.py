@@ -113,7 +113,6 @@ BUILTIN_TOOL_NAMES: frozenset[str] = frozenset(
         "write",
         "edit",
         "bash",
-        "web_search",
         "web_fetch",
         "search_ledger",
         "fetch_messages",
@@ -221,7 +220,6 @@ class AgentRuntime:
         trust_workspace_skills: bool = False,
         web_transport: Any | None = None,
         web_dns_resolver: Any | None = None,
-        tavily_api_key: str | None = None,
         sandbox_mode: SandboxMode = "host",
         docker_image: str | None = None,
         shell_runner: ShellRunner | None = None,
@@ -239,7 +237,6 @@ class AgentRuntime:
         self.allow_shell = allow_shell
         self._web_transport = web_transport
         self._web_dns_resolver = web_dns_resolver
-        self._tavily_api_key = tavily_api_key
         self._docker_image = docker_image
         self.sandbox_mode: SandboxMode = (
             shell_runner.mode if shell_runner is not None else validate_sandbox_mode(sandbox_mode)
@@ -293,6 +290,7 @@ class AgentRuntime:
             global_skills_dir=self.paths.skills_dir,
             global_prompts_dir=self.paths.prompts_dir,
             workspace=self.cwd,
+            extra_skill_paths=self.config.extra_skill_paths,
             trusted_workspaces_path=self.paths.trusted_workspaces_path,
             trust_workspace=trust_workspace_skills,
         )
@@ -698,7 +696,6 @@ class AgentRuntime:
             blobs=self.blobs,
             transport=self._web_transport,
             dns_resolver=self._web_dns_resolver,
-            tavily_api_key=self._tavily_api_key,
         )
         session_id_getter = lambda: self.session.id if getattr(self, "session", None) is not None else ""
         if active_role == "verifier":
@@ -1240,6 +1237,8 @@ class AgentRuntime:
                 if not self._extensions_ready:
                     await self.extensions.setup_all(self)
                     self._extensions_ready = True
+        if self.paths.config_path.exists():
+            self.skills_ext.set_extra_skill_paths(load_config(self.paths).extra_skill_paths)
         skills, prompts, skill_diags = self.skills_ext.reload()
         statuses = await self.mcp_ext.reload()
         self._rebuild_agent_tools()

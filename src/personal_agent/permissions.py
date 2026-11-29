@@ -439,8 +439,6 @@ def _canonical_tool_label(tool_name: str) -> str:
     clean = tool_name.strip().lower()
     if clean in {"webfetch", "web_fetch"}:
         return "web_fetch"
-    if clean in {"websearch", "web_search"}:
-        return "web_search"
     return clean
 
 
@@ -464,8 +462,6 @@ def _extract_subject(tool_name: str, args: dict[str, Any]) -> str:
         return str(args.get("ref", "")).strip()
     if name == "web_fetch":
         return str(args.get("url", "")).strip()
-    if name == "web_search":
-        return str(args.get("query", "")).strip()
     if name == "dispatch_coding_task":
         title = str(args.get("title", "")).strip()
         checks = args.get("checks")
@@ -609,10 +605,6 @@ class PermissionGate:
 
         if tier in {"read-only", "session-state", "memory-write"}:
             return "allow", f"default allow ({tier})"
-        if tier == "web-search":
-            if self.mode == "strict":
-                return "ask", "strict mode requires approval for web search"
-            return "allow", "web search allowed"
         if tier == "web-fetch":
             return "ask", "web fetch requires domain approval"
         if tier == "workspace-write":

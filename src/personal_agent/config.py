@@ -142,6 +142,7 @@ class AppConfig:
     active_profile: str | None = None
     profiles: dict[str, ModelProfile] = field(default_factory=dict)
     timeouts: RuntimeTimeouts = field(default_factory=RuntimeTimeouts)
+    extra_skill_paths: list[str] = field(default_factory=list)
     schema_version: int = CONFIG_SCHEMA_VERSION
     recovery_notice: str = ""
 
@@ -295,6 +296,18 @@ def _parse_timeouts(raw: Any) -> RuntimeTimeouts:
     )
 
 
+def _parse_extra_skill_paths(raw: Any) -> list[str]:
+    if not isinstance(raw, list):
+        return []
+    result: list[str] = []
+    for item in raw:
+        if isinstance(item, str):
+            clean = item.strip()
+            if clean and clean not in result:
+                result.append(clean)
+    return result
+
+
 def _load_config_file(path: Path, paths: AgentPaths, *, legacy_credentials: bool = True) -> AppConfig:
     raw = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(raw, dict):
@@ -308,6 +321,7 @@ def _load_config_file(path: Path, paths: AgentPaths, *, legacy_credentials: bool
         secrets = {}
     version = int(raw.get("schema_version", 1))
     timeouts = _parse_timeouts(raw.get("timeouts"))
+    extra_skill_paths = _parse_extra_skill_paths(raw.get("extra_skill_paths"))
 
     # v2 multi-profile schema
     profiles_raw = raw.get("profiles")
@@ -323,6 +337,7 @@ def _load_config_file(path: Path, paths: AgentPaths, *, legacy_credentials: bool
             active_profile=active_name,
             profiles=profiles,
             timeouts=timeouts,
+            extra_skill_paths=extra_skill_paths,
             schema_version=max(version, CONFIG_SCHEMA_VERSION),
         )
 
@@ -334,10 +349,15 @@ def _load_config_file(path: Path, paths: AgentPaths, *, legacy_credentials: bool
             active_profile="default",
             profiles={"default": profile},
             timeouts=timeouts,
+            extra_skill_paths=extra_skill_paths,
             schema_version=CONFIG_SCHEMA_VERSION,
         )
 
-    return AppConfig(timeouts=timeouts, schema_version=CONFIG_SCHEMA_VERSION)
+    return AppConfig(
+        timeouts=timeouts,
+        extra_skill_paths=extra_skill_paths,
+        schema_version=CONFIG_SCHEMA_VERSION,
+    )
 
 
 def _quarantine_corrupt_file(path: Path) -> Path | None:
@@ -402,13 +422,16 @@ def _snapshot_config(config: AppConfig, paths: AgentPaths) -> dict[str, Any]:
 
     snapshot = uuid4().hex
     _atomic_json(_credential_snapshot_path(paths, snapshot), secrets)
-    return {
+    payload: dict[str, Any] = {
         "schema_version": CONFIG_SCHEMA_VERSION,
         "active_profile": config.active_profile,
         "timeouts": asdict(config.timeouts),
         "profiles": profiles,
         "credential_snapshot": snapshot,
     }
+    if config.extra_skill_paths:
+        payload["extra_skill_paths"] = _parse_extra_skill_paths(config.extra_skill_paths)
+    return payload
 
 
 def save_config(config: AppConfig, paths: AgentPaths | None = None) -> Path:

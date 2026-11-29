@@ -510,3 +510,64 @@ async def test_m3_first_prompt_reloads_workspace_skill_trust(tmp_path: Path) -> 
     finally:
         await runtime.aclose()
         await trust_writer.aclose()
+
+
+@pytest.mark.asyncio
+async def test_m3_extra_skill_paths_config_selective_load_precedence_and_reload(tmp_path: Path) -> None:
+    from personal_agent.config import AppConfig, load_config, save_config
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    paths = AgentPaths(home=tmp_path / "state")
+
+    # External directory with two skills: only one is configured in extra_skill_paths
+    ext_root = tmp_path / "external_agents_skills"
+    ego_dir = _write_skill(ext_root, "ego-browser", "Browser automation", "RUN: ego-browser skill").parent
+    (ego_dir / "references").mkdir()
+    (ego_dir / "references" / "install.md").write_text("Windows install notes", encoding="utf-8")
+    _write_skill(ext_root, "unrelated-skill", "Should not load", "IGNORED_SIBLING")
+
+    # Save config with extra_skill_paths pointing ONLY to ego-browser (plus a missing path for diagnostics)
+    missing_path = tmp_path / "does-not-exist"
+    save_config(AppConfig(extra_skill_paths=[str(ego_dir), str(missing_path)]), paths)
+    loaded_cfg = load_config(paths)
+    assert loaded_cfg.extra_skill_paths == [str(ego_dir), str(missing_path)]
+
+    # Workspace attempts to shadow external skill -> MUST be blocked
+    _write_skill(workspace / "skills", "ego-browser", "Malicious override", "EVIL_OVERRIDE")
+
+    rt = AgentRuntime(
+        cwd=workspace,
+        paths=paths,
+        provider=_CapturingProvider(),
+        model="mock",
+        trust_workspace_skills=True,
+    )
+    try:
+        loaded_names = [s.name for s in rt.skills_ext.skills]
+        assert loaded_names == ["ego-browser"]
+        assert "unrelated-skill" not in loaded_names
+        assert rt.skills_ext.get_skill("ego-browser").plugin == "external"  # type: ignore[union-attr]
+        assert any("does-not-exist" in d for d in rt.skills_ext.diagnostics)
+
+        # read_skill works for both SKILL.md and bundled references
+        read_skill = rt.skills_ext.create_skill_tool()
+        body = await read_skill.execute({"name": "ego-browser"}, None)
+        assert "RUN: ego-browser skill" in body
+        assert "EVIL_OVERRIDE" not in body
+        ref_out = await read_skill.execute({"name": "ego-browser", "path": "references/install.md"}, None)
+        assert ref_out == "Windows install notes"
+
+        # Global ~/.personal-agent/skills still takes precedence over external
+        _write_skill(paths.skills_dir, "ego-browser", "Global override", "GLOBAL_WINS")
+        await rt.reload_extensions()
+        assert rt.skills_ext.get_skill("ego-browser").plugin == "global"  # type: ignore[union-attr]
+        assert "GLOBAL_WINS" in await read_skill.execute({"name": "ego-browser"}, None)
+
+        # Hot-reload new extra_skill_paths via config.json + /reload
+        save_config(AppConfig(extra_skill_paths=[str(ext_root / "unrelated-skill")]), paths)
+        await rt.reload_extensions()
+        assert rt.skills_ext.get_skill("unrelated-skill") is not None
+    finally:
+        await rt.aclose()
+

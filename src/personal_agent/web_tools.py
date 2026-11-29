@@ -418,11 +418,10 @@ def create_web_tools(
     transport: httpx.AsyncBaseTransport | None = None,
     dns_resolver: DnsResolver | None = None,
     network_backend: httpcore.AsyncNetworkBackend | None = None,
-    tavily_api_key: str | None = None,
     allow_fake_ip: bool | None = None,
     total_timeout_seconds: float = WEB_TOTAL_TIMEOUT_SECONDS,
 ) -> list[Any]:
-    """Create SSRF-safe (DNS-pinned, no-proxy, total-timeout) web_fetch and Tavily-backed web_search tools."""
+    """Create SSRF-safe (DNS-pinned, no-proxy, total-timeout) web_fetch tool."""
 
     # Bounded per-session pagination cache: url -> (monotonic_ts, final_url, markdown_text, blob_artifact_id)
     _page_cache: dict[str, tuple[float, str, str, str | None]] = {}
@@ -564,65 +563,5 @@ def create_web_tools(
             url=final_url,
         )
 
-    @tool
-    async def web_search(query: str, max_results: int = 5) -> str:
-        """Search the public web via Tavily API (requires TAVILY_API_KEY, or configure a search MCP server in mcp.json)."""
-        clean_query = query.strip()
-        if not clean_query:
-            raise ValueError("Search query cannot be empty.")
-        if permission_gate is not None:
-            await permission_gate.authorize("web_search", "web-search", {"query": clean_query})
-
-        api_key = (
-            tavily_api_key if tavily_api_key is not None else os.environ.get("TAVILY_API_KEY", "")
-        ).strip()
-        if not api_key:
-            return (
-                "web_search is not configured: set TAVILY_API_KEY in your environment, "
-                "or attach a search MCP server in ~/.personal-agent/mcp.json."
-            )
-
-        client_kwargs: dict[str, Any] = {
-            "trust_env": False,
-            "timeout": httpx.Timeout(WEB_TIMEOUT_SECONDS),
-            "headers": {"User-Agent": USER_AGENT},
-        }
-        if transport is not None:
-            client_kwargs["transport"] = transport
-
-        cap = max(1, min(max_results, 10))
-        async with asyncio.timeout(total_timeout_seconds):
-            async with httpx.AsyncClient(**client_kwargs) as client:
-                resp = await client.post(
-                    "https://api.tavily.com/search",
-                    json={
-                        "api_key": api_key,
-                        "query": clean_query,
-                        "max_results": cap,
-                        "include_answer": False,
-                    },
-                )
-                resp.raise_for_status()
-                payload = resp.json()
-
-        results = payload.get("results") if isinstance(payload, dict) else []
-        if not isinstance(results, list) or not results:
-            return f"No web results found for query: {clean_query}"
-
-        lines: list[str] = []
-        for idx, item in enumerate(results[:cap], start=1):
-            if not isinstance(item, dict):
-                continue
-            title = " ".join(str(item.get("title", "")).split()) or "(untitled)"
-            item_url = str(item.get("url", "")).strip()
-            snippet = " ".join(str(item.get("content", "")).split())[:260]
-            lines.append(f"{idx}. {title}\n   URL: {item_url}\n   {snippet}")
-        return wrap_untrusted_envelope(
-            "untrusted_web_search",
-            "\n".join(lines),
-            query=clean_query,
-        )
-
     setattr(web_fetch, "permission_tier", "web-fetch")
-    setattr(web_search, "permission_tier", "web-search")
-    return [web_search, web_fetch]
+    return [web_fetch]
