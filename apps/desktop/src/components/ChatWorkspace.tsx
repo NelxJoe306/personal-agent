@@ -177,6 +177,7 @@ export function ChatWorkspace() {
   const pinnedRef = useRef<boolean>(true);
   const abortRef = useRef<AbortController | null>(null);
   const busyRef = useRef<boolean>(false);
+  const uploadingRef = useRef<boolean>(false);
   busyRef.current = busy;
 
   const isNearBottom = useCallback(() => {
@@ -655,7 +656,8 @@ export function ChatWorkspace() {
   };
 
   const handleUploadFiles = async (files: File[]) => {
-    if (!conn || files.length === 0 || attachSubmitting) return;
+    if (!conn || files.length === 0 || uploadingRef.current) return;
+    uploadingRef.current = true;
     setAttachSubmitting(true);
     setActionError("");
     try {
@@ -676,6 +678,7 @@ export function ChatWorkspace() {
     } catch (err) {
       setActionError(err instanceof Error ? err.message : "上传附件失败");
     } finally {
+      uploadingRef.current = false;
       setAttachSubmitting(false);
     }
   };
@@ -697,6 +700,7 @@ export function ChatWorkspace() {
 
   const handleDrop = (e: React.DragEvent<HTMLDivElement>) => {
     e.preventDefault();
+    e.stopPropagation();
     setDragActive(false);
     if (!conn || busy) return;
     const dropped = Array.from(e.dataTransfer?.files || []);
@@ -835,18 +839,16 @@ export function ChatWorkspace() {
         }
       }}
       onDragLeave={(e) => {
-        if (e.currentTarget === e.target) setDragActive(false);
+        if (!e.relatedTarget || !e.currentTarget.contains(e.relatedTarget as Node)) {
+          setDragActive(false);
+        }
       }}
       onDrop={handleDrop}
     >
-      {/* Drag & Drop File Upload Overlay */}
+      {/* Drag & Drop File Upload Overlay (pointer-events-none so root container owns drag/drop cleanly without bubbling duplicates) */}
       {dragActive && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-[#0e1621]/85 backdrop-blur-sm"
-          onDragLeave={() => setDragActive(false)}
-          onDrop={handleDrop}
-        >
-          <div className="pointer-events-none flex flex-col items-center rounded-3xl border-2 border-dashed border-[#5288c1] bg-[#17212b]/95 px-12 py-10 text-center shadow-2xl">
+        <div className="pointer-events-none fixed inset-0 z-50 flex items-center justify-center bg-[#0e1621]/85 backdrop-blur-sm">
+          <div className="flex flex-col items-center rounded-3xl border-2 border-dashed border-[#5288c1] bg-[#17212b]/95 px-12 py-10 text-center shadow-2xl">
             <Upload className="mb-3 h-10 w-10 text-[#6ab2f2]" />
             <div className="text-base font-semibold text-white">松手即可上传附件给 Agent</div>
             <div className="mt-1 text-xs text-[#8ea1b5]">
