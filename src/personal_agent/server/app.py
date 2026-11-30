@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import json
+import re
 import socket
 import time
 from collections.abc import AsyncIterator, Callable
@@ -45,6 +48,8 @@ SSE_HEADERS: dict[str, str] = {
 }
 
 MAX_WEBHOOK_BODY_BYTES = 1 * 1024 * 1024  # 1 MiB hard cap on inbound signed webhook payloads
+MAX_UPLOAD_BODY_BYTES = 14 * 1024 * 1024  # ~10 MiB raw file after base64 overhead
+_ARTIFACT_ID_INLINE_RE = re.compile(r"\bart_[0-9a-f]{16}\b")
 
 
 def format_loopback_url(host: str, port: int) -> str:
@@ -511,6 +516,63 @@ def create_server_app(
             status_code=201,
         )
 
+    async def api_upload_file(request: Request) -> JSONResponse:
+        if err := _require_auth(request):
+            return err
+        buf = bytearray()
+        async for chunk in request.stream():
+            buf.extend(chunk)
+            if len(buf) > MAX_UPLOAD_BODY_BYTES:
+                return _json_error(
+                    413,
+                    f"Upload payload exceeds maximum allowed size ({MAX_UPLOAD_BODY_BYTES} bytes).",
+                    code="payload_too_large",
+                )
+        try:
+            payload = json.loads(bytes(buf).decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            return _json_error(400, f"Invalid JSON upload body: {exc}", code="bad_request")
+        if not isinstance(payload, dict):
+            return _json_error(400, "JSON body must be an object.", code="bad_request")
+
+        raw_name = str(payload.get("filename", "")).strip()
+        clean_name = Path(raw_name.replace("\\", "/")).name.strip()
+        if not clean_name or clean_name in {".", ".."} or "\x00" in clean_name:
+            return _json_error(400, "A valid filename is required.", code="bad_request")
+        if is_sensitive_workspace_path(clean_name):
+            return _json_error(403, f"Hard-denied sensitive secret filename: {clean_name}", code="forbidden")
+
+        b64_data = str(payload.get("content_base64", "")).strip()
+        if not b64_data:
+            return _json_error(400, "content_base64 is required.", code="bad_request")
+        try:
+            raw_bytes = base64.b64decode(b64_data, validate=True)
+        except (binascii.Error, ValueError):
+            return _json_error(400, "Invalid base64 file content.", code="bad_request")
+        if len(raw_bytes) > runtime.blobs.max_bytes:
+            return _json_error(
+                413,
+                f"Uploaded file '{clean_name}' ({len(raw_bytes)} bytes) exceeds max allowed ({runtime.blobs.max_bytes} bytes).",
+                code="payload_too_large",
+            )
+        mime_hint = str(payload.get("mime", "")).strip() or None
+        try:
+            binding = runtime.attach_bytes(clean_name, raw_bytes, mime=mime_hint)
+        except ValueError as exc:
+            return _json_error(400, str(exc), code="bad_request")
+        return JSONResponse(
+            {
+                "id": binding.id,
+                "filename": binding.filename,
+                "version": binding.version,
+                "artifact_id": binding.artifact_id,
+                "size_bytes": binding.size_bytes,
+                "sha256": binding.sha256,
+                "status": binding.status,
+            },
+            status_code=201,
+        )
+
     async def api_revoke_file(request: Request) -> JSONResponse:
         if err := _require_auth(request):
             return err
@@ -632,6 +694,7 @@ def create_server_app(
 
                 queue: asyncio.Queue[tuple[str, dict[str, Any]] | None] = asyncio.Queue()
                 tool_calls_count = 0
+                tool_names_by_call: dict[str, str] = {}
                 started_at = time.monotonic()
 
                 def _emit(name: str, payload: dict[str, Any]) -> None:
@@ -650,6 +713,8 @@ def create_server_app(
                         tool_calls_count += 1
                         name = str(event.data.get("tool_name") or event.data.get("name") or "tool")
                         call_id = str(getattr(event, "call_id", "") or event.data.get("call_id") or "")
+                        if call_id:
+                            tool_names_by_call[call_id] = name
                         args = event.data.get("arguments") if "arguments" in event.data else event.data.get("args")
                         _emit(
                             "tool_start",
@@ -660,8 +725,13 @@ def create_server_app(
                             },
                         )
                     elif event.type == "tool_execution_end":
-                        name = str(event.data.get("tool_name") or event.data.get("name") or "tool")
                         call_id = str(getattr(event, "call_id", "") or event.data.get("call_id") or "")
+                        name = str(
+                            event.data.get("tool_name")
+                            or event.data.get("name")
+                            or tool_names_by_call.pop(call_id, "")
+                            or "tool"
+                        )
                         result = event.data.get("result") or {}
                         blocks = result.get("content") or []
                         full_out = "\n".join(
@@ -670,6 +740,7 @@ def create_server_app(
                         is_err = bool(
                             event.data.get("is_error") or (isinstance(result, dict) and result.get("is_error"))
                         )
+                        artifact_ids = list(dict.fromkeys(_ARTIFACT_ID_INLINE_RE.findall(full_out)))
                         _emit(
                             "tool_end",
                             {
@@ -677,6 +748,7 @@ def create_server_app(
                                 "tool_name": name,
                                 "is_error": is_err,
                                 "preview": redact_audit_text(" ".join(full_out.split()))[:160],
+                                "artifact_ids": artifact_ids,
                             },
                         )
 
@@ -905,6 +977,7 @@ def create_server_app(
         Route("/api/mode", api_set_mode, methods=["POST"]),
         Route("/api/files", api_list_files, methods=["GET"]),
         Route("/api/files/attach", api_attach_file, methods=["POST"]),
+        Route("/api/files/upload", api_upload_file, methods=["POST"]),
         Route("/api/files/{binding_id}/revoke", api_revoke_file, methods=["POST"]),
         Route("/api/artifacts/{artifact_id}", api_get_artifact, methods=["GET"]),
         Route("/api/extensions", api_extensions, methods=["GET"]),

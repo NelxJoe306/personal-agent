@@ -31,6 +31,29 @@ body {
   -webkit-font-smoothing: antialiased;
 }
 
+/* Subtle Telegram dark chat canvas depth */
+.pa-chat-canvas {
+  background-color: var(--bg-canvas);
+  background-image:
+    radial-gradient(circle at 20% 0%, rgba(43, 82, 120, 0.14), transparent 45%),
+    radial-gradient(circle at 85% 95%, rgba(82, 136, 193, 0.08), transparent 40%);
+}
+
+@keyframes paFadeIn {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.pa-turn-enter {
+  animation: paFadeIn 160ms ease-out;
+}
+
 /* Custom slim dark scrollbars matching Telegram Desktop */
 ::-webkit-scrollbar {
   width: 6px;
@@ -47,13 +70,13 @@ body {
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(142, 161, 181, 0.38);
+  background: rgba(142, 161, 181, 0.42);
 }
 
 /* Markdown styling inside assistant bubble matching reference screenshot */
 .pa-markdown {
   font-size: 14.5px;
-  line-height: 1.6;
+  line-height: 1.62;
   color: var(--text-primary);
   word-break: break-word;
 }
@@ -64,6 +87,28 @@ body {
 
 .pa-markdown p:last-child {
   margin-bottom: 0;
+}
+
+.pa-markdown h1,
+.pa-markdown h2,
+.pa-markdown h3,
+.pa-markdown h4 {
+  color: #ffffff;
+  font-weight: 600;
+  margin: 0.75em 0 0.4em;
+  line-height: 1.35;
+}
+
+.pa-markdown h1 {
+  font-size: 1.15em;
+}
+
+.pa-markdown h2 {
+  font-size: 1.07em;
+}
+
+.pa-markdown h3 {
+  font-size: 1.02em;
 }
 
 .pa-markdown strong {
@@ -80,21 +125,19 @@ body {
   text-decoration: underline;
 }
 
-.pa-markdown code {
+.pa-markdown :not(pre) > code {
   color: var(--accent-code);
-  background: rgba(106, 178, 242, 0.1);
-  padding: 0.1em 0.35em;
+  background: rgba(106, 178, 242, 0.11);
+  padding: 0.1em 0.36em;
   border-radius: 4px;
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  font-size: 0.9em;
+  font-size: 0.89em;
 }
 
 .pa-markdown pre {
-  margin: 0.6em 0;
+  margin: 0;
   padding: 0.75rem 0.9rem;
-  background: #0f1923;
-  border: 1px solid var(--border-subtle);
-  border-radius: 8px;
+  background: transparent;
   overflow-x: auto;
 }
 
@@ -102,8 +145,9 @@ body {
   background: transparent;
   padding: 0;
   color: #dbe7f3;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 12.5px;
-  line-height: 1.5;
+  line-height: 1.55;
 }
 
 .pa-markdown ul,
@@ -113,30 +157,37 @@ body {
 }
 
 .pa-markdown li {
-  margin: 0.2em 0;
+  margin: 0.22em 0;
+}
+
+.pa-markdown hr {
+  border: 0;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  margin: 0.75em 0;
 }
 
 .pa-markdown table {
   border-collapse: collapse;
   width: 100%;
-  margin: 0.6em 0;
   font-size: 13px;
 }
 
 .pa-markdown th,
 .pa-markdown td {
   border: 1px solid var(--border-subtle);
-  padding: 0.35rem 0.6rem;
+  padding: 0.38rem 0.65rem;
   text-align: left;
 }
 
 .pa-markdown th {
-  background: rgba(255, 255, 255, 0.04);
+  background: rgba(255, 255, 255, 0.045);
+  color: #ffffff;
+  font-weight: 600;
 }
 
 .pa-markdown blockquote {
-  margin: 0.5em 0;
-  padding: 0.25rem 0.75rem;
+  margin: 0.55em 0;
+  padding: 0.3rem 0.75rem;
   border-left: 3px solid var(--accent-quote);
   background: var(--bg-quote);
   border-radius: 0 6px 6px 0;

@@ -528,3 +528,93 @@ async def test_pr32_review_fixes_cross_workspace_revoke_ipv6_url_busy_lock_valid
         await asyncio.wait_for(srv_task, timeout=5.0)
         sock.close()
 
+
+@pytest.mark.asyncio
+async def test_share_image_tool_registers_screenshot_and_file_upload_supports_revoke(
+    tmp_path: Path,
+    agent_paths: AgentPaths,
+    make_runtime: Any,
+) -> None:
+    import base64
+    from pi_python import ToolCall
+
+    ws = tmp_path / "ws_media"
+    ws.mkdir()
+
+    # Valid minimal 1x1 PNG
+    png_bytes = base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a8b8AAAAASUVORK5CYII="
+    )
+    (ws / "capture.png").write_bytes(png_bytes)
+    (ws / "fake.png").write_text("not really a png", encoding="utf-8")
+    outside_png = tmp_path / "outside.png"
+    outside_png.write_bytes(png_bytes)
+
+    provider = ScriptedProvider(
+        [
+            AssistantMessage(
+                content=[ToolCall(id="call_img_1", name="share_image", arguments={"path": "capture.png", "caption": "GitHub check"})],
+                stop_reason="tool_use",
+            ),
+            AssistantMessage.text("截图已附上，请查看下方预览。"),
+        ]
+    )
+    rt = make_runtime(cwd=ws, paths=agent_paths, provider=provider, model="mock")
+    share_tool = next(t for t in rt._tools if t.name == "share_image")
+
+    # Security checks on share_image
+    with pytest.raises(ValueError, match="not a valid PNG"):
+        await share_tool.execute({"path": "fake.png"}, None)
+    with pytest.raises(ValueError, match="escapes workspace"):
+        await share_tool.execute({"path": "../outside.png"}, None)
+
+    token = "media-token-123"
+    app = create_server_app(rt, config=ServerConfig(token=token))
+    auth = {"Authorization": f"Bearer {token}"}
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8765") as client:
+        resp = await client.post("/api/chat/stream", headers=auth, json={"message": "截个图发我"})
+        assert resp.status_code == 200
+        frames = _parse_sse_events(resp.text)
+        tool_ends = [data for ev, data in frames if ev == "tool_end" and data.get("tool_name") == "share_image"]
+        assert len(tool_ends) == 1, f"unexpected frames: {frames}"
+        art_ids = tool_ends[0].get("artifact_ids") or []
+        assert len(art_ids) == 1
+        art_id = art_ids[0]
+        assert art_id.startswith("art_")
+
+        # Artifact endpoint serves the screenshot as image/png
+        img_resp = await client.get(f"/api/artifacts/{art_id}", headers=auth)
+        assert img_resp.status_code == 200
+        assert img_resp.headers["content-type"].startswith("image/png")
+        assert img_resp.content == png_bytes
+
+        # POST /api/files/upload: drag-and-drop / clipboard paste upload + /revoke
+        up_resp = await client.post(
+            "/api/files/upload",
+            headers=auth,
+            json={
+                "filename": "clipboard-shot.png",
+                "content_base64": base64.b64encode(png_bytes).decode("ascii"),
+                "mime": "image/png",
+            },
+        )
+        assert up_resp.status_code == 201
+        up_data = up_resp.json()
+        assert up_data["filename"] == "clipboard-shot.png"
+        up_art = up_data["artifact_id"]
+        assert (await client.get(f"/api/artifacts/{up_art}", headers=auth)).content == png_bytes
+
+        # Sensitive secret filenames must be hard-denied (403)
+        bad_env = await client.post(
+            "/api/files/upload",
+            headers=auth,
+            json={"filename": ".env", "content_base64": base64.b64encode(b"SECRET=1").decode("ascii")},
+        )
+        assert bad_env.status_code == 403
+
+        # Revoking uploaded file immediately returns 410 Gone
+        rev = await client.post(f"/api/files/{up_data['id']}/revoke", headers=auth)
+        assert rev.status_code == 200
+        assert (await client.get(f"/api/artifacts/{up_art}", headers=auth)).status_code == 410
+

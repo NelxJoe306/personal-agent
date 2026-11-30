@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import logging
 import platform
 import sys
@@ -22,6 +23,7 @@ from pi_python import (
     RunLimits,
     SystemMessage,
     TextContent,
+    ToolResult,
     UserMessage,
     tool,
 )
@@ -107,10 +109,18 @@ from .storage import (
     SessionRecord,
     TaskCheckpointRecord,
 )
-from .tools import UndoEntry, WorkspaceUndoStack, create_coding_tools
+from .documents import MAX_IMAGE_BYTES, _maybe_resize_image, detect_image_mime
+from .tools import UndoEntry, WorkspaceUndoStack, _resolve_in_workspace, create_coding_tools
 from .web_tools import create_web_tools
 
 ToolRole = Literal["interactive", "coding_worker", "verifier", "router"]
+
+_IMAGE_SUFFIX_BY_MIME: dict[str, str] = {
+    "image/png": ".png",
+    "image/jpeg": ".jpg",
+    "image/webp": ".webp",
+    "image/gif": ".gif",
+}
 
 BUILTIN_TOOL_NAMES: frozenset[str] = frozenset(
     {
@@ -136,6 +146,7 @@ BUILTIN_TOOL_NAMES: frozenset[str] = frozenset(
         "list_pending_approvals",
         "propose_approval",
         "manage_browser",
+        "share_image",
     }
 )
 
@@ -618,6 +629,9 @@ class AgentRuntime:
                 "- Web & Browser: Prefer the connected browser integration for real-time web search, JS-rendered pages, "
                 "or authenticated sites (never ask the user to hand-edit config.json — use `manage_browser` directly). "
                 "Reserve `web_fetch` for direct static public documents/URLs.\n"
+                "- Screenshots & Visual Replies: Whenever you capture a browser screenshot (e.g. via ego-browser) or generate an image "
+                "to show the user, save it inside the workspace and call `share_image(path=..., caption=...)` to both visually self-check "
+                "it and display it inline below your reply in the Desktop UI (mention the returned `art_...` artifact_id or summary in your reply).\n"
                 "- Mailbox & Outbound Email: When explicitly asked to send or reply to an email, call `send_email` or `reply_email` directly "
                 "(the UI displays a collapsible full preview and requires explicit [Y]/[N] confirmation). "
                 "When asked to add, update, or remove a mailbox account, call `manage_mail_account` directly instead of asking the user to edit JSON/env vars.\n"
@@ -871,6 +885,7 @@ class AgentRuntime:
             lightweight_subagent_tool,
             *orchestrator_tools,
             *self._create_daemon_tools(),
+            self._create_share_image_tool(),
             self.skills_ext.create_skill_tool(permission_gate=self.permissions),
             self._create_plan_tool(),
         ]
@@ -1029,6 +1044,56 @@ class AgentRuntime:
 
         setattr(update_plan, "permission_tier", "session-state")
         return update_plan
+
+    def _create_share_image_tool(self) -> Any:
+        runtime = self
+
+        @tool
+        async def share_image(path: str, caption: str = "") -> ToolResult:
+            """Register a workspace image/screenshot (png/jpg/webp/gif) into LocalBlobStore for inline display in the Desktop UI and return it as ImageContent for visual self-check."""
+            target, rel_posix = _resolve_in_workspace(runtime.cwd, path, runtime.paths.home)
+            await runtime.permissions.authorize("share_image", "read-only", {"path": rel_posix})
+            if not target.is_file():
+                raise FileNotFoundError(f"Image file not found: {path}")
+            size = target.stat().st_size
+            if size <= 0:
+                raise ValueError(f"Image file '{rel_posix}' is empty.")
+            if size > MAX_IMAGE_BYTES:
+                raise ValueError(
+                    f"Image '{rel_posix}' is too large ({size} bytes; max {MAX_IMAGE_BYTES} bytes)."
+                )
+            raw = await asyncio.to_thread(target.read_bytes)
+            mime = detect_image_mime(raw)
+            if mime is None:
+                raise ValueError(
+                    f"File '{rel_posix}' is not a valid PNG, JPEG, WebP, or GIF image."
+                )
+            canonical_suffix = _IMAGE_SUFFIX_BY_MIME[mime]
+            stored = await asyncio.to_thread(
+                runtime.blobs.put_bytes,
+                raw,
+                namespace="screenshots",
+                suffix=canonical_suffix,
+            )
+            resized_bytes, resized_mime = await asyncio.to_thread(_maybe_resize_image, raw, mime)
+            encoded = base64.b64encode(resized_bytes).decode("ascii")
+            clean_caption = " ".join(str(caption or "").split())[:200]
+            caption_part = f" | caption: {clean_caption}" if clean_caption else ""
+            text = (
+                f"Shared image for inline Desktop preview: artifact_id={stored.artifact_id} "
+                f"(source={rel_posix}, mime={mime}, bytes={stored.size_bytes}{caption_part}). "
+                f"The Desktop UI renders `{stored.artifact_id}` automatically below your reply; "
+                f"visually inspect the attached image to verify it before answering."
+            )
+            return ToolResult(
+                content=[
+                    TextContent(text=text),
+                    ImageContent(data=encoded, mime_type=resized_mime),
+                ]
+            )
+
+        setattr(share_image, "permission_tier", "read-only")
+        return share_image
 
     def subscribe(self, listener: Callable[[Event], Any]) -> None:
         self._listeners.append(listener)
@@ -1479,6 +1544,22 @@ class AgentRuntime:
             resolved,
             session_id=self.session.id,
             task_id=self.active_task_id,
+        )
+
+    def attach_bytes(
+        self,
+        filename: str,
+        data: bytes,
+        *,
+        mime: str | None = None,
+    ) -> FileBindingRecord:
+        self._ensure_session_persisted()
+        return self.harness.attach_bytes(
+            filename,
+            data,
+            session_id=self.session.id,
+            task_id=self.active_task_id,
+            mime=mime,
         )
 
     def revoke_files(self, ref: str) -> list[FileBindingRecord]:

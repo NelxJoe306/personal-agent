@@ -97,6 +97,17 @@ export async function resumeSession(conn: ConnectionInfo, sessionId: string): Pr
   await requestJson(conn, `/api/sessions/${encodeURIComponent(sessionId)}/resume`, { method: "POST" });
 }
 
+export async function renameSession(
+  conn: ConnectionInfo,
+  sessionId: string,
+  title: string
+): Promise<{ id: string; title: string }> {
+  return requestJson(conn, `/api/sessions/${encodeURIComponent(sessionId)}`, {
+    method: "PATCH",
+    body: JSON.stringify({ title }),
+  });
+}
+
 export async function listModels(conn: ConnectionInfo): Promise<ModelsResponse> {
   return requestJson<ModelsResponse>(conn, "/api/models");
 }
@@ -132,6 +143,22 @@ export async function attachFile(conn: ConnectionInfo, relPath: string): Promise
   });
 }
 
+export async function uploadFile(
+  conn: ConnectionInfo,
+  filename: string,
+  contentBase64: string,
+  mime = ""
+): Promise<AttachedFile> {
+  return requestJson(conn, "/api/files/upload", {
+    method: "POST",
+    body: JSON.stringify({
+      filename,
+      content_base64: contentBase64,
+      mime,
+    }),
+  });
+}
+
 export async function revokeFile(conn: ConnectionInfo, bindingId: string): Promise<void> {
   await requestJson(conn, `/api/files/${encodeURIComponent(bindingId)}/revoke`, { method: "POST" });
 }
@@ -139,7 +166,7 @@ export async function revokeFile(conn: ConnectionInfo, bindingId: string): Promi
 export async function fetchArtifactBlob(
   conn: ConnectionInfo,
   artifactId: string
-): Promise<{ blob: Blob; contentType: string }> {
+): Promise<{ blob: Blob; contentType: string; filename: string }> {
   const resp = await fetch(`${baseUrl(conn)}/api/artifacts/${encodeURIComponent(artifactId)}`, {
     headers: authHeaders(conn),
   });
@@ -147,8 +174,11 @@ export async function fetchArtifactBlob(
     throw new ApiError(resp.status, "artifact_error", `HTTP ${resp.status}`);
   }
   const contentType = resp.headers.get("content-type") || "application/octet-stream";
+  const disp = resp.headers.get("content-disposition") || "";
+  const match = disp.match(/filename="?([^";]+)"?/i);
+  const filename = match ? match[1] : artifactId;
   const blob = await resp.blob();
-  return { blob, contentType };
+  return { blob, contentType, filename };
 }
 
 export async function listInbox(conn: ConnectionInfo, limit = 30): Promise<{ notifications: InboxNotification[] }> {

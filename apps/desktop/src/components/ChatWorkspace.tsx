@@ -5,12 +5,19 @@ import {
   ArrowDown,
   Bell,
   Bot,
+  Camera,
+  Check,
+  FolderOpen,
+  Globe,
   Menu,
   Paperclip,
+  Pencil,
   Plus,
   Send,
   Settings2,
+  Sparkles,
   Square,
+  Upload,
   X,
   Zap,
 } from "lucide-react";
@@ -25,6 +32,7 @@ import {
   listModels,
   listSessions,
   markInboxRead,
+  renameSession,
   resolveApproval,
   resumeSession,
   revokeFile,
@@ -32,6 +40,7 @@ import {
   setPermissionMode,
   streamChat,
   subscribeGlobalEvents,
+  uploadFile,
 } from "@/lib/api";
 import { extractArtifactIds, isLoopbackHttpUrl } from "@/lib/sse";
 import type {
@@ -48,6 +57,41 @@ import type {
 import { MessageTurn } from "./MessageTurn";
 
 const STORAGE_KEY = "pa_desktop_connection_v1";
+const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
+
+function readFileAsBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = typeof reader.result === "string" ? reader.result : "";
+      const commaIdx = result.indexOf(",");
+      resolve(commaIdx >= 0 ? result.slice(commaIdx + 1) : result);
+    };
+    reader.onerror = () => reject(new Error(`读取文件 ${file.name} 失败`));
+    reader.readAsDataURL(file);
+  });
+}
+
+const STARTER_PROMPTS = [
+  {
+    icon: "camera" as const,
+    title: "浏览网页并截图发我",
+    desc: "调用 ego-browser 打开页面、自检并在气泡下方直出截图",
+    prompt: "用 ego-browser 打开 GitHub 首页，截一张图并调用 share_image 发给我看看登录状态。",
+  },
+  {
+    icon: "folder" as const,
+    title: "检查当前工作区",
+    desc: "快速扫描目录结构与最近文件，总结可做的下一步",
+    prompt: "帮我查看当前工作区的目录结构和已有文件，简要总结一下现状。",
+  },
+  {
+    icon: "sparkles" as const,
+    title: "查看通知与待审批",
+    desc: "汇总收件箱推送、邮件摘要与待处理审批项",
+    prompt: "帮我检查一下最近的通知收件箱和待审批事项。",
+  },
+];
 
 function storedMessagesToTurns(messages: StoredMessage[]): ChatTurn[] {
   const turns: ChatTurn[] = [];
@@ -121,10 +165,15 @@ export function ChatWorkspace() {
   const [attachOpen, setAttachOpen] = useState(false);
   const [attachPathInput, setAttachPathInput] = useState("");
   const [attachSubmitting, setAttachSubmitting] = useState(false);
+  const [dragActive, setDragActive] = useState(false);
+  const [renamingSessionId, setRenamingSessionId] = useState<string | null>(null);
+  const [renameInput, setRenameInput] = useState("");
   const [actionError, setActionError] = useState("");
   const [showScrollBtn, setShowScrollBtn] = useState(false);
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const filePickerRef = useRef<HTMLInputElement | null>(null);
   const pinnedRef = useRef<boolean>(true);
   const abortRef = useRef<AbortController | null>(null);
   const busyRef = useRef<boolean>(false);
@@ -278,6 +327,34 @@ export function ChatWorkspace() {
     }
   }, [turns]);
 
+  // Auto-grow composer textarea cleanly
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${Math.min(el.scrollHeight, 160)}px`;
+  }, [input]);
+
+  // Global keyboard shortcuts: Ctrl+K toggles sessions drawer; Esc closes overlays
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setDrawerOpen((v) => !v);
+        setInboxOpen(false);
+        setSettingsOpen(false);
+      } else if (e.key === "Escape") {
+        setDrawerOpen(false);
+        setInboxOpen(false);
+        setSettingsOpen(false);
+        setAttachOpen(false);
+        setRenamingSessionId(null);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
   const handleManualConnect = async (e: React.FormEvent) => {
     e.preventDefault();
     const candidate: ConnectionInfo = {
@@ -371,8 +448,12 @@ export function ChatWorkspace() {
             const callId = String(d.call_id || "");
             const preview = String(d.preview || "");
             const isErr = Boolean(d.is_error);
+            const explicitArtIds = Array.isArray(d.artifact_ids)
+              ? d.artifact_ids.filter((x): x is string => typeof x === "string")
+              : [];
             updateTurn((t) => {
               const arts = new Set(t.artifactIds);
+              for (const id of explicitArtIds) arts.add(id);
               for (const id of extractArtifactIds(preview)) arts.add(id);
               const nextTools = t.tools.map((tool) =>
                 tool.call_id === callId || (!callId && !tool.done)
@@ -573,6 +654,75 @@ export function ChatWorkspace() {
     }
   };
 
+  const handleUploadFiles = async (files: File[]) => {
+    if (!conn || files.length === 0 || attachSubmitting) return;
+    setAttachSubmitting(true);
+    setActionError("");
+    try {
+      for (const file of files) {
+        if (file.size > MAX_UPLOAD_BYTES) {
+          throw new Error(`文件 "${file.name}" 超过 10 MiB 大小限制。`);
+        }
+        const b64 = await readFileAsBase64(file);
+        const safeName =
+          file.name && file.name !== "image.png"
+            ? file.name
+            : `clipboard-${new Date().toISOString().replace(/[:.]/g, "-")}.png`;
+        await uploadFile(conn, safeName, b64, file.type || "");
+      }
+      const res = await listFiles(conn);
+      setAttachedFiles(res.files);
+      setAttachOpen(false);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : "上传附件失败");
+    } finally {
+      setAttachSubmitting(false);
+    }
+  };
+
+  const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const items = Array.from(e.clipboardData?.items || []);
+    const imageFiles: File[] = [];
+    for (const item of items) {
+      if (item.kind === "file" && item.type.startsWith("image/")) {
+        const f = item.getAsFile();
+        if (f) imageFiles.push(f);
+      }
+    }
+    if (imageFiles.length > 0) {
+      e.preventDefault();
+      void handleUploadFiles(imageFiles);
+    }
+  };
+
+  const handleDrop = (e: React.DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    setDragActive(false);
+    if (!conn || busy) return;
+    const dropped = Array.from(e.dataTransfer?.files || []);
+    if (dropped.length > 0) {
+      void handleUploadFiles(dropped);
+    }
+  };
+
+  const handleRenameSubmit = async (sessionId: string) => {
+    if (!conn) return;
+    const trimmed = renameInput.trim();
+    if (!trimmed) {
+      setRenamingSessionId(null);
+      return;
+    }
+    try {
+      setActionError("");
+      await renameSession(conn, sessionId, trimmed);
+      const sess = await listSessions(conn);
+      setSessions(sess.sessions);
+      setRenamingSessionId(null);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : "重命名会话失败");
+    }
+  };
+
   const handleRevoke = async (bindingId: string) => {
     if (!conn) return;
     try {
@@ -673,27 +823,91 @@ export function ChatWorkspace() {
 
   const unreadCount = inbox.filter((n) => !n.read_at).length;
   const activeModelShort = status?.resolved_model || status?.model || "未配置模型";
+  const modeBadge = status?.permission_mode || "default";
 
   return (
-    <div className="relative flex h-screen w-screen flex-col bg-[#0e1621] text-[#f1f5f9]">
+    <div
+      className="relative flex h-screen w-screen flex-col bg-[#0e1621] text-[#f1f5f9]"
+      onDragOver={(e) => {
+        if (e.dataTransfer?.types?.includes("Files")) {
+          e.preventDefault();
+          if (!dragActive) setDragActive(true);
+        }
+      }}
+      onDragLeave={(e) => {
+        if (e.currentTarget === e.target) setDragActive(false);
+      }}
+      onDrop={handleDrop}
+    >
+      {/* Drag & Drop File Upload Overlay */}
+      {dragActive && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-[#0e1621]/85 backdrop-blur-sm"
+          onDragLeave={() => setDragActive(false)}
+          onDrop={handleDrop}
+        >
+          <div className="pointer-events-none flex flex-col items-center rounded-3xl border-2 border-dashed border-[#5288c1] bg-[#17212b]/95 px-12 py-10 text-center shadow-2xl">
+            <Upload className="mb-3 h-10 w-10 text-[#6ab2f2]" />
+            <div className="text-base font-semibold text-white">松手即可上传附件给 Agent</div>
+            <div className="mt-1 text-xs text-[#8ea1b5]">
+              支持图片截图、文档与代码文件（最大 10 MiB，随时可一键撤销）
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Top Telegram-style Header Bar */}
-      <header className="flex h-14 shrink-0 items-center justify-between border-b border-[#22303c] bg-[#17212b] px-4">
+      <header className="flex h-14 shrink-0 items-center justify-between border-b border-[#22303c] bg-[#17212b]/95 px-4 backdrop-blur">
         <div className="flex min-w-0 items-center gap-3">
           <button
             type="button"
             onClick={() => setDrawerOpen((v) => !v)}
-            className="rounded-lg p-1.5 text-[#8ea1b5] hover:bg-white/[0.06] hover:text-white"
-            title="历史会话"
+            className="rounded-lg p-1.5 text-[#8ea1b5] transition hover:bg-white/[0.06] hover:text-white"
+            title="历史会话 (Ctrl+K)"
           >
             <Menu className="h-5 w-5" />
           </button>
           <div className="min-w-0">
             <div className="flex items-center gap-2">
               <span className="truncate text-[15px] font-semibold text-white">Personal Agent</span>
-              {status?.permission_mode === "turbo" && (
-                <span className="inline-flex items-center gap-0.5 rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-amber-300">
-                  <Zap className="h-2.5 w-2.5" />
-                  TURBO
+              <button
+                type="button"
+                onClick={() => {
+                  setSettingsOpen((v) => !v);
+                  setInboxOpen(false);
+                }}
+                className={`inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase transition ${
+                  modeBadge === "turbo"
+                    ? "bg-amber-500/20 text-amber-300 hover:bg-amber-500/30"
+                    : modeBadge === "strict"
+                      ? "bg-rose-500/20 text-rose-300 hover:bg-rose-500/30"
+                      : "bg-[#2b5278]/60 text-[#9ec4e6] hover:bg-[#2b5278]"
+                }`}
+                title="点击切换权限模式与模型"
+              >
+                {modeBadge === "turbo" && <Zap className="h-2.5 w-2.5" />}
+                {modeBadge}
+              </button>
+              {status?.browser && (
+                <span
+                  className={`hidden items-center gap-1 rounded px-1.5 py-0.5 text-[10px] sm:inline-flex ${
+                    status.browser.connected
+                      ? "bg-emerald-500/15 text-emerald-300"
+                      : "bg-white/[0.05] text-[#6c7f92]"
+                  }`}
+                  title={
+                    status.browser.connected
+                      ? `${status.browser.display_name} 已连接`
+                      : `${status.browser.display_name} 未连接`
+                  }
+                >
+                  <span
+                    className={`h-1.5 w-1.5 rounded-full ${
+                      status.browser.connected ? "bg-emerald-400" : "bg-slate-500"
+                    }`}
+                  />
+                  <Globe className="h-2.5 w-2.5" />
+                  {status.browser.adapter}
                 </span>
               )}
             </div>
@@ -761,19 +975,64 @@ export function ChatWorkspace() {
             <div className="flex-1 overflow-y-auto p-2">
               {sessions.map((s) => {
                 const active = s.id === status?.session.id;
+                const isEditing = renamingSessionId === s.id;
+                if (isEditing) {
+                  return (
+                    <form
+                      key={s.id}
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        void handleRenameSubmit(s.id);
+                      }}
+                      className="mb-1 flex items-center gap-1.5 rounded-xl border border-[#5288c1] bg-[#0e1621] px-2.5 py-1.5"
+                    >
+                      <input
+                        autoFocus
+                        value={renameInput}
+                        onChange={(e) => setRenameInput(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Escape") setRenamingSessionId(null);
+                        }}
+                        className="min-w-0 flex-1 bg-transparent text-xs text-white outline-none"
+                      />
+                      <button
+                        type="submit"
+                        className="rounded p-1 text-emerald-400 hover:bg-white/[0.06]"
+                        title="保存名称"
+                      >
+                        <Check className="h-3.5 w-3.5" />
+                      </button>
+                    </form>
+                  );
+                }
                 return (
-                  <button
+                  <div
                     key={s.id}
-                    type="button"
-                    disabled={busy}
-                    onClick={() => handleSwitchSession(s.id)}
-                    className={`mb-1 block w-full rounded-xl px-3 py-2 text-left transition ${
+                    className={`group mb-1 flex items-center gap-1 rounded-xl transition ${
                       active ? "bg-[#2b5278] text-white" : "text-slate-300 hover:bg-white/[0.05]"
                     }`}
                   >
-                    <div className="truncate text-sm font-medium">{s.title || s.id}</div>
-                    <div className="mt-0.5 truncate text-[11px] text-[#8ea1b5]">{s.model || s.id}</div>
-                  </button>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => handleSwitchSession(s.id)}
+                      className="min-w-0 flex-1 px-3 py-2 text-left"
+                    >
+                      <div className="truncate text-sm font-medium">{s.title || s.id}</div>
+                      <div className="mt-0.5 truncate text-[11px] text-[#8ea1b5]">{s.model || s.id}</div>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setRenamingSessionId(s.id);
+                        setRenameInput(s.title || "");
+                      }}
+                      className="mr-1.5 rounded-lg p-1.5 text-[#8ea1b5] opacity-0 transition hover:bg-white/[0.1] hover:text-white group-hover:opacity-100"
+                      title="重命名会话"
+                    >
+                      <Pencil className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
                 );
               })}
             </div>
@@ -898,7 +1157,7 @@ export function ChatWorkspace() {
       <main
         ref={scrollRef}
         onScroll={handleScroll}
-        className="flex-1 overflow-y-auto px-4 py-5"
+        className="pa-chat-canvas flex-1 overflow-y-auto px-4 py-5"
       >
         <div className="mx-auto max-w-3xl space-y-5">
           {connError && (
@@ -922,14 +1181,39 @@ export function ChatWorkspace() {
           )}
 
           {turns.length === 0 && !connError && (
-            <div className="py-20 text-center">
-              <div className="mx-auto mb-3 flex h-14 w-14 items-center justify-center rounded-full bg-[#182533] text-[#6ab2f2] ring-1 ring-[#6ab2f2]/25">
+            <div className="py-14 text-center">
+              <div className="mx-auto mb-3.5 flex h-14 w-14 items-center justify-center rounded-full bg-[#182533] text-[#6ab2f2] shadow-lg ring-1 ring-[#6ab2f2]/30">
                 <Bot className="h-7 w-7" />
               </div>
-              <p className="text-sm font-medium text-slate-200">Personal Agent 已就绪</p>
-              <p className="mt-1 text-xs text-[#6c7f92]">
-                工作区：{status?.workspace || "..."} · 支持 ego-browser、邮箱、代码与子代理编排
+              <p className="text-base font-semibold text-slate-100">Personal Agent 已就绪</p>
+              <p className="mt-1 text-xs text-[#8ea1b5]">
+                工作区：{status?.workspace || "..."} · 支持截图直出、拖拽/粘贴传图、ego-browser 与多代理编排
               </p>
+
+              <div className="mx-auto mt-7 grid max-w-2xl grid-cols-1 gap-2.5 text-left sm:grid-cols-3">
+                {STARTER_PROMPTS.map((card) => (
+                  <button
+                    key={card.title}
+                    type="button"
+                    disabled={busy}
+                    onClick={() => {
+                      setInput(card.prompt);
+                      textareaRef.current?.focus();
+                    }}
+                    className="group rounded-2xl border border-[#22303c] bg-[#17212b]/85 p-3.5 transition hover:border-[#5288c1]/60 hover:bg-[#1c2a38]"
+                  >
+                    <div className="mb-1.5 flex items-center gap-2 text-xs font-semibold text-white">
+                      {card.icon === "camera" && <Camera className="h-3.5 w-3.5 text-[#6ab2f2]" />}
+                      {card.icon === "folder" && <FolderOpen className="h-3.5 w-3.5 text-amber-300" />}
+                      {card.icon === "sparkles" && <Sparkles className="h-3.5 w-3.5 text-emerald-300" />}
+                      <span className="truncate">{card.title}</span>
+                    </div>
+                    <p className="line-clamp-2 text-[11.5px] leading-relaxed text-[#8ea1b5] group-hover:text-slate-300">
+                      {card.desc}
+                    </p>
+                  </button>
+                ))}
+              </div>
             </div>
           )}
 
@@ -988,6 +1272,27 @@ export function ChatWorkspace() {
               className="mb-2 flex items-center gap-2 rounded-xl border border-[#22303c] bg-[#0e1621] p-2"
             >
               <input
+                ref={filePickerRef}
+                type="file"
+                multiple
+                className="hidden"
+                onChange={(e) => {
+                  const chosen = Array.from(e.target.files || []);
+                  e.target.value = "";
+                  if (chosen.length > 0) void handleUploadFiles(chosen);
+                }}
+              />
+              <button
+                type="button"
+                disabled={attachSubmitting}
+                onClick={() => filePickerRef.current?.click()}
+                className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-[#22303c] bg-[#17212b] px-2.5 py-1 text-xs text-[#6ab2f2] transition hover:border-[#5288c1]/60 hover:bg-[#1e2c3a]"
+                title="从电脑选择任意图片或文件上传"
+              >
+                <Upload className="h-3.5 w-3.5" />
+                选本地文件
+              </button>
+              <input
                 type="text"
                 autoFocus
                 value={attachPathInput}
@@ -997,7 +1302,7 @@ export function ChatWorkspace() {
                     setAttachOpen(false);
                   }
                 }}
-                placeholder="输入当前工作区内的文件相对路径（如 README.md 或 notes.png）"
+                placeholder="或输入工作区内相对路径（如 README.md）；也支持直接拖拽/Ctrl+V 贴图"
                 className="flex-1 bg-transparent px-2 text-xs text-white placeholder-[#6c7f92] outline-none"
               />
               <button
@@ -1005,7 +1310,7 @@ export function ChatWorkspace() {
                 disabled={attachSubmitting || !attachPathInput.trim()}
                 className="rounded-lg bg-[#2b5278] px-3 py-1 text-xs font-medium text-white hover:bg-[#386996] disabled:opacity-40"
               >
-                {attachSubmitting ? "附加中..." : "附加"}
+                {attachSubmitting ? "处理中..." : "附加"}
               </button>
               <button
                 type="button"
@@ -1028,15 +1333,17 @@ export function ChatWorkspace() {
                   ? "bg-[#2b5278] text-white"
                   : "text-[#8ea1b5] hover:bg-white/[0.06] hover:text-white"
               }`}
-              title="附加工作区文件"
+              title="附加文件或上传图片（支持拖拽 & Ctrl+V 贴图）"
             >
               <Paperclip className="h-5 w-5" />
             </button>
 
             <textarea
+              ref={textareaRef}
               rows={1}
               value={input}
               onChange={(e) => setInput(e.target.value)}
+              onPaste={handlePaste}
               onKeyDown={(e) => {
                 if (
                   e.key === "Enter" &&
@@ -1048,8 +1355,8 @@ export function ChatWorkspace() {
                   void handleSend();
                 }
               }}
-              placeholder="发消息给 Personal Agent... (Enter 发送，Shift+Enter 换行)"
-              className="max-h-36 min-h-[40px] flex-1 resize-none rounded-2xl border border-[#22303c] bg-[#0e1621] px-4 py-2.5 text-[14px] leading-snug text-white placeholder-[#6c7f92] outline-none focus:border-[#5288c1]"
+              placeholder="发消息给 Personal Agent... (Enter 发送，Shift+Enter 换行，支持拖拽/Ctrl+V 贴图)"
+              className="max-h-40 min-h-[40px] flex-1 resize-none rounded-2xl border border-[#22303c] bg-[#0e1621] px-4 py-2.5 text-[14px] leading-snug text-white placeholder-[#6c7f92] outline-none transition focus:border-[#5288c1]"
             />
 
             {busy ? (
