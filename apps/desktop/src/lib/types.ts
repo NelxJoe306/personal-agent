@@ -71,6 +71,8 @@ export interface BotProfile {
   last_preview?: string;
   last_at?: string;
   message_count?: number;
+  busy?: boolean;
+  live_status?: string;
 }
 
 export interface HomeEmailSummary {
@@ -96,13 +98,23 @@ export interface HomeDashboardData {
 }
 
 export interface StoredMessage {
+  id?: string;
   role: "user" | "assistant" | "tool_result" | string;
   text: string;
   thinking?: string;
   tool_name?: string;
   tool_call_id?: string;
+  tool_calls?: Array<{ id?: string; name?: string; arguments?: Record<string, unknown> }>;
   is_error?: boolean;
   timestamp?: number;
+  provider?: string;
+  model?: string;
+  duration_ms?: number;
+  usage?: Record<string, number>;
+  thinking_level?: string;
+  stop_reason?: string;
+  error?: string;
+  telemetry?: TurnTelemetry;
 }
 
 export interface ModelProfileSummary {
@@ -156,13 +168,25 @@ export interface ApprovalPayload {
 
 export interface TurnTelemetry {
   duration_ms: number;
+  ttft_ms?: number;
   model_calls: number;
   estimated_tokens: number;
   context_window: number;
   tool_calls: number;
+  input_tokens?: number;
+  output_tokens?: number;
+  cache_read_tokens?: number;
+  cache_write_tokens?: number;
+  cache_hit_rate?: number;
   provider: string;
   model: string;
   thinking_level: string;
+}
+
+export interface SteeredInterjection {
+  text: string;
+  quote?: string;
+  timestamp: number;
 }
 
 export interface ChatTurn {
@@ -170,6 +194,7 @@ export interface ChatTurn {
   userText: string;
   userQuote?: string;
   userTimestamp: number;
+  steeredMessages?: SteeredInterjection[];
   assistantText: string;
   assistantTimestamp: number;
   isPush?: boolean;

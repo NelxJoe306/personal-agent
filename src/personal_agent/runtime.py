@@ -7,6 +7,7 @@ import platform
 import sys
 import time
 from collections.abc import Callable, Sequence
+from copy import deepcopy
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -243,6 +244,8 @@ class AgentRuntime:
         orchestrator_store: OrchestratorStore | None = None,
         orchestrator_worker: OrchestratorWorker | None = None,
         auto_start_orchestrator: bool = False,
+        on_orchestrator_task_ready: Callable[[str], None] | None = None,
+        restore_model: bool = True,
         mail_store: MailStore | None = None,
         mail_config: MailConfig | None = None,
         mail_adapters: dict[str, MailAdapter] | None = None,
@@ -279,6 +282,7 @@ class AgentRuntime:
         self.daemon_store: DaemonStore = DaemonStore(self.paths.daemon_db_path)
         self._orchestrator_worker: OrchestratorWorker | None = orchestrator_worker
         self._auto_start_orchestrator = auto_start_orchestrator
+        self._on_orchestrator_task_ready_hook: Callable[[str], None] | None = on_orchestrator_task_ready
         self._orchestrator_stop: asyncio.Event | None = None
         self._orchestrator_task: asyncio.Task[None] | None = None
         self.blobs = LocalBlobStore(self.paths.blobs_dir)
@@ -347,6 +351,7 @@ class AgentRuntime:
         self._preflight_task: asyncio.Task[str] | None = None
         self._preflight_aborted = False
         self._prompt_running = False
+        self.last_persisted_assistant_id: str = ""
         self._revocation_revision = self.store.revocation_revision()
         self._catalog_failed_at: dict[tuple[str, str, str], float] = {}
         self._thinking_level: ThinkingLevel = "off"
@@ -369,7 +374,8 @@ class AgentRuntime:
         if existing is not None:
             self.session = existing
             self._session_persisted = True
-            self._restore_model_for_session(existing)
+            if restore_model:
+                self._restore_model_for_session(existing)
             initial_messages = self.store.load_messages(existing.id)
             self._window_message_ids = [
                 r.id for r in self.store.list_ledger_records(existing.id, limit=100_000)
@@ -906,7 +912,10 @@ class AgentRuntime:
             self._create_plan_tool(),
         ]
 
-    def _on_orchestrator_task_ready(self, _task_id: str) -> None:
+    def _on_orchestrator_task_ready(self, task_id: str) -> None:
+        if self._on_orchestrator_task_ready_hook is not None:
+            self._on_orchestrator_task_ready_hook(task_id)
+            return
         if self._orchestrator_worker is None and not self._auto_start_orchestrator:
             return
         self.ensure_orchestrator_running()
@@ -1188,7 +1197,13 @@ class AgentRuntime:
         for listener in self._listeners:
             self._unsubscribes.append(self._agent.subscribe(listener))
 
-    async def apply_profile(self, profile: ModelProfile, *, name: str | None = None) -> str:
+    async def apply_profile(
+        self,
+        profile: ModelProfile,
+        *,
+        name: str | None = None,
+        persist: bool = True,
+    ) -> str:
         validated_thinking = validate_thinking_level(profile.thinking_level)
         profile.thinking_level = validated_thinking
 
@@ -1206,7 +1221,11 @@ class AgentRuntime:
             return True
 
         try:
-            next_config = update_config(self.paths, install_profile, initial=self.config)
+            if persist:
+                next_config = update_config(self.paths, install_profile, initial=self.config)
+            else:
+                next_config = deepcopy(self.config)
+                install_profile(next_config)
         except Exception:
             close = getattr(prov, "aclose", None)
             if callable(close):
@@ -1255,6 +1274,7 @@ class AgentRuntime:
         *,
         model: str | None = None,
         thinking_level: ThinkingLevel | str | None = None,
+        persist: bool = True,
     ) -> ModelProfile:
         clean = name.strip()
         if clean not in self.config.profiles:
@@ -1275,7 +1295,7 @@ class AgentRuntime:
             )
         else:
             updated = replace(target, thinking_level=validated_thinking)
-        await self.apply_profile(updated, name=clean)
+        await self.apply_profile(updated, name=clean, persist=persist)
         return updated
 
     async def new_session(self, *, title: str = "") -> SessionRecord:
@@ -1314,7 +1334,12 @@ class AgentRuntime:
             )
         return self.session
 
-    async def resume_session(self, session_id: str) -> tuple[SessionRecord, list[Message]]:
+    async def resume_session(
+        self,
+        session_id: str,
+        *,
+        restore_model: bool = True,
+    ) -> tuple[SessionRecord, list[Message]]:
         record = self.store.get_session(session_id)
         if record is None:
             raise KeyError(f"未找到会话：{session_id}")
@@ -1333,9 +1358,12 @@ class AgentRuntime:
         self.harness.active_session_id = record.id
         self._tools = self._assemble_tools()
         has_restorable_model = bool(
-            record.model
-            or (record.profile_name and record.profile_name in self.config.profiles)
-            or record.provider == "injected"
+            restore_model
+            and (
+                record.model
+                or (record.profile_name and record.profile_name in self.config.profiles)
+                or record.provider == "injected"
+            )
         )
         if has_restorable_model:
             await self._close_agent_and_provider()
@@ -1390,10 +1418,20 @@ class AgentRuntime:
         if self._prompt_running:
             raise RuntimeError("当前已有请求正在运行。")
         self._prompt_running = True
+        self.last_persisted_assistant_id = ""
         try:
             return await self._prompt(text)
         finally:
             self._prompt_running = False
+
+    def steer(self, text: str) -> bool:
+        """Inject a mid-turn steering message into an actively running agent turn without aborting it."""
+        clean = text.strip()
+        if not clean or self._agent is None or not self._prompt_running:
+            return False
+        expanded_text, _expanded_kind = self.skills_ext.expand_user_input(clean)
+        self._agent.steer(expanded_text)
+        return True
 
     async def ensure_extensions_setup(self) -> None:
         if self._extensions_ready:
@@ -1540,6 +1578,10 @@ class AgentRuntime:
                 source_binding_ids=self.harness.source_binding_ids,
                 enqueue_memory_distill=allow_distill,
             )
+            for rec in reversed(persisted):
+                if rec.role == "assistant":
+                    self.last_persisted_assistant_id = rec.id
+                    break
             if persisted and allow_distill:
                 try:
                     self.background_queue.enqueue(

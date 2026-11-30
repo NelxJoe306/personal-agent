@@ -288,7 +288,3 @@ class SubprocessCodingExecutor:
             output=text,
             timed_out=False,
         )
-
-
-def format_rework_evidence_json(evidence: dict[str, str]) -> str:
-    return json.dumps(evidence, ensure_ascii=False, sort_keys=True)

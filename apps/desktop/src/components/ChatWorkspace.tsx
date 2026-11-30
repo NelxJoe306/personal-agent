@@ -36,8 +36,8 @@ import {
   resolveApproval,
   revokeFile,
   selectModel,
+  sendChatMessage,
   setPermissionMode,
-  streamChat,
   subscribeGlobalEvents,
   syncMailNow,
   updateBot,
@@ -57,6 +57,7 @@ import type {
   ModelsResponse,
   ServerStatus,
   StoredMessage,
+  TurnTelemetry,
   UserProfile,
 } from "@/lib/types";
 import { BotAvatar, UserAvatar } from "./BotAvatar";
@@ -105,18 +106,97 @@ function formatQuotedPayload(quote: string, body: string): string {
   return `[引用]\n${quotedLines}\n\n${body}`;
 }
 
-function storedMessagesToTurns(messages: StoredMessage[]): ChatTurn[] {
+function storedMessagesToTurns(
+  messages: StoredMessage[],
+  defaultContextWindow = 1_000_000
+): ChatTurn[] {
   const turns: ChatTurn[] = [];
   let current: ChatTurn | null = null;
   let seq = 0;
 
+  let turnDurationMs = 0;
+  let turnToolCalls = 0;
+  let turnInTok = 0;
+  let turnOutTok = 0;
+  let turnCacheRead = 0;
+  let turnCacheWrite = 0;
+  let turnLastTotalTok = 0;
+  let turnProvider = "";
+  let turnModel = "";
+  let turnThinking = "";
+  let persistedTelemetry: TurnTelemetry | undefined;
+
+  const resetAcc = () => {
+    turnDurationMs = 0;
+    turnToolCalls = 0;
+    turnInTok = 0;
+    turnOutTok = 0;
+    turnCacheRead = 0;
+    turnCacheWrite = 0;
+    turnLastTotalTok = 0;
+    turnProvider = "";
+    turnModel = "";
+    turnThinking = "";
+    persistedTelemetry = undefined;
+  };
+
+  const finalizeCurrent = () => {
+    if (!current) return;
+    if (persistedTelemetry) {
+      current.telemetry = persistedTelemetry;
+    } else if (turnDurationMs > 0 || turnProvider || turnModel || turnLastTotalTok > 0) {
+      const totalPrompt = turnInTok + turnCacheRead + turnCacheWrite;
+      const cacheHitRate =
+        totalPrompt > 0 ? Math.round((turnCacheRead / totalPrompt) * 1000) / 10 : -1;
+      current.telemetry = {
+        duration_ms: turnDurationMs,
+        model_calls: seq,
+        estimated_tokens: turnLastTotalTok || turnInTok + turnOutTok + turnCacheRead + turnCacheWrite,
+        context_window: defaultContextWindow,
+        tool_calls: turnToolCalls,
+        input_tokens: turnInTok,
+        output_tokens: turnOutTok,
+        cache_read_tokens: turnCacheRead,
+        cache_write_tokens: turnCacheWrite,
+        cache_hit_rate: cacheHitRate,
+        provider: turnProvider,
+        model: turnModel,
+        thinking_level: turnThinking,
+      };
+    }
+    turns.push(current);
+    current = null;
+    resetAcc();
+  };
+
   for (const m of messages) {
     if (m.role === "user") {
-      if (current) turns.push(current);
-      seq += 1;
       const parsed = parseQuotedMessage(m.text || "");
+      // Consecutive UserMessage within a short window before any assistant/tool output represents a persisted mid-turn steer
+      const msgTs = m.timestamp || 0;
+      const withinSteerWindow =
+        !msgTs || !current?.userTimestamp || Math.abs(msgTs - current.userTimestamp) <= 600_000;
+      if (
+        current &&
+        !current.assistantText &&
+        !current.errorMessage &&
+        turnToolCalls === 0 &&
+        withinSteerWindow
+      ) {
+        current.steeredMessages = [
+          ...(current.steeredMessages || []),
+          {
+            text: parsed.body,
+            quote: parsed.quote || undefined,
+            timestamp: m.timestamp || Date.now(),
+          },
+        ];
+        continue;
+      }
+      finalizeCurrent();
+      seq += 1;
       current = {
-        id: `hist-${seq}`,
+        id: m.id || `hist-${seq}`,
         userText: parsed.body,
         userQuote: parsed.quote || undefined,
         userTimestamp: m.timestamp || Date.now(),
@@ -130,8 +210,8 @@ function storedMessagesToTurns(messages: StoredMessage[]): ChatTurn[] {
       if (!current) {
         // Standalone proactive push message (e.g., inside 信息推送 Bot)
         seq += 1;
-        current = {
-          id: `push-${seq}`,
+        turns.push({
+          id: m.id || `push-${seq}`,
           userText: "",
           userTimestamp: m.timestamp || Date.now(),
           assistantText: m.text || "",
@@ -139,10 +219,9 @@ function storedMessagesToTurns(messages: StoredMessage[]): ChatTurn[] {
           isPush: true,
           approvals: [],
           artifactIds: extractArtifactIds(m.text || ""),
+          telemetry: m.telemetry,
           status: "completed",
-        };
-        turns.push(current);
-        current = null;
+        });
         continue;
       }
       if (m.text) {
@@ -153,14 +232,36 @@ function storedMessagesToTurns(messages: StoredMessage[]): ChatTurn[] {
           if (!current.artifactIds.includes(id)) current.artifactIds.push(id);
         }
       }
+      if (m.stop_reason === "error" || (m.error && !current.assistantText)) {
+        current.status = "error";
+        if (m.error) current.errorMessage = m.error;
+      }
+      if (typeof m.duration_ms === "number" && m.duration_ms > 0) {
+        turnDurationMs += m.duration_ms;
+      }
+      if (m.provider) turnProvider = m.provider;
+      if (m.model) turnModel = m.model;
+      if (m.thinking_level) turnThinking = m.thinking_level;
+      if (m.usage && typeof m.usage === "object") {
+        turnInTok += Number(m.usage.input || 0);
+        turnOutTok += Number(m.usage.output || 0);
+        turnCacheRead += Number(m.usage.cache_read || 0);
+        turnCacheWrite += Number(m.usage.cache_write || 0);
+        const tot = Number(m.usage.total_tokens || 0);
+        if (tot > 0) turnLastTotalTok = tot;
+      }
+      if (m.telemetry) {
+        persistedTelemetry = m.telemetry;
+      }
       current.assistantTimestamp = m.timestamp || current.assistantTimestamp;
     } else if (m.role === "tool_result" && current) {
+      turnToolCalls += 1;
       for (const id of extractArtifactIds(m.text)) {
         if (!current.artifactIds.includes(id)) current.artifactIds.push(id);
       }
     }
   }
-  if (current) turns.push(current);
+  finalizeCurrent();
   return turns;
 }
 
@@ -195,12 +296,12 @@ export function ChatWorkspace() {
   const [botEditorOpen, setBotEditorOpen] = useState(false);
   const [editingBot, setEditingBot] = useState<BotProfile | null>(null);
 
-  // Active Chat state
-  const [turns, setTurns] = useState<ChatTurn[]>([]);
-  const [liveHeaderStatus, setLiveHeaderStatus] = useState("");
+  // Per-Bot Chat state (supports concurrent Bots, instant switching without abort, and mid-turn steering)
+  const [turnsByBot, setTurnsByBot] = useState<Record<string, ChatTurn[]>>({});
+  const [busyByBot, setBusyByBot] = useState<Record<string, boolean>>({});
+  const [liveStatusByBot, setLiveStatusByBot] = useState<Record<string, string>>({});
   const [input, setInput] = useState("");
   const [quotedDraft, setQuotedDraft] = useState("");
-  const [busy, setBusy] = useState(false);
   const [attachOpen, setAttachOpen] = useState(false);
   const [attachPathInput, setAttachPathInput] = useState("");
   const [attachSubmitting, setAttachSubmitting] = useState(false);
@@ -219,16 +320,44 @@ export function ChatWorkspace() {
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const filePickerRef = useRef<HTMLInputElement | null>(null);
   const pinnedRef = useRef<boolean>(true);
-  const abortRef = useRef<AbortController | null>(null);
-  const busyRef = useRef<boolean>(false);
   const uploadingRef = useRef<boolean>(false);
   const activeBotIdRef = useRef<string | null>(null);
-  busyRef.current = busy;
+  const busyByBotRef = useRef<Record<string, boolean>>({});
+  const needBreakAfterToolRef = useRef<Record<string, boolean>>({});
   activeBotIdRef.current = activeBotId;
+  busyByBotRef.current = busyByBot;
 
   const activeBot = useMemo(
     () => bots.find((b) => b.id === activeBotId) || null,
     [bots, activeBotId]
+  );
+  const turns = useMemo(
+    () => (activeBotId ? turnsByBot[activeBotId] || [] : []),
+    [activeBotId, turnsByBot]
+  );
+  const activeBotBusy = activeBotId ? Boolean(busyByBot[activeBotId]) : false;
+  const liveHeaderStatus = activeBotId ? liveStatusByBot[activeBotId] || "" : "";
+
+  const updateBotTurn = useCallback(
+    (botId: string, turnId: string, fn: (t: ChatTurn) => ChatTurn) => {
+      setTurnsByBot((prev) => {
+        const list = prev[botId] || [];
+        let targetIdx = turnId ? list.findIndex((item) => item.id === turnId) : -1;
+        if (targetIdx === -1) {
+          for (let i = list.length - 1; i >= 0; i -= 1) {
+            if (list[i].status === "streaming") {
+              targetIdx = i;
+              break;
+            }
+          }
+        }
+        if (targetIdx === -1) return prev;
+        const nextList = list.slice();
+        nextList[targetIdx] = fn(nextList[targetIdx]);
+        return { ...prev, [botId]: nextList };
+      });
+    },
+    []
   );
 
   const isNearBottom = useCallback(() => {
@@ -321,6 +450,20 @@ export function ChatWorkspace() {
       ]);
       setStatus(st);
       setBots(botsRes.bots);
+      setBusyByBot((prev) => {
+        const next = { ...prev };
+        for (const b of botsRes.bots) {
+          if (typeof b.busy === "boolean") next[b.id] = b.busy;
+        }
+        return next;
+      });
+      setLiveStatusByBot((prev) => {
+        const next = { ...prev };
+        for (const b of botsRes.bots) {
+          if (b.busy && b.live_status) next[b.id] = b.live_status;
+        }
+        return next;
+      });
       setUserProfile(botsRes.user_profile);
       setModels(mdls);
       setAttachedFiles(files.files);
@@ -332,7 +475,7 @@ export function ChatWorkspace() {
 
   const handleSelectBot = useCallback(
     async (botId: string) => {
-      if (!conn || busyRef.current) return;
+      if (!conn) return;
       try {
         setActionError("");
         setSelectionPopup(null);
@@ -345,11 +488,47 @@ export function ChatWorkspace() {
           delete next[botId];
           return next;
         });
-        setTurns(storedMessagesToTurns(res.messages));
+        const isServerBusy = Boolean(res.busy);
+        const isLocalBusy = Boolean(busyByBotRef.current[botId]);
+        if (isServerBusy) {
+          setBusyByBot((prev) => ({ ...prev, [botId]: true }));
+          if (res.live_status) {
+            setLiveStatusByBot((prev) => ({ ...prev, [botId]: res.live_status || "思考中..." }));
+          }
+        }
+        // Keep live in-memory streaming turns intact if this Bot is actively running
+        if (!isLocalBusy) {
+          const histTurns = storedMessagesToTurns(res.messages, res.context_window || 1_000_000);
+          setTurnsByBot((prev) => {
+            if (isServerBusy && (prev[botId] || []).some((t) => t.status === "streaming")) {
+              return prev;
+            }
+            if (isServerBusy && res.active_turn_id) {
+              return {
+                ...prev,
+                [botId]: [
+                  ...histTurns,
+                  {
+                    id: res.active_turn_id,
+                    userText: "",
+                    userTimestamp: Date.now(),
+                    assistantText: "",
+                    assistantTimestamp: Date.now(),
+                    liveStatus: res.live_status || "思考中...",
+                    approvals: [],
+                    artifactIds: [],
+                    status: "streaming",
+                  },
+                ],
+              };
+            }
+            return { ...prev, [botId]: histTurns };
+          });
+        }
         const [st, mdls, files] = await Promise.all([
-          fetchStatus(conn),
+          fetchStatus(conn, botId),
           listModels(conn),
-          listFiles(conn),
+          listFiles(conn, botId),
         ]);
         setStatus(st);
         setModels(mdls);
@@ -362,7 +541,7 @@ export function ChatWorkspace() {
     [conn, scrollToBottom]
   );
 
-  // Initial load & global SSE events
+  // Initial load & global SSE events (notifications + per-Bot live streaming)
   useEffect(() => {
     if (!conn) return;
     setConnError("");
@@ -374,13 +553,12 @@ export function ChatWorkspace() {
     void subscribeGlobalEvents(
       conn,
       (frame) => {
+        const d = frame.data;
         if (frame.event === "webhook_delivery" || frame.event === "notification") {
-          const title = String(frame.data.title || "新消息推送");
-          const body = String(frame.data.body || frame.data.event_type || "");
-          const targetBotId =
-            typeof frame.data.bot_id === "string" ? frame.data.bot_id : "";
-          const sessionId =
-            typeof frame.data.session_id === "string" ? frame.data.session_id : "";
+          const title = String(d.title || "新消息推送");
+          const body = String(d.body || d.event_type || "");
+          const targetBotId = typeof d.bot_id === "string" ? d.bot_id : "";
+          const sessionId = typeof d.session_id === "string" ? d.session_id : "";
           window.paDesktop?.notify(title, body, targetBotId || sessionId);
 
           if (targetBotId && activeBotIdRef.current !== targetBotId) {
@@ -388,10 +566,21 @@ export function ChatWorkspace() {
               ...prev,
               [targetBotId]: (prev[targetBotId] || 0) + 1,
             }));
-          } else if (targetBotId && activeBotIdRef.current === targetBotId && !busyRef.current) {
-            // Refresh currently open push Bot stream live
+          } else if (
+            targetBotId &&
+            activeBotIdRef.current === targetBotId &&
+            !busyByBotRef.current[targetBotId]
+          ) {
             activateBot(conn, targetBotId)
-              .then((res) => setTurns(storedMessagesToTurns(res.messages)))
+              .then((res) =>
+                setTurnsByBot((prev) => ({
+                  ...prev,
+                  [targetBotId]: storedMessagesToTurns(
+                    res.messages,
+                    res.context_window || 1_000_000
+                  ),
+                }))
+              )
               .catch(() => {});
           }
 
@@ -401,17 +590,172 @@ export function ChatWorkspace() {
           fetchHome(conn)
             .then((h) => setHomeData(h))
             .catch(() => {});
+          return;
+        }
+
+        // Per-Bot live streaming events (keep running even when user switches to another Bot!)
+        const botId = typeof d.bot_id === "string" ? d.bot_id : "";
+        const turnId = typeof d.turn_id === "string" ? d.turn_id : "";
+        if (!botId) return;
+
+        if (frame.event === "bot_turn_start") {
+          setBusyByBot((prev) => ({ ...prev, [botId]: true }));
+          setLiveStatusByBot((prev) => ({ ...prev, [botId]: "思考中..." }));
+          needBreakAfterToolRef.current[botId] = false;
+          updateBotTurn(botId, turnId, (t) => ({
+            ...t,
+            id: turnId || t.id,
+            liveStatus: "思考中...",
+          }));
+        } else if (frame.event === "bot_thinking_delta") {
+          setLiveStatusByBot((prev) => ({ ...prev, [botId]: "思考中..." }));
+          updateBotTurn(botId, turnId, (t) => ({ ...t, liveStatus: "思考中..." }));
+        } else if (frame.event === "bot_text_delta") {
+          const delta = String(d.delta || "");
+          const insertBreak = Boolean(needBreakAfterToolRef.current[botId]);
+          needBreakAfterToolRef.current[botId] = false;
+          setLiveStatusByBot((prev) => ({ ...prev, [botId]: "正在输入..." }));
+          updateBotTurn(botId, turnId, (t) => {
+            const prefix =
+              insertBreak && t.assistantText && !t.assistantText.endsWith("\n") ? "\n\n" : "";
+            const nextText = t.assistantText + prefix + delta;
+            const arts = new Set(t.artifactIds);
+            for (const id of extractArtifactIds(nextText)) arts.add(id);
+            return {
+              ...t,
+              assistantText: nextText,
+              liveStatus: "正在输入...",
+              artifactIds: Array.from(arts),
+            };
+          });
+        } else if (frame.event === "bot_tool_start") {
+          const tName = String(d.tool_name || "tool");
+          const sArg = String(d.short_arg || "");
+          const friendly = friendlyToolStatus(tName, sArg);
+          needBreakAfterToolRef.current[botId] = true;
+          setLiveStatusByBot((prev) => ({ ...prev, [botId]: friendly }));
+          updateBotTurn(botId, turnId, (t) => ({ ...t, liveStatus: friendly }));
+        } else if (frame.event === "bot_tool_end") {
+          const preview = String(d.preview || "");
+          const explicitArtIds = Array.isArray(d.artifact_ids)
+            ? d.artifact_ids.filter((x): x is string => typeof x === "string")
+            : [];
+          setLiveStatusByBot((prev) => ({ ...prev, [botId]: "思考中..." }));
+          updateBotTurn(botId, turnId, (t) => {
+            const arts = new Set(t.artifactIds);
+            for (const id of explicitArtIds) arts.add(id);
+            for (const id of extractArtifactIds(preview)) arts.add(id);
+            return { ...t, liveStatus: "思考中...", artifactIds: Array.from(arts) };
+          });
+        } else if (frame.event === "bot_subagent_event") {
+          setLiveStatusByBot((prev) => ({ ...prev, [botId]: "正在协同处理..." }));
+          updateBotTurn(botId, turnId, (t) => ({ ...t, liveStatus: "正在协同处理..." }));
+        } else if (frame.event === "bot_steered") {
+          needBreakAfterToolRef.current[botId] = true;
+        } else if (frame.event === "bot_approval_required") {
+          setLiveStatusByBot((prev) => ({ ...prev, [botId]: "等待你确认..." }));
+          const apr: ApprovalPayload = {
+            approval_id: String(d.approval_id || ""),
+            tool_name: String(d.tool_name || "tool"),
+            tier: String(d.tier || "standard"),
+            summary: String(d.summary || ""),
+            allow_session: Boolean(d.allow_session),
+            detail_title: String(d.detail_title || ""),
+            detail_body: String(d.detail_body || ""),
+          };
+          updateBotTurn(botId, turnId, (t) => {
+            if (t.approvals.some((a) => a.approval_id === apr.approval_id)) return t;
+            return { ...t, liveStatus: "等待你确认...", approvals: [...t.approvals, apr] };
+          });
+        } else if (frame.event === "bot_approval_resolved") {
+          const aprId = String(d.approval_id || "");
+          const dec = String(d.decision || "deny") as ApprovalPayload["decision"];
+          updateBotTurn(botId, turnId, (t) => ({
+            ...t,
+            approvals: t.approvals.map((a) =>
+              a.approval_id === aprId ? { ...a, decision: dec, submitting: false } : a
+            ),
+          }));
+        } else if (frame.event === "bot_telemetry") {
+          const tel: TurnTelemetry = {
+            duration_ms: Number(d.duration_ms || 0),
+            ttft_ms: Number(d.ttft_ms || 0),
+            model_calls: Number(d.model_calls || 0),
+            estimated_tokens: Number(d.estimated_tokens || 0),
+            context_window: Number(d.context_window || 0),
+            tool_calls: Number(d.tool_calls || 0),
+            input_tokens: Number(d.input_tokens || 0),
+            output_tokens: Number(d.output_tokens || 0),
+            cache_read_tokens: Number(d.cache_read_tokens || 0),
+            cache_write_tokens: Number(d.cache_write_tokens || 0),
+            cache_hit_rate:
+              typeof d.cache_hit_rate === "number" ? d.cache_hit_rate : undefined,
+            provider: String(d.provider || ""),
+            model: String(d.model || ""),
+            thinking_level: String(d.thinking_level || ""),
+          };
+          updateBotTurn(botId, turnId, (t) => ({ ...t, telemetry: tel }));
+        } else if (frame.event === "bot_turn_end") {
+          const finalText = String(d.final_text || "");
+          const statusStr = String(d.status || "completed");
+          const turnErrors = Array.isArray(d.errors)
+            ? d.errors.map((e) => String(e || "").trim()).filter(Boolean)
+            : [];
+          needBreakAfterToolRef.current[botId] = false;
+          setBusyByBot((prev) => ({ ...prev, [botId]: false }));
+          setLiveStatusByBot((prev) => ({ ...prev, [botId]: "" }));
+          updateBotTurn(botId, turnId, (t) => {
+            const mergedText = t.assistantText || finalText;
+            const arts = new Set(t.artifactIds);
+            for (const id of extractArtifactIds(mergedText)) arts.add(id);
+            const isFailed =
+              statusStr === "failed" ||
+              statusStr === "error" ||
+              (turnErrors.length > 0 && !mergedText);
+            const nextStatus: ChatTurn["status"] =
+              statusStr === "aborted" ? "aborted" : isFailed ? "error" : "completed";
+            return {
+              ...t,
+              assistantText: mergedText,
+              assistantTimestamp: Date.now(),
+              artifactIds: Array.from(arts),
+              status: nextStatus,
+              errorMessage: isFailed
+                ? turnErrors.join("\n") || t.errorMessage || "模型请求失败，未返回内容。"
+                : t.errorMessage,
+            };
+          });
+          if (activeBotIdRef.current !== botId) {
+            setUnreadByBot((prev) => ({
+              ...prev,
+              [botId]: (prev[botId] || 0) + 1,
+            }));
+          }
+          Promise.all([fetchStatus(conn), listBots(conn)])
+            .then(([st, bRes]) => {
+              setStatus(st);
+              setBots(bRes.bots);
+            })
+            .catch(() => {});
+        } else if (frame.event === "bot_error") {
+          needBreakAfterToolRef.current[botId] = false;
+          setBusyByBot((prev) => ({ ...prev, [botId]: false }));
+          setLiveStatusByBot((prev) => ({ ...prev, [botId]: "" }));
+          updateBotTurn(botId, turnId, (t) => ({
+            ...t,
+            status: "error",
+            errorMessage: String(d.message || "请求出错"),
+          }));
         }
       },
       globalAbort.signal
     );
 
     const unsubFocus = window.paDesktop?.onFocusSession?.((idOrBot) => {
-      if (!idOrBot || busyRef.current) return;
+      if (!idOrBot) return;
       if (idOrBot.startsWith("bot_")) {
         void handleSelectBot(idOrBot);
       } else {
-        // Fallback: open push bot if notification carried a session_id
         listBots(conn)
           .then((r) => {
             const matched =
@@ -428,7 +772,7 @@ export function ChatWorkspace() {
       globalAbort.abort();
       unsubFocus?.();
     };
-  }, [conn, refreshCore, handleSelectBot]);
+  }, [conn, refreshCore, handleSelectBot, updateBotTurn]);
 
   // Sticky auto-scroll
   useEffect(() => {
@@ -535,21 +879,77 @@ export function ChatWorkspace() {
 
   const handleSend = async (overrideText?: string) => {
     const rawText = (overrideText ?? input).trim();
-    if (!rawText || !conn || !activeBot || busy) return;
+    if (!rawText || !conn || !activeBot) return;
 
+    const targetBotId = activeBot.id;
     const quote = quotedDraft.trim();
     const wireMessage = formatQuotedPayload(quote, rawText);
+    const nowMs = Date.now();
+    const wasBusy = Boolean(busyByBotRef.current[targetBotId]);
 
     if (overrideText === undefined) setInput("");
     setQuotedDraft("");
     setSelectionPopup(null);
-    setBusy(true);
-    setLiveHeaderStatus("思考中...");
+    setActionError("");
+    pinnedRef.current = true;
 
-    const turnId = `live-${Date.now()}`;
-    const nowMs = Date.now();
+    if (wasBusy) {
+      // Mid-turn steering: immediately render user interjection without aborting the active turn
+      const steerItem = { text: rawText, quote: quote || undefined, timestamp: nowMs };
+      updateBotTurn(targetBotId, "", (t) => ({
+        ...t,
+        steeredMessages: [...(t.steeredMessages || []), steerItem],
+      }));
+      requestAnimationFrame(() => scrollToBottom(true));
+
+      try {
+        const res = await sendChatMessage(conn, {
+          bot_id: targetBotId,
+          message: wireMessage,
+        });
+        if (res.status === "started") {
+          // The previous turn finished right as the user pressed Enter; promote into a new live turn cleanly
+          setBusyByBot((prev) => ({ ...prev, [targetBotId]: true }));
+          setLiveStatusByBot((prev) => ({ ...prev, [targetBotId]: "思考中..." }));
+          setTurnsByBot((prev) => {
+            const list = (prev[targetBotId] || []).map((t) =>
+              t.steeredMessages?.includes(steerItem)
+                ? {
+                    ...t,
+                    steeredMessages: t.steeredMessages.filter((s) => s !== steerItem),
+                  }
+                : t
+            );
+            return {
+              ...prev,
+              [targetBotId]: [
+                ...list,
+                {
+                  id: res.turn_id,
+                  userText: rawText,
+                  userQuote: quote || undefined,
+                  userTimestamp: nowMs,
+                  assistantText: "",
+                  assistantTimestamp: nowMs,
+                  liveStatus: "思考中...",
+                  approvals: [],
+                  artifactIds: [],
+                  status: "streaming",
+                },
+              ],
+            };
+          });
+        }
+      } catch (err) {
+        setActionError(err instanceof Error ? err.message : "插话发送失败");
+      }
+      return;
+    }
+
+    // Fresh turn on an idle Bot: create optimistic turn before awaiting HTTP so early SSE frames attach cleanly
+    const tempId = `live-${nowMs}`;
     const newTurn: ChatTurn = {
-      id: turnId,
+      id: tempId,
       userText: rawText,
       userQuote: quote || undefined,
       userTimestamp: nowMs,
@@ -561,183 +961,45 @@ export function ChatWorkspace() {
       status: "streaming",
     };
 
-    pinnedRef.current = true;
-    setTurns((prev) => [...prev, newTurn]);
+    setBusyByBot((prev) => ({ ...prev, [targetBotId]: true }));
+    setLiveStatusByBot((prev) => ({ ...prev, [targetBotId]: "思考中..." }));
+    needBreakAfterToolRef.current[targetBotId] = false;
+    setTurnsByBot((prev) => ({
+      ...prev,
+      [targetBotId]: [...(prev[targetBotId] || []), newTurn],
+    }));
     requestAnimationFrame(() => scrollToBottom(true));
 
-    const ctrl = new AbortController();
-    abortRef.current = ctrl;
-
-    const updateTurn = (fn: (t: ChatTurn) => ChatTurn) => {
-      setTurns((prev) => prev.map((item) => (item.id === turnId ? fn(item) : item)));
-    };
-
-    let needParagraphBreak = false;
-
     try {
-      await streamChat(
-        conn,
-        {
-          message: wireMessage,
-          bot_id: activeBot.id,
-          session_id: activeBot.session_id,
-        },
-        (frame) => {
-          const d = frame.data;
-          if (frame.event === "thinking_delta") {
-            setLiveHeaderStatus("思考中...");
-            updateTurn((t) => ({ ...t, liveStatus: "思考中..." }));
-          } else if (frame.event === "text_delta") {
-            const delta = String(d.delta || "");
-            const insertBreak = needParagraphBreak;
-            needParagraphBreak = false;
-            setLiveHeaderStatus("正在输入...");
-            updateTurn((t) => {
-              const prefix =
-                insertBreak && t.assistantText && !t.assistantText.endsWith("\n")
-                  ? "\n\n"
-                  : "";
-              const nextText = t.assistantText + prefix + delta;
-              const arts = new Set(t.artifactIds);
-              for (const id of extractArtifactIds(nextText)) arts.add(id);
-              return {
-                ...t,
-                assistantText: nextText,
-                liveStatus: "正在输入...",
-                artifactIds: Array.from(arts),
-              };
-            });
-          } else if (frame.event === "tool_start") {
-            const tName = String(d.tool_name || "tool");
-            const sArg = String(d.short_arg || "");
-            const friendly = friendlyToolStatus(tName, sArg);
-            needParagraphBreak = true;
-            setLiveHeaderStatus(friendly);
-            updateTurn((t) => ({ ...t, liveStatus: friendly }));
-          } else if (frame.event === "tool_end") {
-            const preview = String(d.preview || "");
-            const explicitArtIds = Array.isArray(d.artifact_ids)
-              ? d.artifact_ids.filter((x): x is string => typeof x === "string")
-              : [];
-            setLiveHeaderStatus("思考中...");
-            updateTurn((t) => {
-              const arts = new Set(t.artifactIds);
-              for (const id of explicitArtIds) arts.add(id);
-              for (const id of extractArtifactIds(preview)) arts.add(id);
-              return { ...t, liveStatus: "思考中...", artifactIds: Array.from(arts) };
-            });
-          } else if (frame.event === "subagent_event") {
-            setLiveHeaderStatus("正在协同处理...");
-            updateTurn((t) => ({ ...t, liveStatus: "正在协同处理..." }));
-          } else if (frame.event === "approval_required") {
-            setLiveHeaderStatus("等待你确认...");
-            const apr: ApprovalPayload = {
-              approval_id: String(d.approval_id || ""),
-              tool_name: String(d.tool_name || "tool"),
-              tier: String(d.tier || "standard"),
-              summary: String(d.summary || ""),
-              allow_session: Boolean(d.allow_session),
-              detail_title: String(d.detail_title || ""),
-              detail_body: String(d.detail_body || ""),
-            };
-            updateTurn((t) => ({
-              ...t,
-              liveStatus: "等待你确认...",
-              approvals: [...t.approvals, apr],
-            }));
-          } else if (frame.event === "approval_resolved") {
-            const aprId = String(d.approval_id || "");
-            const dec = String(d.decision || "deny") as ApprovalPayload["decision"];
-            updateTurn((t) => ({
-              ...t,
-              approvals: t.approvals.map((a) =>
-                a.approval_id === aprId ? { ...a, decision: dec, submitting: false } : a
-              ),
-            }));
-          } else if (frame.event === "telemetry") {
-            updateTurn((t) => ({
-              ...t,
-              telemetry: {
-                duration_ms: Number(d.duration_ms || 0),
-                model_calls: Number(d.model_calls || 0),
-                estimated_tokens: Number(d.estimated_tokens || 0),
-                context_window: Number(d.context_window || 0),
-                tool_calls: Number(d.tool_calls || 0),
-                provider: String(d.provider || ""),
-                model: String(d.model || ""),
-                thinking_level: String(d.thinking_level || ""),
-              },
-            }));
-          } else if (frame.event === "turn_end") {
-            const finalText = String(d.final_text || "");
-            const statusStr = String(d.status || "completed");
-            const turnErrors = Array.isArray(d.errors)
-              ? d.errors.map((e) => String(e || "").trim()).filter(Boolean)
-              : [];
-            updateTurn((t) => {
-              const mergedText = t.assistantText || finalText;
-              const arts = new Set(t.artifactIds);
-              for (const id of extractArtifactIds(mergedText)) arts.add(id);
-              const isFailed =
-                statusStr === "failed" ||
-                statusStr === "error" ||
-                (turnErrors.length > 0 && !mergedText);
-              const nextStatus: ChatTurn["status"] =
-                statusStr === "aborted" ? "aborted" : isFailed ? "error" : "completed";
-              return {
-                ...t,
-                assistantText: mergedText,
-                assistantTimestamp: Date.now(),
-                artifactIds: Array.from(arts),
-                status: nextStatus,
-                errorMessage: isFailed
-                  ? turnErrors.join("\n") || t.errorMessage || "模型请求失败，未返回内容。"
-                  : t.errorMessage,
-              };
-            });
-          } else if (frame.event === "error") {
-            updateTurn((t) => ({
-              ...t,
-              status: "error",
-              errorMessage: String(d.message || "请求出错"),
-            }));
-          }
-        },
-        ctrl.signal
-      );
-    } catch (err) {
-      updateTurn((t) => ({
-        ...t,
-        status: ctrl.signal.aborted ? "aborted" : "error",
-        errorMessage: ctrl.signal.aborted
-          ? undefined
-          : err instanceof Error
-            ? err.message
-            : String(err),
-      }));
-    } finally {
-      abortRef.current = null;
-      setBusy(false);
-      setLiveHeaderStatus("");
-      if (conn) {
-        Promise.all([fetchStatus(conn), listBots(conn)])
-          .then(([st, bRes]) => {
-            setStatus(st);
-            setBots(bRes.bots);
-          })
-          .catch(() => {});
+      const res = await sendChatMessage(conn, {
+        bot_id: targetBotId,
+        message: wireMessage,
+      });
+      if (res.turn_id && res.turn_id !== tempId) {
+        setTurnsByBot((prev) => ({
+          ...prev,
+          [targetBotId]: (prev[targetBotId] || []).map((t) =>
+            t.id === tempId ? { ...t, id: res.turn_id } : t
+          ),
+        }));
       }
+    } catch (err) {
+      setBusyByBot((prev) => ({ ...prev, [targetBotId]: false }));
+      setLiveStatusByBot((prev) => ({ ...prev, [targetBotId]: "" }));
+      updateBotTurn(targetBotId, tempId, (t) => ({
+        ...t,
+        status: "error",
+        errorMessage: err instanceof Error ? err.message : String(err),
+      }));
     }
   };
 
   const handleAbort = async () => {
-    abortRef.current?.abort();
-    if (conn) {
-      try {
-        await abortChat(conn);
-      } catch {
-        // ignore
-      }
+    if (!conn || !activeBot) return;
+    try {
+      await abortChat(conn, activeBot.id);
+    } catch {
+      // ignore
     }
   };
 
@@ -745,36 +1007,25 @@ export function ChatWorkspace() {
     approvalId: string,
     decision: "allow_once" | "allow_session" | "deny"
   ) => {
-    if (!conn) return;
-    setTurns((prev) =>
-      prev.map((t) => ({
-        ...t,
-        approvals: t.approvals.map((a) =>
-          a.approval_id === approvalId ? { ...a, submitting: true } : a
-        ),
-      }))
-    );
+    if (!conn || !activeBotId) return;
+    const bid = activeBotId;
+    const patchApprovals = (
+      fn: (a: ApprovalPayload) => ApprovalPayload
+    ) => {
+      setTurnsByBot((prev) => ({
+        ...prev,
+        [bid]: (prev[bid] || []).map((t) => ({
+          ...t,
+          approvals: t.approvals.map((a) => (a.approval_id === approvalId ? fn(a) : a)),
+        })),
+      }));
+    };
+    patchApprovals((a) => ({ ...a, submitting: true }));
     try {
       const res = await resolveApproval(conn, approvalId, decision);
-      setTurns((prev) =>
-        prev.map((t) => ({
-          ...t,
-          approvals: t.approvals.map((a) =>
-            a.approval_id === approvalId
-              ? { ...a, decision: res.decision, submitting: false }
-              : a
-          ),
-        }))
-      );
+      patchApprovals((a) => ({ ...a, decision: res.decision, submitting: false }));
     } catch {
-      setTurns((prev) =>
-        prev.map((t) => ({
-          ...t,
-          approvals: t.approvals.map((a) =>
-            a.approval_id === approvalId ? { ...a, submitting: false } : a
-          ),
-        }))
-      );
+      patchApprovals((a) => ({ ...a, submitting: false }));
     }
   };
 
@@ -783,11 +1034,12 @@ export function ChatWorkspace() {
     if (!conn || attachSubmitting) return;
     const rel = attachPathInput.trim();
     if (!rel) return;
+    const targetBotId = activeBotId || undefined;
     setAttachSubmitting(true);
     setActionError("");
     try {
-      await attachFile(conn, rel);
-      const res = await listFiles(conn);
+      await attachFile(conn, rel, targetBotId);
+      const res = await listFiles(conn, targetBotId);
       setAttachedFiles(res.files);
       setAttachPathInput("");
       setAttachOpen(false);
@@ -800,6 +1052,7 @@ export function ChatWorkspace() {
 
   const handleUploadFiles = async (files: File[]) => {
     if (!conn || files.length === 0 || uploadingRef.current) return;
+    const targetBotId = activeBotId || undefined;
     uploadingRef.current = true;
     setAttachSubmitting(true);
     setActionError("");
@@ -813,9 +1066,9 @@ export function ChatWorkspace() {
           file.name && file.name !== "image.png"
             ? file.name
             : `clipboard-${new Date().toISOString().replace(/[:.]/g, "-")}.png`;
-        await uploadFile(conn, safeName, b64, file.type || "");
+        await uploadFile(conn, safeName, b64, file.type || "", targetBotId);
       }
-      const res = await listFiles(conn);
+      const res = await listFiles(conn, targetBotId);
       setAttachedFiles(res.files);
       setAttachOpen(false);
     } catch (err) {
@@ -845,7 +1098,7 @@ export function ChatWorkspace() {
     e.preventDefault();
     e.stopPropagation();
     setDragActive(false);
-    if (!conn || !activeBot || busy) return;
+    if (!conn || !activeBot) return;
     const dropped = Array.from(e.dataTransfer?.files || []);
     if (dropped.length > 0) {
       void handleUploadFiles(dropped);
@@ -854,10 +1107,11 @@ export function ChatWorkspace() {
 
   const handleRevoke = async (bindingId: string) => {
     if (!conn) return;
+    const targetBotId = activeBotId || undefined;
     try {
       setActionError("");
-      await revokeFile(conn, bindingId);
-      const res = await listFiles(conn);
+      await revokeFile(conn, bindingId, targetBotId);
+      const res = await listFiles(conn, targetBotId);
       setAttachedFiles(res.files);
     } catch (err) {
       setActionError(err instanceof Error ? err.message : "撤销文件绑定失败");
@@ -865,23 +1119,29 @@ export function ChatWorkspace() {
   };
 
   const handleModeChange = async (mode: "default" | "strict" | "plan" | "turbo") => {
-    if (!conn || busy) return;
+    if (!conn) return;
     await setPermissionMode(conn, mode);
-    const st = await fetchStatus(conn);
+    const st = await fetchStatus(conn, activeBotId || undefined);
     setStatus(st);
   };
 
   const handleSelectModel = async (profile: string, model?: string, thinking?: string) => {
-    if (!conn || busy) return;
+    if (!conn) return;
     await selectModel(conn, { profile, model, thinking_level: thinking });
-    const [st, mdls] = await Promise.all([fetchStatus(conn), listModels(conn)]);
+    const [st, mdls] = await Promise.all([
+      fetchStatus(conn, activeBotId || undefined),
+      listModels(conn),
+    ]);
     setStatus(st);
     setModels(mdls);
   };
 
   const handleRefreshModels = async () => {
     if (!conn) return;
-    const [st, mdls] = await Promise.all([fetchStatus(conn), listModels(conn)]);
+    const [st, mdls] = await Promise.all([
+      fetchStatus(conn, activeBotId || undefined),
+      listModels(conn),
+    ]);
     setStatus(st);
     setModels(mdls);
   };
@@ -913,23 +1173,25 @@ export function ChatWorkspace() {
   };
 
   const handleResetBot = async (botId: string) => {
-    if (!conn || busy) return;
+    if (!conn || busyByBotRef.current[botId]) return;
     await resetBot(conn, botId);
     const bRes = await listBots(conn);
     setBots(bRes.bots);
-    if (activeBotId === botId) {
-      setTurns([]);
-    }
+    setTurnsByBot((prev) => ({ ...prev, [botId]: [] }));
   };
 
   const handleDeleteBot = async (botId: string) => {
-    if (!conn || busy) return;
+    if (!conn || busyByBotRef.current[botId]) return;
     await deleteBot(conn, botId);
     const bRes = await listBots(conn);
     setBots(bRes.bots);
+    setTurnsByBot((prev) => {
+      const next = { ...prev };
+      delete next[botId];
+      return next;
+    });
     if (activeBotId === botId) {
       setActiveBotId(null);
-      setTurns([]);
     }
   };
 
@@ -1185,13 +1447,12 @@ export function ChatWorkspace() {
             </button>
           )}
 
-          {/* Pinned Hero Bot Card (matching Screenshot 3 top centered card!) */}
+          {/* Pinned Hero Bot Card (always clickable — switching never interrupts active Bots!) */}
           {showPinnedHero && pinnedBot && (
             <div className="mb-3">
               {sidebarCollapsed ? (
                 <button
                   type="button"
-                  disabled={busy}
                   onClick={() => void handleSelectBot(pinnedBot.id)}
                   className={`relative mx-auto flex h-12 w-12 items-center justify-center rounded-2xl transition ${
                     activeBotId === pinnedBot.id
@@ -1209,9 +1470,11 @@ export function ChatWorkspace() {
                     pinned
                     name={pinnedBot.name}
                   />
-                  {(unreadByBot[pinnedBot.id] || 0) > 0 && (
+                  {busyByBot[pinnedBot.id] ? (
+                    <span className="absolute right-1 top-1 h-2.5 w-2.5 animate-pulse rounded-full bg-[#6ab2f2] ring-2 ring-[#141e28]" />
+                  ) : (unreadByBot[pinnedBot.id] || 0) > 0 ? (
                     <span className="absolute right-1 top-1 h-2.5 w-2.5 rounded-full bg-rose-500 ring-2 ring-[#141e28]" />
-                  )}
+                  ) : null}
                 </button>
               ) : (
                 <div
@@ -1223,7 +1486,6 @@ export function ChatWorkspace() {
                 >
                   <button
                     type="button"
-                    disabled={busy}
                     onClick={() => void handleSelectBot(pinnedBot.id)}
                     className="flex w-full flex-col items-center"
                   >
@@ -1236,7 +1498,10 @@ export function ChatWorkspace() {
                       pinned
                       name={pinnedBot.name}
                     />
-                    <span className="mt-1.5 truncate text-xs font-semibold text-white">
+                    <span className="mt-1.5 flex items-center gap-1 truncate text-xs font-semibold text-white">
+                      {busyByBot[pinnedBot.id] && (
+                        <span className="h-2 w-2 animate-pulse rounded-full bg-[#6ab2f2]" />
+                      )}
                       {pinnedBot.name}
                     </span>
                   </button>
@@ -1261,12 +1526,12 @@ export function ChatWorkspace() {
             {filteredOtherBots.map((bot) => {
               const isActive = activeBotId === bot.id;
               const unread = unreadByBot[bot.id] || 0;
+              const isBotBusy = Boolean(busyByBot[bot.id]);
               if (sidebarCollapsed) {
                 return (
                   <button
                     key={bot.id}
                     type="button"
-                    disabled={busy}
                     onClick={() => void handleSelectBot(bot.id)}
                     className={`relative mx-auto flex h-12 w-12 items-center justify-center rounded-2xl transition ${
                       isActive
@@ -1283,9 +1548,11 @@ export function ChatWorkspace() {
                       size={36}
                       name={bot.name}
                     />
-                    {unread > 0 && (
+                    {isBotBusy ? (
+                      <span className="absolute right-1 top-1 h-2.5 w-2.5 animate-pulse rounded-full bg-[#6ab2f2] ring-2 ring-[#141e28]" />
+                    ) : unread > 0 ? (
                       <span className="absolute right-1 top-1 h-2.5 w-2.5 rounded-full bg-emerald-400 ring-2 ring-[#141e28]" />
-                    )}
+                    ) : null}
                   </button>
                 );
               }
@@ -1301,7 +1568,6 @@ export function ChatWorkspace() {
                 >
                   <button
                     type="button"
-                    disabled={busy}
                     onClick={() => void handleSelectBot(bot.id)}
                     className="flex min-w-0 flex-1 items-center gap-2.5 text-left"
                   >
@@ -1318,14 +1584,18 @@ export function ChatWorkspace() {
                         <span className="truncate text-[13.5px] font-semibold text-white">
                           {bot.name}
                         </span>
-                        {unread > 0 && (
+                        {isBotBusy ? (
+                          <span className="h-2 w-2 shrink-0 animate-pulse rounded-full bg-[#6ab2f2]" />
+                        ) : unread > 0 ? (
                           <span className="flex h-4 min-w-4 items-center justify-center rounded-full bg-emerald-500 px-1 text-[10px] font-bold text-slate-950">
                             {unread}
                           </span>
-                        )}
+                        ) : null}
                       </div>
                       <div className="mt-0.5 truncate text-[11.5px] text-[#8ea1b5]">
-                        {bot.last_preview || bot.tagline || "点击开始聊天"}
+                        {isBotBusy
+                          ? liveStatusByBot[bot.id] || "思考中..."
+                          : bot.last_preview || bot.tagline || "点击开始聊天"}
                       </div>
                     </div>
                   </button>
@@ -1719,8 +1989,7 @@ export function ChatWorkspace() {
                   <button
                     type="button"
                     onClick={() => setAttachOpen((v) => !v)}
-                    disabled={busy}
-                    className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-full transition disabled:opacity-40 ${
+                    className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-full transition ${
                       attachOpen
                         ? "bg-[#2b5278] text-white"
                         : "text-[#8ea1b5] hover:bg-white/[0.06] hover:text-white"
@@ -1747,30 +2016,33 @@ export function ChatWorkspace() {
                         void handleSend();
                       }
                     }}
-                    placeholder={`发消息给 ${activeBot.name}... (Enter 发送，Shift+Enter 换行，划选文字可引用)`}
+                    placeholder={
+                      activeBotBusy
+                        ? `${activeBot.name} 回复中，直接发消息可中途插话合并...`
+                        : `发消息给 ${activeBot.name}... (Enter 发送，Shift+Enter 换行，划选文字可引用)`
+                    }
                     className="max-h-40 min-h-[40px] flex-1 resize-none rounded-2xl border border-[#22303c] bg-[#0e1621] px-4 py-2.5 text-[14px] leading-snug text-white placeholder-[#6c7f92] outline-none transition focus:border-[#5288c1]"
                   />
 
-                  {busy ? (
+                  {activeBotBusy && (
                     <button
                       type="button"
                       onClick={() => void handleAbort()}
-                      className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-rose-600 text-white transition hover:bg-rose-500"
-                      title="停止"
+                      className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-rose-600/90 text-white transition hover:bg-rose-500"
+                      title="停止当前 Bot 回复"
                     >
                       <Square className="h-4 w-4 fill-current" />
                     </button>
-                  ) : (
-                    <button
-                      type="button"
-                      onClick={() => void handleSend()}
-                      disabled={!input.trim()}
-                      className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-[#2b5278] text-white transition hover:bg-[#386996] disabled:opacity-40"
-                      title="发送"
-                    >
-                      <Send className="h-4 w-4" />
-                    </button>
                   )}
+                  <button
+                    type="button"
+                    onClick={() => void handleSend()}
+                    disabled={!input.trim()}
+                    className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-[#2b5278] text-white transition hover:bg-[#386996] disabled:opacity-40"
+                    title={activeBotBusy ? "中途插话发送（不中断当前回复）" : "发送"}
+                  >
+                    <Send className="h-4 w-4" />
+                  </button>
                 </div>
               </div>
             </footer>
@@ -1786,7 +2058,7 @@ export function ChatWorkspace() {
         status={status}
         models={models}
         userProfile={userProfile}
-        busy={busy}
+        busy={false}
         onClose={() => setSettingsOpen(false)}
         onModeChange={handleModeChange}
         onSelectModel={handleSelectModel}

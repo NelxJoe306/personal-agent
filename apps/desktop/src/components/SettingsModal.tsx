@@ -358,10 +358,12 @@ export function SettingsModal({
                           type="button"
                           disabled={busy || switching}
                           onClick={() => {
-                            setCatalog([]);
-                            setCustomModelInput(prof.model);
                             void runSwitch(
-                              () => onSelectModel(name),
+                              async () => {
+                                await onSelectModel(name);
+                                setCatalog([]);
+                                setCustomModelInput(prof.model);
+                              },
                               `已切换到配置「${name}」(${prof.model})`,
                               `切换到配置「${name}」失败`
                             );

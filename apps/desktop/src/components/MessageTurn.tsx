@@ -8,7 +8,6 @@ import {
   CheckCheck,
   Clock,
   Copy,
-  Image as ImageIcon,
 } from "lucide-react";
 import { formatTelemetryLine, formatTimeShort } from "@/lib/sse";
 import type {
@@ -150,6 +149,41 @@ export function MessageTurn({
         </div>
       )}
 
+      {/* Mid-turn steered interjections (sent while Bot was actively replying) */}
+      {turn.steeredMessages && turn.steeredMessages.length > 0 && (
+        <div className="space-y-2">
+          {turn.steeredMessages.map((st, idx) => (
+            <div key={`${turn.id}-steer-${idx}`} className="flex items-end gap-2.5">
+              <UserAvatar
+                conn={conn}
+                name={userName}
+                color={userProfile.avatar_color}
+                artifactId={userProfile.avatar_artifact_id}
+                size={34}
+              />
+              <div
+                data-selectable-message="true"
+                className="max-w-[85%] rounded-2xl rounded-bl-sm bg-[#2b5278] px-3.5 py-2.5 text-[14.5px] leading-relaxed text-[#f1f5f9] shadow-sm"
+              >
+                {st.quote && (
+                  <div className="mb-2 rounded-r-lg border-l-[3px] border-[#e28743] bg-black/20 px-2.5 py-1.5 text-xs text-slate-200/90">
+                    <div className="line-clamp-3 whitespace-pre-wrap">{st.quote}</div>
+                  </div>
+                )}
+                <div className="whitespace-pre-wrap break-words">{st.text}</div>
+                <div className="mt-1 flex items-center justify-end gap-1.5 text-[11px] text-[#9ec4e6]">
+                  <span className="rounded bg-white/15 px-1.5 py-0.2 text-[10px] text-amber-200">
+                    插话
+                  </span>
+                  <span>{formatTimeShort(st.timestamp)}</span>
+                  <CheckCheck className="h-3.5 w-3.5 text-[#7cc2ff]" />
+                </div>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+
       {/* Bot Bubble (Pure IM style — no raw thinking/tool dump; clean status + Markdown + screenshots) */}
       <div className="flex items-end gap-2.5">
         <BotAvatar
@@ -265,12 +299,6 @@ export function MessageTurn({
                     ) : turn.status === "aborted" ? (
                       <span className="text-amber-300">已中断</span>
                     ) : null}
-                    {turn.artifactIds.length > 0 && (
-                      <span className="ml-1 inline-flex items-center gap-1 rounded bg-[#0e1621] px-1.5 py-0.5 text-[10.5px] text-[#6ab2f2]">
-                        <ImageIcon className="h-2.5 w-2.5" />
-                        {turn.artifactIds.length}
-                      </span>
-                    )}
                   </div>
                   <span className="ml-auto text-[11px] text-[#6c7f92]">
                     {formatTimeShort(turn.assistantTimestamp)}
