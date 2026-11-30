@@ -1,12 +1,16 @@
-import { SseFrame, SseParser } from "./sse";
+import { SseParser, type SseFrame } from "./sse";
 import type {
   AttachedFile,
+  BotProfile,
   ConnectionInfo,
+  HomeDashboardData,
+  HomeEmailSummary,
   InboxNotification,
   ModelsResponse,
   ServerStatus,
   SessionSummary,
   StoredMessage,
+  UserProfile,
 } from "./types";
 
 export class ApiError extends Error {
@@ -20,15 +24,15 @@ export class ApiError extends Error {
   }
 }
 
-function authHeaders(conn: ConnectionInfo, extra?: Record<string, string>): HeadersInit {
+function baseUrl(conn: ConnectionInfo): string {
+  return conn.url.replace(/\/+$/, "");
+}
+
+function authHeaders(conn: ConnectionInfo, extra?: Record<string, string>): Record<string, string> {
   return {
     Authorization: `Bearer ${conn.token}`,
     ...(extra || {}),
   };
-}
-
-function baseUrl(conn: ConnectionInfo): string {
-  return conn.url.replace(/\/+$/, "");
 }
 
 async function requestJson<T>(
@@ -36,21 +40,22 @@ async function requestJson<T>(
   path: string,
   init: RequestInit = {}
 ): Promise<T> {
-  const headers: Record<string, string> = {
-    Authorization: `Bearer ${conn.token}`,
-  };
-  if (init.body !== undefined) {
+  const headers: Record<string, string> = authHeaders(conn);
+  if (init.body && typeof init.body === "string") {
     headers["Content-Type"] = "application/json";
   }
   const resp = await fetch(`${baseUrl(conn)}${path}`, {
     ...init,
-    headers: { ...headers, ...(init.headers as Record<string, string> | undefined) },
+    headers: {
+      ...headers,
+      ...((init.headers as Record<string, string>) || {}),
+    },
   });
   const text = await resp.text();
   let parsed: Record<string, unknown> = {};
-  if (text.trim()) {
+  if (text) {
     try {
-      parsed = JSON.parse(text);
+      parsed = JSON.parse(text) as Record<string, unknown>;
     } catch {
       parsed = { raw: text };
     }
@@ -69,6 +74,90 @@ async function requestJson<T>(
 export async function fetchStatus(conn: ConnectionInfo): Promise<ServerStatus> {
   return requestJson<ServerStatus>(conn, "/api/status");
 }
+
+export async function fetchHome(conn: ConnectionInfo): Promise<HomeDashboardData> {
+  return requestJson<HomeDashboardData>(conn, "/api/home");
+}
+
+export async function syncMailNow(
+  conn: ConnectionInfo
+): Promise<{ synced_count: number; errors: string[]; recent_emails: HomeEmailSummary[] }> {
+  return requestJson(conn, "/api/mail/sync", { method: "POST" });
+}
+
+// --- Bots & User Profile ---
+
+export async function listBots(
+  conn: ConnectionInfo
+): Promise<{ bots: BotProfile[]; user_profile: UserProfile }> {
+  return requestJson(conn, "/api/bots");
+}
+
+export async function createBot(
+  conn: ConnectionInfo,
+  payload: Partial<BotProfile> & { name: string }
+): Promise<{ bot: BotProfile }> {
+  return requestJson(conn, "/api/bots", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function updateBot(
+  conn: ConnectionInfo,
+  botId: string,
+  payload: Partial<BotProfile>
+): Promise<{ bot: BotProfile }> {
+  return requestJson(conn, `/api/bots/${encodeURIComponent(botId)}`, {
+    method: "PATCH",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function deleteBot(conn: ConnectionInfo, botId: string): Promise<void> {
+  await requestJson(conn, `/api/bots/${encodeURIComponent(botId)}`, { method: "DELETE" });
+}
+
+export async function activateBot(
+  conn: ConnectionInfo,
+  botId: string
+): Promise<{ bot: BotProfile; messages: StoredMessage[] }> {
+  return requestJson(conn, `/api/bots/${encodeURIComponent(botId)}/activate`, {
+    method: "POST",
+  });
+}
+
+export async function resetBot(
+  conn: ConnectionInfo,
+  botId: string
+): Promise<{ bot: BotProfile }> {
+  return requestJson(conn, `/api/bots/${encodeURIComponent(botId)}/reset`, {
+    method: "POST",
+  });
+}
+
+export async function updateUserProfile(
+  conn: ConnectionInfo,
+  payload: Partial<UserProfile>
+): Promise<{ user_profile: UserProfile }> {
+  return requestJson(conn, "/api/profile", {
+    method: "PATCH",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function uploadAvatar(
+  conn: ConnectionInfo,
+  contentBase64: string,
+  target = "user"
+): Promise<{ artifact_id: string; user_profile?: UserProfile; bot?: BotProfile }> {
+  return requestJson(conn, "/api/profile/avatar", {
+    method: "POST",
+    body: JSON.stringify({ content_base64: contentBase64, target }),
+  });
+}
+
+// --- Sessions (kept for compatibility) ---
 
 export async function listSessions(
   conn: ConnectionInfo,
@@ -108,8 +197,18 @@ export async function renameSession(
   });
 }
 
+// --- Models & Mode ---
+
 export async function listModels(conn: ConnectionInfo): Promise<ModelsResponse> {
   return requestJson<ModelsResponse>(conn, "/api/models");
+}
+
+export async function fetchModelCatalog(
+  conn: ConnectionInfo,
+  profileName?: string
+): Promise<{ profile: string; provider: string; models: string[] }> {
+  const qs = profileName ? `?profile=${encodeURIComponent(profileName)}` : "";
+  return requestJson(conn, `/api/models/catalog${qs}`);
 }
 
 export async function selectModel(
@@ -122,6 +221,30 @@ export async function selectModel(
   });
 }
 
+export async function upsertModelProfile(
+  conn: ConnectionInfo,
+  payload: {
+    name: string;
+    provider: string;
+    model: string;
+    base_url?: string;
+    api_key?: string;
+    thinking_level?: string;
+    context_window?: number;
+  }
+): Promise<void> {
+  await requestJson(conn, "/api/models/profiles", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function deleteModelProfile(conn: ConnectionInfo, profileName: string): Promise<void> {
+  await requestJson(conn, `/api/models/profiles/${encodeURIComponent(profileName)}`, {
+    method: "DELETE",
+  });
+}
+
 export async function setPermissionMode(
   conn: ConnectionInfo,
   mode: "default" | "strict" | "plan" | "turbo"
@@ -131,6 +254,8 @@ export async function setPermissionMode(
     body: JSON.stringify({ mode, persist: true }),
   });
 }
+
+// --- Files & Artifacts ---
 
 export async function listFiles(conn: ConnectionInfo): Promise<{ files: AttachedFile[] }> {
   return requestJson(conn, "/api/files?active_only=true");
@@ -181,6 +306,8 @@ export async function fetchArtifactBlob(
   return { blob, contentType, filename };
 }
 
+// --- Inbox & Approvals ---
+
 export async function listInbox(conn: ConnectionInfo, limit = 30): Promise<{ notifications: InboxNotification[] }> {
   return requestJson(conn, `/api/inbox?limit=${limit}`);
 }
@@ -207,9 +334,11 @@ export async function abortChat(conn: ConnectionInfo): Promise<void> {
   await requestJson(conn, "/api/chat/abort", { method: "POST" });
 }
 
+// --- Streaming Chat & Global Events ---
+
 export async function streamChat(
   conn: ConnectionInfo,
-  payload: { message: string; session_id?: string },
+  payload: { message: string; session_id?: string; bot_id?: string },
   onFrame: (frame: SseFrame) => void,
   signal?: AbortSignal
 ): Promise<void> {
@@ -220,22 +349,22 @@ export async function streamChat(
     signal,
   });
   if (!resp.ok) {
-    const txt = await resp.text();
+    const raw = await resp.text();
     let msg = `HTTP ${resp.status}`;
     try {
-      const parsed = JSON.parse(txt);
-      msg = parsed?.error?.message || msg;
+      const parsed = JSON.parse(raw) as { error?: { message?: string } };
+      if (parsed.error?.message) msg = parsed.error.message;
     } catch {
       // ignore
     }
-    throw new ApiError(resp.status, "stream_error", msg);
+    throw new ApiError(resp.status, "chat_error", msg);
   }
-  const reader = resp.body?.getReader();
-  if (!reader) {
-    throw new Error("Response stream unavailable.");
-  }
+  if (!resp.body) return;
+
+  const reader = resp.body.getReader();
   const decoder = new TextDecoder("utf-8");
   const parser = new SseParser();
+
   try {
     while (true) {
       const { value, done } = await reader.read();

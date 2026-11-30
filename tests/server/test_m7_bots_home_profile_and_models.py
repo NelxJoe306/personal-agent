@@ -1,0 +1,163 @@
+from __future__ import annotations
+
+import base64
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+from pi_python import AssistantMessage, ScriptedProvider
+
+from personal_agent.config import DEFAULT_CONTEXT_WINDOW, ModelProfile
+from personal_agent.paths import AgentPaths
+from personal_agent.server import ServerConfig, create_server_app
+
+_PNG_1X1 = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a8b8AAAAASUVORK5CYII="
+)
+
+
+@pytest.mark.asyncio
+async def test_bots_crud_avatar_home_and_model_profiles(
+    tmp_path: Path,
+    agent_paths: AgentPaths,
+    make_runtime: Any,
+) -> None:
+    assert DEFAULT_CONTEXT_WINDOW == 1_000_000
+    assert ModelProfile().context_window == 1_000_000
+
+    # Verify router role no longer injects Skills index when read_skill is not mounted
+    rt_router = make_runtime(cwd=tmp_path, paths=agent_paths, tool_role="router")
+    assert "Available Skills" not in rt_router.effective_system_prompt()
+
+    provider = ScriptedProvider([AssistantMessage.text("你好，我是自定义 Bot。")])
+    rt = make_runtime(cwd=tmp_path, paths=agent_paths, provider=provider, model="mock")
+    rt.config.upsert_profile(
+        "p_init",
+        ModelProfile(provider="openai", model="gpt-4o", api_key="sk-secret-123"),
+        activate=True,
+    )
+
+    token = "m7-test-token"
+    app = create_server_app(rt, config=ServerConfig(token=token))
+    auth = {"Authorization": f"Bearer {token}"}
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://127.0.0.1:8765",
+    ) as client:
+        # 1. Default 4 Bots seeded with durable sessions & pinned chief
+        bots_resp = await client.get("/api/bots", headers=auth)
+        assert bots_resp.status_code == 200
+        bots_data = bots_resp.json()
+        assert len(bots_data["bots"]) == 4
+        assert bots_data["bots"][0]["pinned"] is True
+        assert bots_data["user_profile"]["name"] == "你"
+
+        # 2. Create custom Bot, update it, activate it, chat with bot_id, reset it, delete it
+        created = await client.post(
+            "/api/bots",
+            headers=auth,
+            json={
+                "name": "数据小助手",
+                "tagline": "分析跑步与 HRV",
+                "avatar_shape": "heart",
+                "avatar_color": "#ef4444",
+                "persona": "你擅长运动数据分析。",
+            },
+        )
+        assert created.status_code == 201
+        bot_id = created.json()["bot"]["id"]
+
+        patched = await client.patch(
+            f"/api/bots/{bot_id}",
+            headers=auth,
+            json={"name": "运动分析官"},
+        )
+        assert patched.status_code == 200
+        assert patched.json()["bot"]["name"] == "运动分析官"
+
+        activated = await client.post(f"/api/bots/{bot_id}/activate", headers=auth)
+        assert activated.status_code == 200
+        assert rt.active_bot_name == "运动分析官"
+        assert "你擅长运动数据分析" in rt.effective_system_prompt()
+        assert rt.effective_tool_role == "interactive"
+
+        # Chat stream bound to bot_id succeeds with full interactive role
+        chat = await client.post(
+            "/api/chat/stream",
+            headers=auth,
+            json={"message": "打个招呼", "bot_id": bot_id},
+        )
+        assert chat.status_code == 200
+        assert "你好，我是自定义 Bot" in chat.text
+
+        # Reset bot session creates fresh session id
+        old_sid = activated.json()["bot"]["session_id"]
+        reset = await client.post(f"/api/bots/{bot_id}/reset", headers=auth)
+        assert reset.status_code == 200
+        assert reset.json()["bot"]["session_id"] != old_sid
+
+        # Delete custom bot
+        deleted = await client.delete(f"/api/bots/{bot_id}", headers=auth)
+        assert deleted.status_code == 200
+
+        # 3. User profile rename + avatar upload (rejects fake image, accepts real PNG and serves via /api/artifacts)
+        prof_upd = await client.patch("/api/profile", headers=auth, json={"name": "Nelx"})
+        assert prof_upd.status_code == 200
+        assert prof_upd.json()["user_profile"]["name"] == "Nelx"
+
+        bad_avatar = await client.post(
+            "/api/profile/avatar",
+            headers=auth,
+            json={"content_base64": base64.b64encode(b"not an image").decode("ascii")},
+        )
+        assert bad_avatar.status_code == 400
+
+        ok_avatar = await client.post(
+            "/api/profile/avatar",
+            headers=auth,
+            json={"content_base64": base64.b64encode(_PNG_1X1).decode("ascii"), "target": "user"},
+        )
+        assert ok_avatar.status_code == 201
+        av_art = ok_avatar.json()["artifact_id"]
+        assert av_art.startswith("art_")
+        av_fetch = await client.get(f"/api/artifacts/{av_art}", headers=auth)
+        assert av_fetch.status_code == 200
+        assert av_fetch.content == _PNG_1X1
+
+        # 4. Home dashboard returns profile, emails, notifications, browser status
+        home = await client.get("/api/home", headers=auth)
+        assert home.status_code == 200
+        home_data = home.json()
+        assert home_data["user_profile"]["name"] == "Nelx"
+        assert home_data["user_profile"]["avatar_artifact_id"] == av_art
+        assert "recent_emails" in home_data and "notifications" in home_data
+
+        # 5. Model profiles CRUD (never leaks api_key; defaults to 1M context_window)
+        models_before = await client.get("/api/models", headers=auth)
+        assert models_before.status_code == 200
+        assert "providers" in models_before.json()
+        assert "sk-secret-123" not in models_before.text
+
+        upserted = await client.post(
+            "/api/models/profiles",
+            headers=auth,
+            json={
+                "name": "custom_ds",
+                "provider": "deepseek",
+                "model": "deepseek-reasoner",
+                "api_key": "sk-new-secret-999",
+                "thinking_level": "high",
+            },
+        )
+        assert upserted.status_code == 201
+        assert upserted.json()["context_window"] == 1_000_000
+        assert "sk-new-secret-999" not in upserted.text
+
+        # Cannot delete currently active profile
+        del_active = await client.delete("/api/models/profiles/custom_ds", headers=auth)
+        assert del_active.status_code == 400
+        # Can delete inactive profile
+        del_inactive = await client.delete("/api/models/profiles/p_init", headers=auth)
+        assert del_inactive.status_code == 200

@@ -39,6 +39,62 @@ export interface ServerStatus {
   pending_approvals: number;
 }
 
+export type BotAvatarShape =
+  | "cloud"
+  | "heart"
+  | "blob"
+  | "pumpkin"
+  | "hex"
+  | "stone"
+  | "clover";
+
+export interface UserProfile {
+  name: string;
+  avatar_artifact_id: string;
+  avatar_color: string;
+}
+
+export interface BotProfile {
+  id: string;
+  name: string;
+  tagline: string;
+  avatar_shape: BotAvatarShape;
+  avatar_color: string;
+  avatar_artifact_id: string;
+  persona: string;
+  session_id: string;
+  pinned: boolean;
+  receives_push: boolean;
+  preferred_profile: string;
+  preferred_model: string;
+  created_at: string;
+  last_preview?: string;
+  last_at?: string;
+  message_count?: number;
+}
+
+export interface HomeEmailSummary {
+  id: string;
+  thread_id: string;
+  account_id: string;
+  from: string;
+  subject: string;
+  snippet: string;
+  received_at: string;
+  is_outbound: boolean;
+}
+
+export interface HomeDashboardData {
+  workspace: string;
+  user_profile: UserProfile;
+  mail_configured: boolean;
+  recent_emails: HomeEmailSummary[];
+  notifications: InboxNotification[];
+  unread_notifications: number;
+  pending_approvals: number;
+  browser: BrowserStatus;
+}
+
 export interface SessionSummary {
   id: string;
   title: string;
@@ -63,9 +119,18 @@ export interface StoredMessage {
 export interface ModelProfileSummary {
   provider: string;
   model: string;
+  base_url?: string;
+  has_api_key?: boolean;
   resolved_model: string;
   thinking_level: string;
   context_window: number;
+}
+
+export interface ProviderMeta {
+  label: string;
+  default_model: string;
+  default_base_url: string;
+  requires_key: boolean;
 }
 
 export interface ModelsResponse {
@@ -75,6 +140,7 @@ export interface ModelsResponse {
   thinking_level: string;
   thinking_levels: string[];
   profiles: Record<string, ModelProfileSummary>;
+  providers?: Record<string, ProviderMeta>;
 }
 
 export interface AttachedFile {
@@ -133,9 +199,12 @@ export interface TurnTelemetry {
 export interface ChatTurn {
   id: string;
   userText: string;
+  userQuote?: string;
   userTimestamp: number;
   assistantText: string;
   assistantTimestamp: number;
+  isPush?: boolean;
+  liveStatus?: string;
   thinking: string;
   tools: ToolStep[];
   subagents: SubagentState[];
@@ -148,9 +217,10 @@ export interface ChatTurn {
 
 export interface InboxNotification {
   id: string;
-  event_id: string;
-  approval_id: string;
-  session_id: string;
+  event_id?: string;
+  approval_id?: string;
+  session_id?: string;
+  bot_id?: string;
   level: string;
   title: string;
   body: string;

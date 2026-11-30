@@ -64,6 +64,10 @@ class AgentPaths:
         return self.home / "mail_secrets.json"
 
     @property
+    def bots_config_path(self) -> Path:
+        return self.home / "bots.json"
+
+    @property
     def extensions_dir(self) -> Path:
         return self.home / "extensions"
 
