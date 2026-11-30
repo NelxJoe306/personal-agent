@@ -993,8 +993,12 @@ def create_server_app(
                         _emit("turn_start", {"session_id": runtime.session.id, "user_message": message})
                         result = await runtime.prompt(message)
                         final_text = ""
+                        collected_errors: list[str] = [str(e) for e in (result.errors or []) if str(e).strip()]
                         for msg in reversed(result.messages):
                             if isinstance(msg, AssistantMessage):
+                                msg_err = getattr(msg, "error", None)
+                                if msg_err and str(msg_err).strip() and str(msg_err).strip() not in collected_errors:
+                                    collected_errors.append(str(msg_err).strip())
                                 text = "".join(b.text for b in msg.content if isinstance(b, TextContent)).strip()
                                 if text:
                                     final_text = text
@@ -1019,7 +1023,7 @@ def create_server_app(
                             {
                                 "status": result.status,
                                 "final_text": final_text,
-                                "errors": [str(e) for e in (result.errors or [])],
+                                "errors": collected_errors,
                                 "session_id": runtime.session.id,
                             },
                         )

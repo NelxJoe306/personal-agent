@@ -671,16 +671,28 @@ export function ChatWorkspace() {
           } else if (frame.event === "turn_end") {
             const finalText = String(d.final_text || "");
             const statusStr = String(d.status || "completed");
+            const turnErrors = Array.isArray(d.errors)
+              ? d.errors.map((e) => String(e || "").trim()).filter(Boolean)
+              : [];
             updateTurn((t) => {
               const mergedText = t.assistantText || finalText;
               const arts = new Set(t.artifactIds);
               for (const id of extractArtifactIds(mergedText)) arts.add(id);
+              const isFailed =
+                statusStr === "failed" ||
+                statusStr === "error" ||
+                (turnErrors.length > 0 && !mergedText);
+              const nextStatus: ChatTurn["status"] =
+                statusStr === "aborted" ? "aborted" : isFailed ? "error" : "completed";
               return {
                 ...t,
                 assistantText: mergedText,
                 assistantTimestamp: Date.now(),
                 artifactIds: Array.from(arts),
-                status: statusStr === "aborted" ? "aborted" : "completed",
+                status: nextStatus,
+                errorMessage: isFailed
+                  ? turnErrors.join("\n") || t.errorMessage || "模型请求失败，未返回内容。"
+                  : t.errorMessage,
               };
             });
           } else if (frame.event === "error") {

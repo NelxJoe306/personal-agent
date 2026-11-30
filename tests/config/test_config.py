@@ -121,3 +121,19 @@ async def test_fetch_api_models_openai_and_anthropic() -> None:
 
     assert seen_requests[0] == ("http://127.0.0.1:3425/v1/models", "Bearer magpie", None)
     assert seen_requests[1] == ("https://api.anthropic.com/v1/models", None, "sk-ant-test")
+
+
+def test_magpie_and_openai_compatible_enable_image_input() -> None:
+    from personal_agent.config import build_provider_and_model
+
+    for prov in ("magpie", "openai-compatible"):
+        _provider, model = build_provider_and_model(
+            ModelProfile(
+                provider=prov,
+                model="deepseek/deepseek-flash",
+                base_url="http://127.0.0.1:3425/v1",
+                thinking_level="medium",
+            )
+        )
+        assert "image" in model.input
+        assert "text" in model.input
