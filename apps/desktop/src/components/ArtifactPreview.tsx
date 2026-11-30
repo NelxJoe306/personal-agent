@@ -1,13 +1,17 @@
 "use client";
 
 import React, { useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import {
+  Check,
   ChevronLeft,
   ChevronRight,
+  Copy,
   Download,
   FileText,
   Maximize2,
   Minimize2,
+  Quote,
   ShieldOff,
   X,
   ZoomIn,
@@ -18,6 +22,7 @@ import type { ConnectionInfo } from "@/lib/types";
 interface LoadedArtifact {
   artifactId: string;
   objectUrl: string | null;
+  blob: Blob | null;
   contentType: string;
   filename: string;
   status: "loading" | "ready" | "revoked" | "missing";
@@ -42,15 +47,46 @@ function triggerDownload(objectUrl: string, filename: string, contentType: strin
   document.body.removeChild(a);
 }
 
+async function blobToPngBlob(blob: Blob, objectUrl: string): Promise<Blob> {
+  if (blob.type === "image/png") return blob;
+  const img = new Image();
+  img.src = objectUrl;
+  await new Promise<void>((resolve, reject) => {
+    img.onload = () => resolve();
+    img.onerror = () => reject(new Error("无法解码图片"));
+  });
+  const canvas = document.createElement("canvas");
+  canvas.width = img.naturalWidth || img.width;
+  canvas.height = img.naturalHeight || img.height;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) throw new Error("无法创建画布上下文");
+  ctx.drawImage(img, 0, 0);
+  const pngBlob = await new Promise<Blob | null>((resolve) =>
+    canvas.toBlob(resolve, "image/png")
+  );
+  if (!pngBlob) throw new Error("图片转 PNG 失败");
+  return pngBlob;
+}
+
+async function copyImageBlobToClipboard(blob: Blob, objectUrl: string): Promise<void> {
+  if (typeof navigator === "undefined" || !navigator.clipboard?.write || typeof ClipboardItem === "undefined") {
+    throw new Error("当前环境不支持图片剪贴板写入");
+  }
+  const pngBlob = await blobToPngBlob(blob, objectUrl);
+  await navigator.clipboard.write([new ClipboardItem({ "image/png": pngBlob })]);
+}
+
 interface ArtifactGalleryProps {
   conn: ConnectionInfo;
   artifactIds: string[];
+  onQuoteImage?: (artifactId: string, filename: string) => void;
 }
 
-export function ArtifactGallery({ conn, artifactIds }: ArtifactGalleryProps) {
+export function ArtifactGallery({ conn, artifactIds, onQuoteImage }: ArtifactGalleryProps) {
   const [items, setItems] = useState<Record<string, LoadedArtifact>>({});
   const [lightboxId, setLightboxId] = useState<string | null>(null);
   const [actualSize, setActualSize] = useState(false);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
 
   const fetchedRef = useRef<Set<string>>(new Set());
   const urlsRef = useRef<Map<string, string>>(new Map());
@@ -101,6 +137,7 @@ export function ArtifactGallery({ conn, artifactIds }: ArtifactGalleryProps) {
               [artId]: {
                 artifactId: artId,
                 objectUrl: null,
+                blob: null,
                 contentType: "",
                 filename: artId,
                 status: "loading",
@@ -120,6 +157,7 @@ export function ArtifactGallery({ conn, artifactIds }: ArtifactGalleryProps) {
             [artId]: {
               artifactId: artId,
               objectUrl: url,
+              blob,
               contentType,
               filename,
               status: "ready",
@@ -134,6 +172,7 @@ export function ArtifactGallery({ conn, artifactIds }: ArtifactGalleryProps) {
             [artId]: {
               artifactId: artId,
               objectUrl: null,
+              blob: null,
               contentType: "",
               filename: artId,
               status,
@@ -154,6 +193,39 @@ export function ArtifactGallery({ conn, artifactIds }: ArtifactGalleryProps) {
 
   const lightboxIndex = lightboxId ? readyImages.findIndex((i) => i.artifactId === lightboxId) : -1;
   const activeLightbox = lightboxIndex >= 0 ? readyImages[lightboxIndex] : null;
+
+  const closeLightbox = () => {
+    setLightboxId(null);
+    setActualSize(false);
+  };
+
+  const handleCopyImage = async (img: LoadedArtifact) => {
+    if (!img.blob || !img.objectUrl) return;
+    try {
+      await copyImageBlobToClipboard(img.blob, img.objectUrl);
+      if (!mountedRef.current) return;
+      setCopiedId(img.artifactId);
+      setTimeout(() => {
+        if (mountedRef.current) {
+          setCopiedId((cur) => (cur === img.artifactId ? null : cur));
+        }
+      }, 1600);
+    } catch {
+      // Fallback: copy artifact reference text if clipboard image write is blocked
+      try {
+        await navigator.clipboard?.writeText(`${img.filename} (${img.artifactId})`);
+        if (!mountedRef.current) return;
+        setCopiedId(img.artifactId);
+        setTimeout(() => {
+          if (mountedRef.current) {
+            setCopiedId((cur) => (cur === img.artifactId ? null : cur));
+          }
+        }, 1600);
+      } catch {
+        // Ignore clipboard errors
+      }
+    }
+  };
 
   useEffect(() => {
     if (!activeLightbox) return;
@@ -177,9 +249,158 @@ export function ArtifactGallery({ conn, artifactIds }: ArtifactGalleryProps) {
 
   if (artifactIds.length === 0) return null;
 
+  const lightboxPortal =
+    activeLightbox && activeLightbox.objectUrl && typeof document !== "undefined"
+      ? createPortal(
+          <div className="fixed inset-0 z-50 flex flex-col bg-black/92 backdrop-blur-sm">
+            {/* Top HUD */}
+            <div className="flex shrink-0 items-center justify-between gap-3 border-b border-white/10 bg-[#0e1621]/95 px-5 py-3">
+              <div className="min-w-0">
+                <div className="truncate text-sm font-medium text-white">
+                  {activeLightbox.filename}
+                </div>
+                <div className="text-[11px] text-[#8ea1b5]">
+                  {activeLightbox.artifactId}
+                  {readyImages.length > 1 ? ` · ${lightboxIndex + 1} / ${readyImages.length}` : ""}
+                </div>
+              </div>
+
+              <div className="flex shrink-0 flex-wrap items-center gap-2">
+                {onQuoteImage && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onQuoteImage(activeLightbox.artifactId, activeLightbox.filename);
+                      closeLightbox();
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-[#22303c] bg-[#17212b] px-2.5 py-1.5 text-xs text-slate-200 hover:bg-[#22303c]"
+                  >
+                    <Quote className="h-3.5 w-3.5" />
+                    引用
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => void handleCopyImage(activeLightbox)}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-[#22303c] bg-[#17212b] px-2.5 py-1.5 text-xs text-slate-200 hover:bg-[#22303c]"
+                >
+                  {copiedId === activeLightbox.artifactId ? (
+                    <>
+                      <Check className="h-3.5 w-3.5 text-emerald-400" />
+                      <span className="text-emerald-300">已复制</span>
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="h-3.5 w-3.5" />
+                      复制图片
+                    </>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setActualSize((v) => !v)}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-[#22303c] bg-[#17212b] px-2.5 py-1.5 text-xs text-slate-200 hover:bg-[#22303c]"
+                >
+                  {actualSize ? (
+                    <>
+                      <Minimize2 className="h-3.5 w-3.5" />
+                      适应窗口
+                    </>
+                  ) : (
+                    <>
+                      <Maximize2 className="h-3.5 w-3.5" />
+                      100% 原图
+                    </>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    triggerDownload(
+                      activeLightbox.objectUrl!,
+                      activeLightbox.filename,
+                      activeLightbox.contentType
+                    )
+                  }
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#2b5278] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#386996]"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  保存原图
+                </button>
+                <button
+                  type="button"
+                  onClick={closeLightbox}
+                  className="rounded-lg bg-[#17212b] p-1.5 text-slate-300 hover:bg-[#22303c] hover:text-white"
+                  aria-label="关闭预览"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+            </div>
+
+            {/* Scrollable Stage: NO onClick on the overflow container so dragging scrollbars never closes modal;
+                NO items-center/justify-center on overflow container so 100% tall/wide images never clip top/left! */}
+            <div className="relative min-h-0 flex-1 overflow-auto">
+              {readyImages.length > 1 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const prevIdx = (lightboxIndex - 1 + readyImages.length) % readyImages.length;
+                    setLightboxId(readyImages[prevIdx].artifactId);
+                    setActualSize(false);
+                  }}
+                  className="fixed left-4 top-1/2 z-10 -translate-y-1/2 rounded-full bg-[#17212b]/90 p-2.5 text-slate-200 ring-1 ring-white/10 hover:bg-[#2b5278]"
+                  title="上一张 (←)"
+                >
+                  <ChevronLeft className="h-5 w-5" />
+                </button>
+              )}
+
+              <div
+                className="flex min-h-full min-w-full p-6"
+                onClick={(e) => {
+                  if (e.target === e.currentTarget) closeLightbox();
+                }}
+              >
+                {/* eslint-disable-next-line @next/next/no-img-element */}
+                <img
+                  src={activeLightbox.objectUrl}
+                  alt={activeLightbox.filename}
+                  draggable={false}
+                  onDragStart={(e) => e.preventDefault()}
+                  onDoubleClick={() => setActualSize((v) => !v)}
+                  className={
+                    actualSize
+                      ? "m-auto block max-w-none shrink-0 cursor-zoom-out rounded-lg border border-[#22303c] shadow-2xl"
+                      : "m-auto block max-h-[calc(100vh-112px)] max-w-[calc(100vw-80px)] cursor-zoom-in rounded-xl border border-[#22303c] object-contain shadow-2xl"
+                  }
+                />
+              </div>
+
+              {readyImages.length > 1 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const nextIdx = (lightboxIndex + 1) % readyImages.length;
+                    setLightboxId(readyImages[nextIdx].artifactId);
+                    setActualSize(false);
+                  }}
+                  className="fixed right-4 top-1/2 z-10 -translate-y-1/2 rounded-full bg-[#17212b]/90 p-2.5 text-slate-200 ring-1 ring-white/10 hover:bg-[#2b5278]"
+                  title="下一张 (→)"
+                >
+                  <ChevronRight className="h-5 w-5" />
+                </button>
+              )}
+            </div>
+          </div>,
+          document.body
+        )
+      : null;
+
   return (
     <div className="mt-2 space-y-2">
-      {/* Image Grid (1 = full-width Telegram screenshot card; 2+ = crisp 2-col gallery) */}
+      {/* Image Grid: always object-contain so complete thumbnails are shown with zero cropping;
+          draggable=false so bot-sent images are never dragged back as file attachments */}
       {readyImages.length > 0 && (
         <div
           className={
@@ -191,7 +412,7 @@ export function ArtifactGallery({ conn, artifactIds }: ArtifactGalleryProps) {
           {readyImages.map((img) => (
             <div
               key={img.artifactId}
-              className="group relative overflow-hidden rounded-2xl border border-[#22303c] bg-[#0f1923] shadow-md transition hover:border-[#5288c1]/70"
+              className="group relative overflow-hidden rounded-2xl border border-[#22303c] bg-[#0b121b] shadow-md transition hover:border-[#5288c1]/70"
             >
               <button
                 type="button"
@@ -199,26 +420,57 @@ export function ArtifactGallery({ conn, artifactIds }: ArtifactGalleryProps) {
                   setLightboxId(img.artifactId);
                   setActualSize(false);
                 }}
-                className="block w-full cursor-zoom-in text-left"
+                className="flex w-full cursor-zoom-in items-center justify-center bg-[#0b121b] p-1 text-left"
               >
                 {/* eslint-disable-next-line @next/next/no-img-element */}
                 <img
                   src={img.objectUrl || ""}
                   alt={img.filename}
+                  draggable={false}
+                  onDragStart={(e) => e.preventDefault()}
                   className={
                     readyImages.length === 1
-                      ? "max-h-[420px] w-full bg-[#0b121b] object-contain"
-                      : "h-52 w-full bg-[#0b121b] object-cover"
+                      ? "max-h-[420px] w-full rounded-xl object-contain"
+                      : "h-56 w-full rounded-xl object-contain"
                   }
                 />
               </button>
 
-              {/* Subtle Hover Action Overlay */}
-              <div className="pointer-events-none absolute inset-x-0 bottom-0 flex items-center justify-between bg-gradient-to-t from-black/75 via-black/35 to-transparent px-3 pb-2 pt-6 opacity-0 transition group-hover:opacity-100">
+              {/* Hover Action Bar: Quote, Copy, Zoom, Save */}
+              <div className="pointer-events-none absolute inset-x-0 bottom-0 flex items-center justify-between gap-2 bg-gradient-to-t from-black/85 via-black/45 to-transparent px-3 pb-2 pt-7 opacity-0 transition group-hover:opacity-100">
                 <span className="truncate text-[11px] font-medium text-slate-200">
                   {img.filename}
                 </span>
-                <div className="pointer-events-auto flex items-center gap-1.5">
+                <div className="pointer-events-auto flex shrink-0 items-center gap-1.5">
+                  {onQuoteImage && (
+                    <button
+                      type="button"
+                      onClick={() => onQuoteImage(img.artifactId, img.filename)}
+                      className="inline-flex items-center gap-1 rounded-lg bg-[#17212b]/90 px-2 py-1 text-[11px] text-slate-100 ring-1 ring-white/10 hover:bg-[#2b5278]"
+                      title="引用这张图片继续提问"
+                    >
+                      <Quote className="h-3 w-3" />
+                      引用
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyImage(img)}
+                    className="inline-flex items-center gap-1 rounded-lg bg-[#17212b]/90 px-2 py-1 text-[11px] text-slate-100 ring-1 ring-white/10 hover:bg-[#2b5278]"
+                    title="复制图片到剪贴板"
+                  >
+                    {copiedId === img.artifactId ? (
+                      <>
+                        <Check className="h-3 w-3 text-emerald-400" />
+                        <span className="text-emerald-300">已复制</span>
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="h-3 w-3" />
+                        复制
+                      </>
+                    )}
+                  </button>
                   <button
                     type="button"
                     onClick={() => {
@@ -290,124 +542,7 @@ export function ArtifactGallery({ conn, artifactIds }: ArtifactGalleryProps) {
         return null;
       })}
 
-      {/* Upgraded Lightbox Modal with 100% Zoom, Download, and Multi-Image Navigation */}
-      {activeLightbox && activeLightbox.objectUrl && (
-        <div
-          className="fixed inset-0 z-50 flex flex-col bg-black/90 backdrop-blur-sm"
-          onClick={() => {
-            setLightboxId(null);
-            setActualSize(false);
-          }}
-        >
-          {/* Top HUD */}
-          <div
-            className="flex items-center justify-between border-b border-white/10 bg-[#0e1621]/90 px-5 py-3"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="min-w-0">
-              <div className="truncate text-sm font-medium text-white">
-                {activeLightbox.filename}
-              </div>
-              <div className="text-[11px] text-[#8ea1b5]">
-                {activeLightbox.artifactId}
-                {readyImages.length > 1 ? ` · ${lightboxIndex + 1} / ${readyImages.length}` : ""}
-              </div>
-            </div>
-
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={() => setActualSize((v) => !v)}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-[#22303c] bg-[#17212b] px-2.5 py-1.5 text-xs text-slate-200 hover:bg-[#22303c]"
-              >
-                {actualSize ? (
-                  <>
-                    <Minimize2 className="h-3.5 w-3.5" />
-                    适应窗口
-                  </>
-                ) : (
-                  <>
-                    <Maximize2 className="h-3.5 w-3.5" />
-                    100% 原图
-                  </>
-                )}
-              </button>
-              <button
-                type="button"
-                onClick={() =>
-                  triggerDownload(
-                    activeLightbox.objectUrl!,
-                    activeLightbox.filename,
-                    activeLightbox.contentType
-                  )
-                }
-                className="inline-flex items-center gap-1.5 rounded-lg bg-[#2b5278] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#386996]"
-              >
-                <Download className="h-3.5 w-3.5" />
-                保存原图
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setLightboxId(null);
-                  setActualSize(false);
-                }}
-                className="rounded-lg bg-[#17212b] p-1.5 text-slate-300 hover:bg-[#22303c] hover:text-white"
-                aria-label="关闭预览"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-          </div>
-
-          {/* Image Stage */}
-          <div className="relative flex flex-1 items-center justify-center overflow-auto p-6">
-            {readyImages.length > 1 && (
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  const prevIdx = (lightboxIndex - 1 + readyImages.length) % readyImages.length;
-                  setLightboxId(readyImages[prevIdx].artifactId);
-                  setActualSize(false);
-                }}
-                className="fixed left-4 top-1/2 z-10 -translate-y-1/2 rounded-full bg-[#17212b]/90 p-2.5 text-slate-200 ring-1 ring-white/10 hover:bg-[#2b5278]"
-                title="上一张 (←)"
-              >
-                <ChevronLeft className="h-5 w-5" />
-              </button>
-            )}
-
-            {/* eslint-disable-next-line @next/next/no-img-element */}
-            <img
-              src={activeLightbox.objectUrl}
-              alt={activeLightbox.filename}
-              onClick={(e) => e.stopPropagation()}
-              className={
-                actualSize
-                  ? "max-w-none rounded-lg border border-[#22303c] shadow-2xl"
-                  : "max-h-[82vh] max-w-[90vw] rounded-xl border border-[#22303c] object-contain shadow-2xl"
-              }
-            />
-
-            {readyImages.length > 1 && (
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  const nextIdx = (lightboxIndex + 1) % readyImages.length;
-                  setLightboxId(readyImages[nextIdx].artifactId);
-                  setActualSize(false);
-                }}
-                className="fixed right-4 top-1/2 z-10 -translate-y-1/2 rounded-full bg-[#17212b]/90 p-2.5 text-slate-200 ring-1 ring-white/10 hover:bg-[#2b5278]"
-                title="下一张 (→)"
-              >
-                <ChevronRight className="h-5 w-5" />
-              </button>
-            )}
-          </div>
-        </div>
-      )}
+      {lightboxPortal}
     </div>
   );
 }

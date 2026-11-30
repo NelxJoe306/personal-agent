@@ -59,6 +59,7 @@ export function SettingsModal({
   const [tab, setTab] = useState<"models" | "profile">(initialTab);
   const [error, setError] = useState("");
   const [info, setInfo] = useState("");
+  const [switching, setSwitching] = useState(false);
 
   // Catalog & custom model switching inside active profile
   const [catalog, setCatalog] = useState<string[]>([]);
@@ -123,17 +124,29 @@ export function SettingsModal({
     }
   };
 
-  const handleApplyCustomModel = async () => {
-    const m = customModelInput.trim();
-    if (!activeProfileName || !m || busy) return;
+  const runSwitch = async (action: () => Promise<void>, successMessage: string, fallbackError: string) => {
+    if (busy || switching) return;
+    setSwitching(true);
     setError("");
     setInfo("");
     try {
-      await onSelectModel(activeProfileName, m);
-      setInfo(`已切换模型为 ${m}`);
+      await action();
+      setInfo(successMessage);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "切换模型失败");
+      setError(err instanceof Error ? err.message : fallbackError);
+    } finally {
+      setSwitching(false);
     }
+  };
+
+  const handleApplyCustomModel = async () => {
+    const m = customModelInput.trim();
+    if (!activeProfileName || !m) return;
+    await runSwitch(
+      () => onSelectModel(activeProfileName, m),
+      `已切换模型为 ${m}`,
+      "切换模型失败"
+    );
   };
 
   const openNewProfileForm = () => {
@@ -269,7 +282,7 @@ export function SettingsModal({
         </div>
 
         {/* Body */}
-        <div className="flex-1 space-y-4 overflow-y-auto p-5 text-xs">
+        <div className="min-h-0 flex-1 space-y-4 overflow-y-auto p-5 text-xs">
           {error && (
             <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-rose-200">
               {error}
@@ -291,8 +304,14 @@ export function SettingsModal({
                     <button
                       key={m}
                       type="button"
-                      disabled={busy}
-                      onClick={() => void onModeChange(m)}
+                      disabled={busy || switching}
+                      onClick={() =>
+                        void runSwitch(
+                          () => onModeChange(m),
+                          `已切换权限模式为 ${m}`,
+                          "切换权限模式失败"
+                        )
+                      }
                       className={`inline-flex items-center justify-center gap-1 rounded-xl py-2 font-medium transition ${
                         status?.permission_mode === m
                           ? m === "turbo"
@@ -337,11 +356,15 @@ export function SettingsModal({
                       >
                         <button
                           type="button"
-                          disabled={busy}
+                          disabled={busy || switching}
                           onClick={() => {
                             setCatalog([]);
                             setCustomModelInput(prof.model);
-                            void onSelectModel(name);
+                            void runSwitch(
+                              () => onSelectModel(name),
+                              `已切换到配置「${name}」(${prof.model})`,
+                              `切换到配置「${name}」失败`
+                            );
                           }}
                           className="min-w-0 flex-1 text-left"
                         >
@@ -429,10 +452,14 @@ export function SettingsModal({
                           <button
                             key={m}
                             type="button"
-                            disabled={busy}
+                            disabled={busy || switching}
                             onClick={() => {
                               setCustomModelInput(m);
-                              void onSelectModel(activeProfileName, m);
+                              void runSwitch(
+                                () => onSelectModel(activeProfileName, m),
+                                `已切换模型为 ${m}`,
+                                "切换模型失败"
+                              );
                             }}
                             className={`flex w-full items-center justify-between rounded-md px-2.5 py-1.5 text-left text-[11.5px] transition ${
                               models?.active_model === m
@@ -459,8 +486,15 @@ export function SettingsModal({
                       <button
                         key={lvl}
                         type="button"
-                        disabled={busy || !activeProfileName}
-                        onClick={() => activeProfileName && void onSelectModel(activeProfileName, undefined, lvl)}
+                        disabled={busy || switching || !activeProfileName}
+                        onClick={() =>
+                          activeProfileName &&
+                          void runSwitch(
+                            () => onSelectModel(activeProfileName, undefined, lvl),
+                            `已切换推理强度为 ${lvl}`,
+                            "切换推理强度失败"
+                          )
+                        }
                         className={`rounded-lg py-1.5 text-[11px] font-medium transition ${
                           models.thinking_level === lvl
                             ? "bg-[#5288c1] text-white"

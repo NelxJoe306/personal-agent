@@ -633,8 +633,11 @@ def create_server_app(
         try:
             thinking_override = validate_thinking_level(str(thinking_raw)) if thinking_raw is not None else None
             await runtime.select_profile(target, model=model_override, thinking_level=thinking_override)
-        except (KeyError, ValueError) as exc:
+        except (KeyError, ValueError, RuntimeError) as exc:
             return _json_error(400, str(exc), code="bad_request")
+        except Exception as exc:
+            logger.warning("Unexpected error switching model profile '%s'", target, exc_info=True)
+            return _json_error(500, f"Failed to switch model profile: {exc}", code="internal_error")
         return JSONResponse(
             {
                 "active_profile": runtime.config.active_profile,

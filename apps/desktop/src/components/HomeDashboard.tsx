@@ -91,7 +91,7 @@ export function HomeDashboard({
   };
 
   return (
-    <div className="pa-chat-canvas flex flex-1 flex-col overflow-y-auto px-6 py-10">
+    <div className="pa-chat-canvas flex min-h-0 flex-1 flex-col overflow-y-auto px-6 py-10">
       <div className="mx-auto flex w-full max-w-3xl flex-1 flex-col justify-center">
         {/* Top Greeting & Reserved Weather/Status Strip */}
         <div className="mb-10 text-center">
@@ -266,10 +266,6 @@ export function HomeDashboard({
             )}
           </section>
         </div>
-
-        <p className="mt-8 text-center text-[11.5px] text-[#5c6f82]">
-          从左侧点选一位 Bot 开始对话 · 所有 Bot 共享同一套长期记忆与文件空间
-        </p>
       </div>
     </div>
   );

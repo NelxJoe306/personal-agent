@@ -503,6 +503,12 @@ export function ChatWorkspace() {
     textareaRef.current?.focus();
   };
 
+  const handleQuoteImage = useCallback((artifactId: string, filename: string) => {
+    setQuotedDraft(`[图片 ${filename} (${artifactId})]`);
+    setSelectionPopup(null);
+    textareaRef.current?.focus();
+  }, []);
+
   const handleManualConnect = async (e: React.FormEvent) => {
     e.preventDefault();
     const candidate: ConnectionInfo = {
@@ -566,6 +572,8 @@ export function ChatWorkspace() {
       setTurns((prev) => prev.map((item) => (item.id === turnId ? fn(item) : item)));
     };
 
+    let needParagraphBreak = false;
+
     try {
       await streamChat(
         conn,
@@ -581,9 +589,15 @@ export function ChatWorkspace() {
             updateTurn((t) => ({ ...t, liveStatus: "思考中..." }));
           } else if (frame.event === "text_delta") {
             const delta = String(d.delta || "");
+            const insertBreak = needParagraphBreak;
+            needParagraphBreak = false;
             setLiveHeaderStatus("正在输入...");
             updateTurn((t) => {
-              const nextText = t.assistantText + delta;
+              const prefix =
+                insertBreak && t.assistantText && !t.assistantText.endsWith("\n")
+                  ? "\n\n"
+                  : "";
+              const nextText = t.assistantText + prefix + delta;
               const arts = new Set(t.artifactIds);
               for (const id of extractArtifactIds(nextText)) arts.add(id);
               return {
@@ -597,6 +611,7 @@ export function ChatWorkspace() {
             const tName = String(d.tool_name || "tool");
             const sArg = String(d.short_arg || "");
             const friendly = friendlyToolStatus(tName, sArg);
+            needParagraphBreak = true;
             setLiveHeaderStatus(friendly);
             updateTurn((t) => ({ ...t, liveStatus: friendly }));
           } else if (frame.event === "tool_end") {
@@ -604,11 +619,12 @@ export function ChatWorkspace() {
             const explicitArtIds = Array.isArray(d.artifact_ids)
               ? d.artifact_ids.filter((x): x is string => typeof x === "string")
               : [];
+            setLiveHeaderStatus("思考中...");
             updateTurn((t) => {
               const arts = new Set(t.artifactIds);
               for (const id of explicitArtIds) arts.add(id);
               for (const id of extractArtifactIds(preview)) arts.add(id);
-              return { ...t, artifactIds: Array.from(arts) };
+              return { ...t, liveStatus: "思考中...", artifactIds: Array.from(arts) };
             });
           } else if (frame.event === "subagent_event") {
             setLiveHeaderStatus("正在协同处理...");
@@ -1141,7 +1157,7 @@ export function ChatWorkspace() {
         )}
 
         {/* Bot List Body */}
-        <div className="flex-1 overflow-y-auto px-2 py-3">
+        <div className="min-h-0 flex-1 overflow-y-auto px-2 py-3">
           {sidebarCollapsed && (
             <button
               type="button"
@@ -1394,7 +1410,7 @@ export function ChatWorkspace() {
       </aside>
 
       {/* Right Main Area: Home Dashboard OR Selected Bot IM Chat */}
-      <div className="relative flex min-w-0 flex-1 flex-col bg-[#0e1621]">
+      <div className="relative flex min-h-0 min-w-0 flex-1 flex-col bg-[#0e1621]">
         {!activeBot ? (
           <HomeDashboard
             data={homeData}
@@ -1484,7 +1500,7 @@ export function ChatWorkspace() {
               ref={scrollRef}
               onScroll={handleScroll}
               onMouseUp={handleStreamMouseUp}
-              className="pa-chat-canvas flex-1 overflow-y-auto px-4 py-5"
+              className="pa-chat-canvas min-h-0 flex-1 overflow-y-auto px-4 py-5"
             >
               <div className="mx-auto max-w-3xl space-y-5">
                 {connError && (
@@ -1533,6 +1549,7 @@ export function ChatWorkspace() {
                     conn={conn}
                     bot={activeBot}
                     userProfile={userProfile}
+                    onQuoteImage={handleQuoteImage}
                     onDecideApproval={handleDecideApproval}
                   />
                 ))}

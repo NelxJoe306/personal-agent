@@ -26,6 +26,7 @@ interface MessageTurnProps {
   conn: ConnectionInfo | null;
   bot: BotProfile;
   userProfile: UserProfile;
+  onQuoteImage?: (artifactId: string, filename: string) => void;
   onDecideApproval: (
     approvalId: string,
     decision: "allow_once" | "allow_session" | "deny"
@@ -102,6 +103,7 @@ export function MessageTurn({
   conn,
   bot,
   userProfile,
+  onQuoteImage,
   onDecideApproval,
 }: MessageTurnProps) {
   const [copiedReply, setCopiedReply] = useState(false);
@@ -194,8 +196,8 @@ export function MessageTurn({
               </div>
             )}
 
-            {/* Main Markdown Answer OR clean IM typing/thinking indicator */}
-            {turn.assistantText ? (
+            {/* Main Markdown Answer + Persistent Inline Live Status while streaming */}
+            {turn.assistantText && (
               <div className="pa-markdown">
                 <ReactMarkdown
                   remarkPlugins={[remarkGfm]}
@@ -216,16 +218,30 @@ export function MessageTurn({
                   {turn.assistantText}
                 </ReactMarkdown>
               </div>
-            ) : turn.status === "streaming" ? (
-              <div className="flex items-center gap-2.5 py-1 text-sm text-[#9ec4e6]">
+            )}
+
+            {turn.status === "streaming" && (
+              <div
+                className={`flex items-center gap-2.5 text-sm text-[#9ec4e6] ${
+                  turn.assistantText
+                    ? "mt-3 border-t border-white/[0.06] pt-2.5"
+                    : "py-1"
+                }`}
+              >
                 <TypingDots />
                 <span>{turn.liveStatus || "思考中..."}</span>
               </div>
-            ) : turn.errorMessage ? (
-              <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
+            )}
+
+            {turn.status !== "streaming" && turn.errorMessage && (
+              <div
+                className={`rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-200 ${
+                  turn.assistantText ? "mt-2.5" : ""
+                }`}
+              >
                 {turn.errorMessage}
               </div>
-            ) : null}
+            )}
 
             {/* Inline Approvals (kept for mail-send / browser-config / security confirmation) */}
             {turn.approvals.map((apr) => (
@@ -266,7 +282,11 @@ export function MessageTurn({
 
           {/* Inline Artifact / Screenshot Gallery right below the bubble */}
           {conn && turn.artifactIds.length > 0 && (
-            <ArtifactGallery conn={conn} artifactIds={turn.artifactIds} />
+            <ArtifactGallery
+              conn={conn}
+              artifactIds={turn.artifactIds}
+              onQuoteImage={onQuoteImage}
+            />
           )}
         </div>
       </div>

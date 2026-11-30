@@ -1250,7 +1250,11 @@ class AgentRuntime:
         return saved_name
 
     async def select_profile(
-        self, name: str, *, thinking_level: ThinkingLevel | str | None = None
+        self,
+        name: str,
+        *,
+        model: str | None = None,
+        thinking_level: ThinkingLevel | str | None = None,
     ) -> ModelProfile:
         clean = name.strip()
         if clean not in self.config.profiles:
@@ -1261,7 +1265,16 @@ class AgentRuntime:
             if thinking_level is not None
             else validate_thinking_level(target.thinking_level)
         )
-        updated = replace(target, thinking_level=validated_thinking)
+        clean_model = model.strip() if model is not None else ""
+        if clean_model and clean_model != target.model:
+            updated = replace(
+                target,
+                model=clean_model,
+                resolved_model="",
+                thinking_level=validated_thinking,
+            )
+        else:
+            updated = replace(target, thinking_level=validated_thinking)
         await self.apply_profile(updated, name=clean)
         return updated
 

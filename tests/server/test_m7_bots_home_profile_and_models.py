@@ -172,6 +172,33 @@ async def test_bots_crud_avatar_home_and_model_profiles(
         assert upserted.json()["context_window"] == 1_000_000
         assert "sk-new-secret-999" not in upserted.text
 
+        # Switch profile back and forth, switch concrete model, and change thinking level
+        sw_init = await client.post(
+            "/api/models/select",
+            headers=auth,
+            json={"profile": "p_init"},
+        )
+        assert sw_init.status_code == 200
+        assert sw_init.json()["active_profile"] == "p_init"
+        assert sw_init.json()["model"] == "gpt-4o"
+
+        sw_model = await client.post(
+            "/api/models/select",
+            headers=auth,
+            json={"profile": "p_init", "model": "gpt-4.1", "thinking_level": "low"},
+        )
+        assert sw_model.status_code == 200
+        assert sw_model.json()["model"] == "gpt-4.1"
+        assert sw_model.json()["thinking_level"] == "low"
+
+        sw_back = await client.post(
+            "/api/models/select",
+            headers=auth,
+            json={"profile": "custom_ds"},
+        )
+        assert sw_back.status_code == 200
+        assert sw_back.json()["active_profile"] == "custom_ds"
+
         # Cannot delete currently active profile
         del_active = await client.delete("/api/models/profiles/custom_ds", headers=auth)
         assert del_active.status_code == 400
