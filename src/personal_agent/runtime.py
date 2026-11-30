@@ -554,6 +554,10 @@ class AgentRuntime:
     def resolved_model_name(self) -> str:
         return self._resolved_model or self.active_model_name
 
+    def active_provider_and_model(self) -> tuple[Any | None, Any | None]:
+        """Return the live (provider, model) pair for stateless consumers (read-only)."""
+        return self._provider, self._model
+
     @property
     def active_label(self) -> str:
         display_suffix = (

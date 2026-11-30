@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import tempfile
@@ -26,6 +27,7 @@ VALID_AVATAR_SHAPES: tuple[AvatarShape, ...] = (
     "clover",
 )
 _AVATAR_ARTIFACT_RE = re.compile(r"^art_[0-9a-f]{16}$")
+logger = logging.getLogger(__name__)
 
 
 def validate_avatar_artifact_id(value: str) -> str:
@@ -227,36 +229,45 @@ class BotStore:
         bot.session_id = rec.id
         return True
 
-    def _migrate_v1_merge_digest_into_chief(self, bots: list[BotProfile]) -> list[BotProfile]:
+    def _migrate_v1_merge_digest_into_chief(self, bots: list[BotProfile]) -> tuple[list[BotProfile], bool]:
         """One-time v1 -> v2 migration: fold legacy separate `bot_digest` into pinned main Bot (`bot_chief`)."""
         chief = next((b for b in bots if b.id == "bot_chief"), None) or next((b for b in bots if b.pinned), None)
         digest = next((b for b in bots if b.id == "bot_digest"), None)
         if chief is None:
-            return bots
-        chief.receives_push = True
-        if digest is None or digest.id == chief.id:
-            return bots
-        self._ensure_bot_session(chief)
-        if digest.session_id and digest.session_id != chief.session_id:
-            try:
-                old_msgs = self.session_store.load_messages(digest.session_id)
-                if old_msgs:
-                    self.session_store.append_messages(chief.session_id, old_msgs)
-            except Exception:
-                pass
-        return [b for b in bots if b.id != "bot_digest"]
+            return bots, True
+        if digest is not None and digest.id != chief.id:
+            self._ensure_bot_session(chief)
+            if digest.session_id and digest.session_id != chief.session_id:
+                try:
+                    old_msgs = self.session_store.load_messages(digest.session_id)
+                    if old_msgs:
+                        self.session_store.append_messages(chief.session_id, old_msgs)
+                except Exception:
+                    logger.warning(
+                        "Failed migrating push history from bot_digest (%s) into %s; preserving bot_digest",
+                        digest.session_id,
+                        chief.session_id,
+                        exc_info=True,
+                    )
+                    return bots, False
+        migrated = [b for b in bots if b.id != "bot_digest" or b.id == chief.id]
+        for bot in migrated:
+            bot.receives_push = bot.id == chief.id
+        return migrated, True
 
     def load(self) -> tuple[UserProfile, list[BotProfile]]:
         with self._lock:
             version, user, bots = self._read_raw()
             dirty = not self.config_path.is_file()
+            migration_ok = True
             if version < BOTS_SCHEMA_VERSION:
-                bots = self._migrate_v1_merge_digest_into_chief(bots)
-                dirty = True
+                bots, migration_ok = self._migrate_v1_merge_digest_into_chief(bots)
+                if migration_ok:
+                    dirty = True
             for bot in bots:
                 if self._ensure_bot_session(bot):
                     dirty = True
-            if dirty:
+            if dirty and migration_ok:
                 self._save(user, bots)
             # Keep pinned bots first while preserving order
             ordered = sorted(bots, key=lambda b: (0 if b.pinned else 1))

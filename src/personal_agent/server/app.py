@@ -1446,14 +1446,14 @@ def create_server_app(
                             latest_bot = await asyncio.to_thread(bot_store.get_bot, bot.id)
                             await bot_pool.sync_slot_config(slot, latest_bot)
                         except Exception:
-                            pass
+                            logger.debug("Deferred Bot slot config sync failed for %s", bot.id, exc_info=True)
                     if slot.needs_tools_sync and slot.runtime is not runtime:
                         try:
                             slot.runtime.skills_ext.reload()
                             slot.runtime._rebuild_agent_tools()
                             slot.needs_tools_sync = False
                         except Exception:
-                            pass
+                            logger.warning("Deferred Bot slot tools sync failed for %s", bot.id, exc_info=True)
 
             slot.task = asyncio.create_task(_run_bot_turn(), name=f"server:bot-turn:{bot.id}")
             return JSONResponse(
@@ -2085,7 +2085,7 @@ def create_server_app(
                         return runtime.session.id
 
                     router_handler = StatelessTriageRouterHandler(
-                        get_provider_and_model=lambda: (runtime._provider, runtime._model),
+                        get_provider_and_model=runtime.active_provider_and_model,
                         get_target_session_id=_resolve_push_session_id,
                     )
                     base_notifiers = build_notifiers_from_config(
