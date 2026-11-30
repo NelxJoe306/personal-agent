@@ -5,17 +5,9 @@ import {
   ArrowDown,
   Bot,
   Copy,
-  Home,
-  PanelLeftClose,
-  PanelLeftOpen,
-  Paperclip,
   Pencil,
-  Plus,
   Quote,
-  Search,
-  Send,
   Settings2,
-  Square,
   Upload,
   X,
   Zap,
@@ -45,6 +37,11 @@ import {
   uploadAvatar,
   uploadFile,
 } from "@/lib/api";
+import {
+  formatQuotedPayload,
+  friendlyToolStatus,
+  storedMessagesToTurns,
+} from "@/lib/chatHistory";
 import { fileToBase64 } from "@/lib/files";
 import { extractArtifactIds, isLoopbackHttpUrl } from "@/lib/sse";
 import type {
@@ -56,214 +53,19 @@ import type {
   HomeDashboardData,
   ModelsResponse,
   ServerStatus,
-  StoredMessage,
   TurnTelemetry,
   UserProfile,
 } from "@/lib/types";
-import { BotAvatar, UserAvatar } from "./BotAvatar";
+import { BotAvatar } from "./BotAvatar";
 import { BotEditorModal } from "./BotEditorModal";
+import { BotSidebar } from "./BotSidebar";
+import { ChatComposer } from "./ChatComposer";
 import { HomeDashboard } from "./HomeDashboard";
 import { MessageTurn } from "./MessageTurn";
 import { SettingsModal } from "./SettingsModal";
 
 const STORAGE_KEY = "pa_desktop_connection_v1";
 const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
-const QUOTE_PREFIX_RE = /^\[引用\]\n((?:> .*\n)+)\n([\s\S]*)$/;
-
-function friendlyToolStatus(toolName: string, shortArg = ""): string {
-  const n = toolName.toLowerCase();
-  const arg = shortArg.toLowerCase();
-  if (n === "share_image") return "正在整理截图...";
-  if (n.includes("email") || n.includes("mail") || n === "list_threads") return "正在查阅邮件...";
-  if (n === "web_fetch" || n === "manage_browser" || arg.includes("ego-browser")) {
-    return "正在查看网页...";
-  }
-  if (n === "run_subagents" || n === "dispatch_coding_task") return "正在协同处理...";
-  if (n === "search_ledger" || n === "fetch_messages") return "正在回忆记忆...";
-  if (n === "read" || n === "read_attached_file") return "正在查阅内容...";
-  return "正在处理...";
-}
-
-function parseQuotedMessage(raw: string): { quote: string; body: string } {
-  const m = raw.match(QUOTE_PREFIX_RE);
-  if (!m) return { quote: "", body: raw };
-  const quote = m[1]
-    .split("\n")
-    .filter((l) => l.startsWith("> "))
-    .map((l) => l.slice(2))
-    .join("\n")
-    .trim();
-  return { quote, body: m[2] };
-}
-
-function formatQuotedPayload(quote: string, body: string): string {
-  const cleanQ = quote.trim();
-  if (!cleanQ) return body;
-  const quotedLines = cleanQ
-    .split(/\r?\n/)
-    .map((l) => `> ${l}`)
-    .join("\n");
-  return `[引用]\n${quotedLines}\n\n${body}`;
-}
-
-function storedMessagesToTurns(
-  messages: StoredMessage[],
-  defaultContextWindow = 1_000_000
-): ChatTurn[] {
-  const turns: ChatTurn[] = [];
-  let current: ChatTurn | null = null;
-  let seq = 0;
-
-  let turnDurationMs = 0;
-  let turnToolCalls = 0;
-  let turnInTok = 0;
-  let turnOutTok = 0;
-  let turnCacheRead = 0;
-  let turnCacheWrite = 0;
-  let turnLastTotalTok = 0;
-  let turnProvider = "";
-  let turnModel = "";
-  let turnThinking = "";
-  let persistedTelemetry: TurnTelemetry | undefined;
-
-  const resetAcc = () => {
-    turnDurationMs = 0;
-    turnToolCalls = 0;
-    turnInTok = 0;
-    turnOutTok = 0;
-    turnCacheRead = 0;
-    turnCacheWrite = 0;
-    turnLastTotalTok = 0;
-    turnProvider = "";
-    turnModel = "";
-    turnThinking = "";
-    persistedTelemetry = undefined;
-  };
-
-  const finalizeCurrent = () => {
-    if (!current) return;
-    if (persistedTelemetry) {
-      current.telemetry = persistedTelemetry;
-    } else if (turnDurationMs > 0 || turnProvider || turnModel || turnLastTotalTok > 0) {
-      const totalPrompt = turnInTok + turnCacheRead + turnCacheWrite;
-      const cacheHitRate =
-        totalPrompt > 0 ? Math.round((turnCacheRead / totalPrompt) * 1000) / 10 : -1;
-      current.telemetry = {
-        duration_ms: turnDurationMs,
-        model_calls: seq,
-        estimated_tokens: turnLastTotalTok || turnInTok + turnOutTok + turnCacheRead + turnCacheWrite,
-        context_window: defaultContextWindow,
-        tool_calls: turnToolCalls,
-        input_tokens: turnInTok,
-        output_tokens: turnOutTok,
-        cache_read_tokens: turnCacheRead,
-        cache_write_tokens: turnCacheWrite,
-        cache_hit_rate: cacheHitRate,
-        provider: turnProvider,
-        model: turnModel,
-        thinking_level: turnThinking,
-      };
-    }
-    turns.push(current);
-    current = null;
-    resetAcc();
-  };
-
-  for (const m of messages) {
-    if (m.role === "user") {
-      const parsed = parseQuotedMessage(m.text || "");
-      // Consecutive UserMessage within a short window before any assistant/tool output represents a persisted mid-turn steer
-      const msgTs = m.timestamp || 0;
-      const withinSteerWindow =
-        !msgTs || !current?.userTimestamp || Math.abs(msgTs - current.userTimestamp) <= 600_000;
-      if (
-        current &&
-        !current.assistantText &&
-        !current.errorMessage &&
-        turnToolCalls === 0 &&
-        withinSteerWindow
-      ) {
-        current.steeredMessages = [
-          ...(current.steeredMessages || []),
-          {
-            text: parsed.body,
-            quote: parsed.quote || undefined,
-            timestamp: m.timestamp || Date.now(),
-          },
-        ];
-        continue;
-      }
-      finalizeCurrent();
-      seq += 1;
-      current = {
-        id: m.id || `hist-${seq}`,
-        userText: parsed.body,
-        userQuote: parsed.quote || undefined,
-        userTimestamp: m.timestamp || Date.now(),
-        assistantText: "",
-        assistantTimestamp: m.timestamp || Date.now(),
-        approvals: [],
-        artifactIds: [],
-        status: "completed",
-      };
-    } else if (m.role === "assistant") {
-      if (!current) {
-        // Standalone proactive push message (e.g., inside 信息推送 Bot)
-        seq += 1;
-        turns.push({
-          id: m.id || `push-${seq}`,
-          userText: "",
-          userTimestamp: m.timestamp || Date.now(),
-          assistantText: m.text || "",
-          assistantTimestamp: m.timestamp || Date.now(),
-          isPush: true,
-          approvals: [],
-          artifactIds: extractArtifactIds(m.text || ""),
-          telemetry: m.telemetry,
-          status: "completed",
-        });
-        continue;
-      }
-      if (m.text) {
-        current.assistantText = current.assistantText
-          ? `${current.assistantText}\n\n${m.text}`
-          : m.text;
-        for (const id of extractArtifactIds(m.text)) {
-          if (!current.artifactIds.includes(id)) current.artifactIds.push(id);
-        }
-      }
-      if (m.stop_reason === "error" || (m.error && !current.assistantText)) {
-        current.status = "error";
-        if (m.error) current.errorMessage = m.error;
-      }
-      if (typeof m.duration_ms === "number" && m.duration_ms > 0) {
-        turnDurationMs += m.duration_ms;
-      }
-      if (m.provider) turnProvider = m.provider;
-      if (m.model) turnModel = m.model;
-      if (m.thinking_level) turnThinking = m.thinking_level;
-      if (m.usage && typeof m.usage === "object") {
-        turnInTok += Number(m.usage.input || 0);
-        turnOutTok += Number(m.usage.output || 0);
-        turnCacheRead += Number(m.usage.cache_read || 0);
-        turnCacheWrite += Number(m.usage.cache_write || 0);
-        const tot = Number(m.usage.total_tokens || 0);
-        if (tot > 0) turnLastTotalTok = tot;
-      }
-      if (m.telemetry) {
-        persistedTelemetry = m.telemetry;
-      }
-      current.assistantTimestamp = m.timestamp || current.assistantTimestamp;
-    } else if (m.role === "tool_result" && current) {
-      turnToolCalls += 1;
-      for (const id of extractArtifactIds(m.text)) {
-        if (!current.artifactIds.includes(id)) current.artifactIds.push(id);
-      }
-    }
-  }
-  finalizeCurrent();
-  return turns;
-}
 
 export function ChatWorkspace() {
   const [conn, setConn] = useState<ConnectionInfo | null>(null);
@@ -1339,357 +1141,45 @@ export function ChatWorkspace() {
         </div>
       )}
 
-      {/* Left Collapsible Bot Roster Sidebar (Grok / Reference Screenshot 3 style) */}
-      <aside
-        className={`flex h-full shrink-0 flex-col border-r border-[#22303c] bg-[#141e28] transition-all duration-200 ${
-          sidebarCollapsed ? "w-[74px]" : "w-64"
-        }`}
-      >
-        {/* Sidebar Top Controls */}
-        <div
-          className={`flex h-14 shrink-0 items-center border-b border-[#22303c] px-2.5 ${
-            sidebarCollapsed ? "justify-center" : "justify-between gap-1"
-          }`}
-        >
-          {!sidebarCollapsed && (
-            <button
-              type="button"
-              onClick={() => {
-                setActiveBotId(null);
-                if (conn) {
-                  fetchHome(conn)
-                    .then((h) => setHomeData(h))
-                    .catch(() => {});
-                }
-              }}
-              className={`inline-flex items-center gap-1.5 rounded-xl px-2.5 py-1.5 text-xs font-semibold transition ${
-                activeBotId === null
-                  ? "bg-[#2b5278]/50 text-white"
-                  : "text-[#8ea1b5] hover:bg-white/[0.06] hover:text-white"
-              }`}
-              title="回到主页工作台"
-            >
-              <Home className="h-4 w-4" />
-              <span>主页</span>
-            </button>
-          )}
-
-          <div className="flex items-center gap-1">
-            {!sidebarCollapsed && (
-              <>
-                <button
-                  type="button"
-                  onClick={() => setBotSearchOpen((v) => !v)}
-                  className={`rounded-full p-1.5 transition ${
-                    botSearchOpen
-                      ? "bg-[#2b5278] text-white"
-                      : "text-[#8ea1b5] hover:bg-white/[0.06] hover:text-white"
-                  }`}
-                  title="搜索 Bot (Ctrl+K)"
-                >
-                  <Search className="h-4 w-4" />
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setEditingBot(null);
-                    setBotEditorOpen(true);
-                  }}
-                  className="rounded-full p-1.5 text-[#8ea1b5] transition hover:bg-white/[0.06] hover:text-white"
-                  title="新建 Bot"
-                >
-                  <Plus className="h-4 w-4" />
-                </button>
-              </>
-            )}
-            <button
-              type="button"
-              onClick={() => setSidebarCollapsed((v) => !v)}
-              className="rounded-full p-1.5 text-[#8ea1b5] transition hover:bg-white/[0.06] hover:text-white"
-              title={sidebarCollapsed ? "展开 Bot 侧边栏" : "折叠 Bot 侧边栏"}
-            >
-              {sidebarCollapsed ? (
-                <PanelLeftOpen className="h-4 w-4" />
-              ) : (
-                <PanelLeftClose className="h-4 w-4" />
-              )}
-            </button>
-          </div>
-        </div>
-
-        {/* Optional Search Box */}
-        {!sidebarCollapsed && botSearchOpen && (
-          <div className="border-b border-[#22303c] px-3 py-2">
-            <input
-              autoFocus
-              value={botSearchQuery}
-              onChange={(e) => setBotSearchQuery(e.target.value)}
-              placeholder="搜索 Bot 名字或定位..."
-              className="w-full rounded-lg border border-[#22303c] bg-[#0e1621] px-2.5 py-1.5 text-xs text-white placeholder-[#6c7f92] outline-none focus:border-[#5288c1]"
-            />
-          </div>
-        )}
-
-        {/* Bot List Body */}
-        <div className="min-h-0 flex-1 overflow-y-auto px-2 py-3">
-          {sidebarCollapsed && (
-            <button
-              type="button"
-              onClick={() => setActiveBotId(null)}
-              className={`mx-auto mb-3 flex h-10 w-10 items-center justify-center rounded-xl transition ${
-                activeBotId === null
-                  ? "bg-[#2b5278] text-white"
-                  : "text-[#8ea1b5] hover:bg-white/[0.06] hover:text-white"
-              }`}
-              title="主页"
-            >
-              <Home className="h-4 w-4" />
-            </button>
-          )}
-
-          {/* Pinned Hero Bot Card (always clickable — switching never interrupts active Bots!) */}
-          {showPinnedHero && pinnedBot && (
-            <div className="mb-3">
-              {sidebarCollapsed ? (
-                <button
-                  type="button"
-                  onClick={() => void handleSelectBot(pinnedBot.id)}
-                  className={`relative mx-auto flex h-12 w-12 items-center justify-center rounded-2xl transition ${
-                    activeBotId === pinnedBot.id
-                      ? "bg-[#2b5278]/70 ring-1 ring-[#6ab2f2]/60"
-                      : "bg-[#1b2735] hover:bg-[#223244]"
-                  }`}
-                  title={pinnedBot.name}
-                >
-                  <BotAvatar
-                    conn={conn}
-                    shape={pinnedBot.avatar_shape}
-                    color={pinnedBot.avatar_color}
-                    artifactId={pinnedBot.avatar_artifact_id}
-                    size={38}
-                    pinned
-                    name={pinnedBot.name}
-                  />
-                  {busyByBot[pinnedBot.id] ? (
-                    <span className="absolute right-1 top-1 h-2.5 w-2.5 animate-pulse rounded-full bg-[#6ab2f2] ring-2 ring-[#141e28]" />
-                  ) : (unreadByBot[pinnedBot.id] || 0) > 0 ? (
-                    <span className="absolute right-1 top-1 h-2.5 w-2.5 rounded-full bg-rose-500 ring-2 ring-[#141e28]" />
-                  ) : null}
-                </button>
-              ) : (
-                <div
-                  className={`group relative mx-auto flex w-36 flex-col items-center rounded-2xl border p-3 transition ${
-                    activeBotId === pinnedBot.id
-                      ? "border-[#5288c1] bg-[#223447] shadow-md"
-                      : "border-[#22303c] bg-[#1a2634] hover:border-[#354c61] hover:bg-[#1f2d3d]"
-                  }`}
-                >
-                  <button
-                    type="button"
-                    onClick={() => void handleSelectBot(pinnedBot.id)}
-                    className="flex w-full flex-col items-center"
-                  >
-                    <BotAvatar
-                      conn={conn}
-                      shape={pinnedBot.avatar_shape}
-                      color={pinnedBot.avatar_color}
-                      artifactId={pinnedBot.avatar_artifact_id}
-                      size={56}
-                      pinned
-                      name={pinnedBot.name}
-                    />
-                    <span className="mt-1.5 flex items-center gap-1 truncate text-xs font-semibold text-white">
-                      {busyByBot[pinnedBot.id] && (
-                        <span className="h-2 w-2 animate-pulse rounded-full bg-[#6ab2f2]" />
-                      )}
-                      {pinnedBot.name}
-                    </span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setEditingBot(pinnedBot);
-                      setBotEditorOpen(true);
-                    }}
-                    className="absolute right-1.5 top-1.5 rounded-lg p-1 text-[#8ea1b5] opacity-0 transition hover:bg-white/[0.1] hover:text-white group-hover:opacity-100"
-                    title="编辑置顶 Bot"
-                  >
-                    <Pencil className="h-3 w-3" />
-                  </button>
-                </div>
-              )}
-            </div>
-          )}
-
-          {/* Regular Bots Contact List */}
-          <div className="space-y-1">
-            {filteredOtherBots.map((bot) => {
-              const isActive = activeBotId === bot.id;
-              const unread = unreadByBot[bot.id] || 0;
-              const isBotBusy = Boolean(busyByBot[bot.id]);
-              if (sidebarCollapsed) {
-                return (
-                  <button
-                    key={bot.id}
-                    type="button"
-                    onClick={() => void handleSelectBot(bot.id)}
-                    className={`relative mx-auto flex h-12 w-12 items-center justify-center rounded-2xl transition ${
-                      isActive
-                        ? "bg-[#2b5278]/70 ring-1 ring-[#6ab2f2]/60"
-                        : "hover:bg-white/[0.06]"
-                    }`}
-                    title={`${bot.name}${bot.tagline ? ` · ${bot.tagline}` : ""}`}
-                  >
-                    <BotAvatar
-                      conn={conn}
-                      shape={bot.avatar_shape}
-                      color={bot.avatar_color}
-                      artifactId={bot.avatar_artifact_id}
-                      size={36}
-                      name={bot.name}
-                    />
-                    {isBotBusy ? (
-                      <span className="absolute right-1 top-1 h-2.5 w-2.5 animate-pulse rounded-full bg-[#6ab2f2] ring-2 ring-[#141e28]" />
-                    ) : unread > 0 ? (
-                      <span className="absolute right-1 top-1 h-2.5 w-2.5 rounded-full bg-emerald-400 ring-2 ring-[#141e28]" />
-                    ) : null}
-                  </button>
-                );
-              }
-
-              return (
-                <div
-                  key={bot.id}
-                  className={`group flex items-center gap-2.5 rounded-2xl px-2.5 py-2 transition ${
-                    isActive
-                      ? "bg-[#2b5278]/65 text-white ring-1 ring-[#5288c1]/50"
-                      : "text-slate-200 hover:bg-white/[0.05]"
-                  }`}
-                >
-                  <button
-                    type="button"
-                    onClick={() => void handleSelectBot(bot.id)}
-                    className="flex min-w-0 flex-1 items-center gap-2.5 text-left"
-                  >
-                    <BotAvatar
-                      conn={conn}
-                      shape={bot.avatar_shape}
-                      color={bot.avatar_color}
-                      artifactId={bot.avatar_artifact_id}
-                      size={38}
-                      name={bot.name}
-                    />
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center justify-between gap-1">
-                        <span className="truncate text-[13.5px] font-semibold text-white">
-                          {bot.name}
-                        </span>
-                        {isBotBusy ? (
-                          <span className="h-2 w-2 shrink-0 animate-pulse rounded-full bg-[#6ab2f2]" />
-                        ) : unread > 0 ? (
-                          <span className="flex h-4 min-w-4 items-center justify-center rounded-full bg-emerald-500 px-1 text-[10px] font-bold text-slate-950">
-                            {unread}
-                          </span>
-                        ) : null}
-                      </div>
-                      <div className="mt-0.5 truncate text-[11.5px] text-[#8ea1b5]">
-                        {isBotBusy
-                          ? liveStatusByBot[bot.id] || "思考中..."
-                          : bot.last_preview || bot.tagline || "点击开始聊天"}
-                      </div>
-                    </div>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setEditingBot(bot);
-                      setBotEditorOpen(true);
-                    }}
-                    className="rounded-lg p-1 text-[#8ea1b5] opacity-0 transition hover:bg-white/[0.1] hover:text-white group-hover:opacity-100"
-                    title="编辑 Bot"
-                  >
-                    <Pencil className="h-3.5 w-3.5" />
-                  </button>
-                </div>
-              );
-            })}
-          </div>
-        </div>
-
-        {/* Bottom User Profile & Settings Footer */}
-        <div className="border-t border-[#22303c] p-2.5">
-          {sidebarCollapsed ? (
-            <div className="flex flex-col items-center gap-2">
-              <button
-                type="button"
-                onClick={() => {
-                  setSettingsTab("profile");
-                  setSettingsOpen(true);
-                }}
-                title={`${userProfile.name} · 更换头像与资料`}
-              >
-                <UserAvatar
-                  conn={conn}
-                  name={userProfile.name}
-                  color={userProfile.avatar_color}
-                  artifactId={userProfile.avatar_artifact_id}
-                  size={34}
-                />
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setSettingsTab("models");
-                  setSettingsOpen(true);
-                }}
-                className="rounded-lg p-1.5 text-[#8ea1b5] hover:bg-white/[0.06] hover:text-white"
-                title="模型与权限设置"
-              >
-                <Settings2 className="h-4 w-4" />
-              </button>
-            </div>
-          ) : (
-            <div className="flex items-center justify-between gap-2">
-              <button
-                type="button"
-                onClick={() => {
-                  setSettingsTab("profile");
-                  setSettingsOpen(true);
-                }}
-                className="flex min-w-0 flex-1 items-center gap-2.5 rounded-xl px-1.5 py-1 text-left transition hover:bg-white/[0.05]"
-                title="点击更换头像或昵称"
-              >
-                <UserAvatar
-                  conn={conn}
-                  name={userProfile.name}
-                  color={userProfile.avatar_color}
-                  artifactId={userProfile.avatar_artifact_id}
-                  size={32}
-                />
-                <div className="min-w-0 flex-1">
-                  <div className="truncate text-xs font-semibold text-white">
-                    {userProfile.name}
-                  </div>
-                  <div className="truncate text-[10.5px] text-[#6c7f92]">
-                    更换头像 / 资料
-                  </div>
-                </div>
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setSettingsTab("models");
-                  setSettingsOpen(true);
-                }}
-                className="rounded-xl p-2 text-[#8ea1b5] transition hover:bg-white/[0.06] hover:text-white"
-                title="模型与权限设置"
-              >
-                <Settings2 className="h-4 w-4" />
-              </button>
-            </div>
-          )}
-        </div>
-      </aside>
+      {/* Left Collapsible Bot Roster Sidebar */}
+      <BotSidebar
+        conn={conn}
+        sidebarCollapsed={sidebarCollapsed}
+        onToggleCollapse={() => setSidebarCollapsed((v) => !v)}
+        botSearchOpen={botSearchOpen}
+        onToggleSearch={() => setBotSearchOpen((v) => !v)}
+        botSearchQuery={botSearchQuery}
+        onSearchQueryChange={setBotSearchQuery}
+        activeBotId={activeBotId}
+        pinnedBot={pinnedBot}
+        showPinnedHero={Boolean(showPinnedHero)}
+        filteredOtherBots={filteredOtherBots}
+        busyByBot={busyByBot}
+        unreadByBot={unreadByBot}
+        liveStatusByBot={liveStatusByBot}
+        userProfile={userProfile}
+        onSelectHome={() => {
+          setActiveBotId(null);
+          if (conn) {
+            fetchHome(conn)
+              .then((h) => setHomeData(h))
+              .catch(() => {});
+          }
+        }}
+        onSelectBot={(botId) => void handleSelectBot(botId)}
+        onCreateBot={() => {
+          setEditingBot(null);
+          setBotEditorOpen(true);
+        }}
+        onEditBot={(bot) => {
+          setEditingBot(bot);
+          setBotEditorOpen(true);
+        }}
+        onOpenSettings={(tab) => {
+          setSettingsTab(tab);
+          setSettingsOpen(true);
+        }}
+      />
 
       {/* Right Main Area: Home Dashboard OR Selected Bot IM Chat */}
       <div className="relative flex min-h-0 min-w-0 flex-1 flex-col bg-[#0e1621]">
@@ -1886,166 +1376,29 @@ export function ChatWorkspace() {
             )}
 
             {/* Bottom Composer Bar */}
-            <footer className="shrink-0 border-t border-[#22303c] bg-[#17212b] px-4 py-2.5">
-              <div className="mx-auto max-w-3xl">
-                {/* Quoted Selection Preview Chip */}
-                {quotedDraft && (
-                  <div className="mb-2 flex items-start gap-2 rounded-xl border-l-[3px] border-[#e28743] bg-[#e28743]/[0.12] px-3 py-2 text-xs">
-                    <Quote className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#e28743]" />
-                    <div className="min-w-0 flex-1">
-                      <div className="text-[11px] font-semibold text-[#e28743]">引用内容</div>
-                      <div className="line-clamp-2 whitespace-pre-wrap text-slate-200">
-                        {quotedDraft}
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => setQuotedDraft("")}
-                      className="rounded p-0.5 text-[#8ea1b5] hover:bg-white/[0.08] hover:text-white"
-                      title="取消引用"
-                    >
-                      <X className="h-3.5 w-3.5" />
-                    </button>
-                  </div>
-                )}
-
-                {attachedFiles.length > 0 && (
-                  <div className="mb-2 flex flex-wrap gap-1.5">
-                    {attachedFiles.map((f) => (
-                      <span
-                        key={f.id}
-                        className="inline-flex items-center gap-1.5 rounded-full border border-[#22303c] bg-[#0e1621] px-2.5 py-0.5 text-[11px] text-[#6ab2f2]"
-                      >
-                        <span>
-                          {f.filename} v{f.version}
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() => void handleRevoke(f.id)}
-                          className="text-slate-400 hover:text-rose-300"
-                          title="撤销该文件绑定"
-                        >
-                          <X className="h-3 w-3" />
-                        </button>
-                      </span>
-                    ))}
-                  </div>
-                )}
-
-                {attachOpen && (
-                  <form
-                    onSubmit={handleAttachSubmit}
-                    className="mb-2 flex items-center gap-2 rounded-xl border border-[#22303c] bg-[#0e1621] p-2"
-                  >
-                    <input
-                      ref={filePickerRef}
-                      type="file"
-                      multiple
-                      className="hidden"
-                      onChange={(e) => {
-                        const chosen = Array.from(e.target.files || []);
-                        e.target.value = "";
-                        if (chosen.length > 0) void handleUploadFiles(chosen);
-                      }}
-                    />
-                    <button
-                      type="button"
-                      disabled={attachSubmitting}
-                      onClick={() => filePickerRef.current?.click()}
-                      className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-[#22303c] bg-[#17212b] px-2.5 py-1 text-xs text-[#6ab2f2] transition hover:border-[#5288c1]/60"
-                    >
-                      <Upload className="h-3.5 w-3.5" />
-                      选本地文件
-                    </button>
-                    <input
-                      type="text"
-                      autoFocus
-                      value={attachPathInput}
-                      onChange={(e) => setAttachPathInput(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.key === "Escape") setAttachOpen(false);
-                      }}
-                      placeholder="或输入工作区内相对路径；也支持直接拖拽/Ctrl+V 贴图"
-                      className="flex-1 bg-transparent px-2 text-xs text-white placeholder-[#6c7f92] outline-none"
-                    />
-                    <button
-                      type="submit"
-                      disabled={attachSubmitting || !attachPathInput.trim()}
-                      className="rounded-lg bg-[#2b5278] px-3 py-1 text-xs font-medium text-white hover:bg-[#386996] disabled:opacity-40"
-                    >
-                      {attachSubmitting ? "处理中..." : "附加"}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setAttachOpen(false)}
-                      className="rounded-lg p-1 text-[#8ea1b5] hover:bg-white/[0.06] hover:text-white"
-                    >
-                      <X className="h-3.5 w-3.5" />
-                    </button>
-                  </form>
-                )}
-
-                <div className="flex items-end gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setAttachOpen((v) => !v)}
-                    className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-full transition ${
-                      attachOpen
-                        ? "bg-[#2b5278] text-white"
-                        : "text-[#8ea1b5] hover:bg-white/[0.06] hover:text-white"
-                    }`}
-                    title="附加文件或上传图片（支持拖拽 & Ctrl+V 贴图）"
-                  >
-                    <Paperclip className="h-5 w-5" />
-                  </button>
-
-                  <textarea
-                    ref={textareaRef}
-                    rows={1}
-                    value={input}
-                    onChange={(e) => setInput(e.target.value)}
-                    onPaste={handlePaste}
-                    onKeyDown={(e) => {
-                      if (
-                        e.key === "Enter" &&
-                        !e.shiftKey &&
-                        !e.nativeEvent.isComposing &&
-                        e.keyCode !== 229
-                      ) {
-                        e.preventDefault();
-                        void handleSend();
-                      }
-                    }}
-                    placeholder={
-                      activeBotBusy
-                        ? `${activeBot.name} 回复中，直接发消息可中途插话合并...`
-                        : `发消息给 ${activeBot.name}... (Enter 发送，Shift+Enter 换行，划选文字可引用)`
-                    }
-                    className="max-h-40 min-h-[40px] flex-1 resize-none rounded-2xl border border-[#22303c] bg-[#0e1621] px-4 py-2.5 text-[14px] leading-snug text-white placeholder-[#6c7f92] outline-none transition focus:border-[#5288c1]"
-                  />
-
-                  {activeBotBusy && (
-                    <button
-                      type="button"
-                      onClick={() => void handleAbort()}
-                      className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-rose-600/90 text-white transition hover:bg-rose-500"
-                      title="停止当前 Bot 回复"
-                    >
-                      <Square className="h-4 w-4 fill-current" />
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    onClick={() => void handleSend()}
-                    disabled={!input.trim()}
-                    className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-[#2b5278] text-white transition hover:bg-[#386996] disabled:opacity-40"
-                    title={activeBotBusy ? "中途插话发送（不中断当前回复）" : "发送"}
-                  >
-                    <Send className="h-4 w-4" />
-                  </button>
-                </div>
-              </div>
-            </footer>
+            <ChatComposer
+              botName={activeBot.name}
+              activeBotBusy={activeBotBusy}
+              input={input}
+              onInputChange={setInput}
+              quotedDraft={quotedDraft}
+              onClearQuote={() => setQuotedDraft("")}
+              attachedFiles={attachedFiles}
+              onRevokeFile={(id) => void handleRevoke(id)}
+              attachOpen={attachOpen}
+              onToggleAttachOpen={() => setAttachOpen((v) => !v)}
+              onCloseAttach={() => setAttachOpen(false)}
+              attachPathInput={attachPathInput}
+              onAttachPathChange={setAttachPathInput}
+              attachSubmitting={attachSubmitting}
+              onAttachSubmit={handleAttachSubmit}
+              onUploadFiles={(files) => void handleUploadFiles(files)}
+              onPaste={handlePaste}
+              onSend={() => void handleSend()}
+              onAbort={() => void handleAbort()}
+              textareaRef={textareaRef}
+              filePickerRef={filePickerRef}
+            />
           </>
         )}
       </div>
