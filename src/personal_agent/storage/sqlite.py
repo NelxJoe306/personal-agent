@@ -342,6 +342,17 @@ class SQLiteSessionStore:
                     ON sessions(updated_at DESC);
                     """
                 )
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS turn_telemetry (
+                        session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                        message_id TEXT NOT NULL,
+                        telemetry_json TEXT NOT NULL,
+                        created_at TEXT NOT NULL,
+                        PRIMARY KEY (session_id, message_id)
+                    );
+                    """
+                )
 
                 ver_row = conn.execute(
                     "SELECT value FROM schema_meta WHERE key = 'schema_version';"
@@ -859,21 +870,72 @@ class SQLiteSessionStore:
         return inserted
 
     def load_messages(self, session_id: str) -> list[Message]:
+        return [msg for _mid, msg in self.load_messages_with_ids(session_id)]
+
+    def load_messages_with_ids(self, session_id: str) -> list[tuple[str, Message]]:
         records = self.list_ledger_records(session_id, limit=100_000, offset=0)
         if not records:
             return []
         schema_ver: int | None = None
         items: list[dict[str, Any]] = []
+        ids: list[str] = []
         for rec in records:
             parsed = json.loads(rec.payload_json)
             if "message" in parsed:
                 schema_ver = parsed.get("schema_version", schema_ver)
                 items.append(parsed["message"])
+                ids.append(rec.id)
             elif "messages" in parsed:
                 schema_ver = parsed.get("schema_version", schema_ver)
-                items.extend(parsed["messages"])
+                for m in parsed["messages"]:
+                    items.append(m)
+                    ids.append(rec.id)
         envelope = {"schema_version": schema_ver, "messages": items}
-        return decode_messages(json.dumps(envelope, ensure_ascii=False))
+        decoded = decode_messages(json.dumps(envelope, ensure_ascii=False))
+        return list(zip(ids, decoded, strict=True))
+
+    def save_turn_telemetry(
+        self,
+        session_id: str,
+        message_id: str,
+        telemetry: dict[str, Any],
+    ) -> None:
+        if not session_id or not message_id:
+            return
+        now = _utc_now()
+        payload = json.dumps(telemetry, ensure_ascii=False)
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE;")
+            try:
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO turn_telemetry(session_id, message_id, telemetry_json, created_at)
+                    VALUES (?, ?, ?, ?);
+                    """,
+                    (session_id, message_id, payload, now),
+                )
+                conn.execute("COMMIT;")
+            except Exception:
+                conn.execute("ROLLBACK;")
+                raise
+
+    def list_turn_telemetry(self, session_id: str) -> dict[str, dict[str, Any]]:
+        if not session_id:
+            return {}
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT message_id, telemetry_json FROM turn_telemetry WHERE session_id = ?;",
+                (session_id,),
+            ).fetchall()
+            out: dict[str, dict[str, Any]] = {}
+            for r in rows:
+                try:
+                    parsed = json.loads(str(r["telemetry_json"]))
+                    if isinstance(parsed, dict):
+                        out[str(r["message_id"])] = parsed
+                except (TypeError, ValueError):
+                    continue
+            return out
 
     def list_ledger_records(
         self, session_id: str, *, limit: int = 100, offset: int = 0

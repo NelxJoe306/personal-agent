@@ -119,7 +119,14 @@ export async function deleteBot(conn: ConnectionInfo, botId: string): Promise<vo
 export async function activateBot(
   conn: ConnectionInfo,
   botId: string
-): Promise<{ bot: BotProfile; messages: StoredMessage[] }> {
+): Promise<{
+  bot: BotProfile;
+  messages: StoredMessage[];
+  context_window?: number;
+  busy?: boolean;
+  active_turn_id?: string;
+  live_status?: string;
+}> {
   return requestJson(conn, `/api/bots/${encodeURIComponent(botId)}/activate`, {
     method: "POST",
   });
@@ -284,8 +291,21 @@ export async function resolveApproval(
   });
 }
 
-export async function abortChat(conn: ConnectionInfo): Promise<void> {
-  await requestJson(conn, "/api/chat/abort", { method: "POST" });
+export async function sendChatMessage(
+  conn: ConnectionInfo,
+  payload: { bot_id: string; message: string }
+): Promise<{ status: "started" | "steered"; bot_id: string; turn_id: string }> {
+  return requestJson(conn, "/api/chat/send", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function abortChat(conn: ConnectionInfo, botId?: string): Promise<void> {
+  await requestJson(conn, "/api/chat/abort", {
+    method: "POST",
+    body: JSON.stringify(botId ? { bot_id: botId } : {}),
+  });
 }
 
 // --- Streaming Chat & Global Events ---

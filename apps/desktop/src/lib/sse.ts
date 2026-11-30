@@ -93,10 +93,14 @@ export function formatDuration(ms: number): string {
 }
 
 export function formatTelemetryLine(t: TurnTelemetry): string {
-  const parts: string[] = [
-    formatDuration(t.duration_ms),
-    `tokens ${formatCompactCount(t.estimated_tokens)}`,
-  ];
+  const parts: string[] = [formatDuration(t.duration_ms)];
+  if (typeof t.ttft_ms === "number" && t.ttft_ms > 0) {
+    parts.push(`首字 ${formatDuration(t.ttft_ms)}`);
+  }
+  if (typeof t.cache_hit_rate === "number" && Number.isFinite(t.cache_hit_rate) && t.cache_hit_rate >= 0) {
+    parts.push(`缓存 ${Math.round(t.cache_hit_rate)}%`);
+  }
+  parts.push(`tokens ${formatCompactCount(t.estimated_tokens)}`);
   const modelLabel = t.provider && t.model && !t.model.startsWith(`${t.provider}/`)
     ? `${t.provider}/${t.model}`
     : t.model || t.provider;

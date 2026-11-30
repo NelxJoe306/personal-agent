@@ -33,6 +33,8 @@ test("formatTelemetryLine matches compact single-line IM footer", () => {
   assert.equal(formatDuration(58_000), "58s");
   const line = formatTelemetryLine({
     duration_ms: 58_000,
+    ttft_ms: 820,
+    cache_hit_rate: 84.6,
     model_calls: 6,
     estimated_tokens: 318_000,
     context_window: 1_000_000,
@@ -41,7 +43,10 @@ test("formatTelemetryLine matches compact single-line IM footer", () => {
     model: "deepseek/deepseek-flash",
     thinking_level: "medium",
   });
-  assert.equal(line, "58s · tokens 318.0k · magpie/deepseek/deepseek-flash · 轮 6 · ctx 318.0k/1.0M · tools 7");
+  assert.equal(
+    line,
+    "58s · 首字 820ms · 缓存 85% · tokens 318.0k · magpie/deepseek/deepseek-flash · 轮 6 · ctx 318.0k/1.0M · tools 7"
+  );
 });
 
 test("isLoopbackHttpUrl allows only loopback http URLs", () => {

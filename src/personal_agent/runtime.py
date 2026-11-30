@@ -347,6 +347,7 @@ class AgentRuntime:
         self._preflight_task: asyncio.Task[str] | None = None
         self._preflight_aborted = False
         self._prompt_running = False
+        self.last_persisted_assistant_id: str = ""
         self._revocation_revision = self.store.revocation_revision()
         self._catalog_failed_at: dict[tuple[str, str, str], float] = {}
         self._thinking_level: ThinkingLevel = "off"
@@ -1314,7 +1315,12 @@ class AgentRuntime:
             )
         return self.session
 
-    async def resume_session(self, session_id: str) -> tuple[SessionRecord, list[Message]]:
+    async def resume_session(
+        self,
+        session_id: str,
+        *,
+        restore_model: bool = True,
+    ) -> tuple[SessionRecord, list[Message]]:
         record = self.store.get_session(session_id)
         if record is None:
             raise KeyError(f"未找到会话：{session_id}")
@@ -1333,9 +1339,12 @@ class AgentRuntime:
         self.harness.active_session_id = record.id
         self._tools = self._assemble_tools()
         has_restorable_model = bool(
-            record.model
-            or (record.profile_name and record.profile_name in self.config.profiles)
-            or record.provider == "injected"
+            restore_model
+            and (
+                record.model
+                or (record.profile_name and record.profile_name in self.config.profiles)
+                or record.provider == "injected"
+            )
         )
         if has_restorable_model:
             await self._close_agent_and_provider()
@@ -1390,10 +1399,20 @@ class AgentRuntime:
         if self._prompt_running:
             raise RuntimeError("当前已有请求正在运行。")
         self._prompt_running = True
+        self.last_persisted_assistant_id = ""
         try:
             return await self._prompt(text)
         finally:
             self._prompt_running = False
+
+    def steer(self, text: str) -> bool:
+        """Inject a mid-turn steering message into an actively running agent turn without aborting it."""
+        clean = text.strip()
+        if not clean or self._agent is None or not self._prompt_running:
+            return False
+        expanded_text, _expanded_kind = self.skills_ext.expand_user_input(clean)
+        self._agent.steer(expanded_text)
+        return True
 
     async def ensure_extensions_setup(self) -> None:
         if self._extensions_ready:
@@ -1540,6 +1559,10 @@ class AgentRuntime:
                 source_binding_ids=self.harness.source_binding_ids,
                 enqueue_memory_distill=allow_distill,
             )
+            for rec in reversed(persisted):
+                if rec.role == "assistant":
+                    self.last_persisted_assistant_id = rec.id
+                    break
             if persisted and allow_distill:
                 try:
                     self.background_queue.enqueue(
