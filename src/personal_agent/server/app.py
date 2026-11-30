@@ -1215,12 +1215,15 @@ def create_server_app(
         if chat_busy[0]:
             return _json_error(409, "Cannot delete a Bot while a chat turn is running.", code="busy")
         bot_id = request.path_params["bot_id"]
+        existing = await asyncio.to_thread(bot_store.get_bot, bot_id)
         try:
             await asyncio.to_thread(bot_store.delete_bot, bot_id)
         except KeyError as exc:
             return _json_error(404, str(exc), code="not_found")
         except ValueError as exc:
             return _json_error(400, str(exc), code="bad_request")
+        if existing is not None and existing.session_id == runtime.session.id:
+            runtime.set_active_bot_persona("", "")
         return JSONResponse({"deleted": bot_id})
 
     async def api_activate_bot(request: Request) -> JSONResponse:
@@ -1478,6 +1481,16 @@ def create_server_app(
                         for n in reversed(latest):
                             if n.id not in seen_ids:
                                 seen_ids.add(n.id)
+                                push_bot_id = ""
+                                try:
+                                    push_bot_id = await asyncio.to_thread(
+                                        bot_store.append_push_to_bot,
+                                        n.title,
+                                        n.body,
+                                        artifact_ids=n.artifact_ids,
+                                    )
+                                except Exception:
+                                    logger.debug("Notification tailer failed appending to push Bot", exc_info=True)
                                 event_hub.publish(
                                     "notification",
                                     {
@@ -1485,6 +1498,7 @@ def create_server_app(
                                         "event_id": n.event_id,
                                         "approval_id": n.approval_id,
                                         "session_id": n.session_id,
+                                        "bot_id": push_bot_id,
                                         "level": n.level.value,
                                         "title": n.title,
                                         "body": n.body,

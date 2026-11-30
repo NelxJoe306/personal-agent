@@ -892,6 +892,26 @@ class SQLiteSessionStore:
             ).fetchall()
             return [self._row_to_ledger(r) for r in rows]
 
+    def get_latest_message_preview(self, session_id: str) -> tuple[str, str] | None:
+        """Return (text_preview, created_at) of the most recent user/assistant message in a session."""
+        scope, params = self._workspace_filter()
+        with self._connect() as conn:
+            row = conn.execute(
+                f"""
+                SELECT text_preview, created_at
+                FROM ledger_messages
+                WHERE session_id = ?{scope}
+                  AND role IN ('assistant', 'user')
+                  AND TRIM(text_preview) != ''
+                ORDER BY seq DESC
+                LIMIT 1;
+                """,
+                (session_id, *params),
+            ).fetchone()
+            if row is None:
+                return None
+            return str(row["text_preview"] or ""), str(row["created_at"] or "")
+
     def get_messages_by_ids(self, message_ids: Sequence[str]) -> list[LedgerMessageRecord]:
         clean_ids = [mid.strip() for mid in message_ids if mid and mid.strip()]
         if not clean_ids:

@@ -98,9 +98,26 @@ async def test_bots_crud_avatar_home_and_model_profiles(
         assert reset.status_code == 200
         assert reset.json()["bot"]["session_id"] != old_sid
 
-        # Delete custom bot
+        # Delete currently active custom bot clears active_bot_persona
         deleted = await client.delete(f"/api/bots/{bot_id}", headers=auth)
         assert deleted.status_code == 200
+        assert rt.active_bot_name == ""
+        assert rt.active_bot_persona == ""
+
+        # Reject malformed avatar_artifact_id on profile & bot update
+        bad_prof_art = await client.patch(
+            "/api/profile",
+            headers=auth,
+            json={"avatar_artifact_id": "../evil-path"},
+        )
+        assert bad_prof_art.status_code == 400
+        chief_id = bots_data["bots"][0]["id"]
+        bad_bot_art = await client.patch(
+            f"/api/bots/{chief_id}",
+            headers=auth,
+            json={"avatar_artifact_id": "not-an-artifact"},
+        )
+        assert bad_bot_art.status_code == 400
 
         # 3. User profile rename + avatar upload (rejects fake image, accepts real PNG and serves via /api/artifacts)
         prof_upd = await client.patch("/api/profile", headers=auth, json={"name": "Nelx"})
