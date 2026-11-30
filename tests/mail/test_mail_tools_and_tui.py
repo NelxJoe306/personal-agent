@@ -524,3 +524,45 @@ async def test_tui_collapsible_approval_detail_preview_and_send(
         assert result_json["status"] == "sent"
         assert len(sent_log) == 1
         assert detail.has_class("visible") is False
+
+
+@pytest.mark.asyncio
+async def test_search_emails_and_list_threads_auto_sync_fresh_imap_mail(
+    make_runtime: Any,
+    fake_imap_cls: Any,
+    make_mail_account: Any,
+    make_raw_eml: Any,
+) -> None:
+    account = make_mail_account(account_id="live_box")
+    mailbox = {
+        101: make_raw_eml(
+            message_id="<fresh-101@example.com>",
+            from_addr="Alice <alice@example.com>",
+            to_addr="bot@mybox.example",
+            subject="Urgent Live Ping",
+            body_text="Just sent you this brand new email!",
+            date_header="Mon, 30 Nov 2026 09:30:00 +0000",
+        )
+    }
+    adapter = ImapSmtpMailAdapter(
+        account,
+        imap_factory=lambda _acc: fake_imap_cls(mailbox, uid_validity=777),
+    )
+    rt = make_runtime(
+        mail_config=MailConfig(accounts=(account,)),
+        mail_adapters={"live_box": adapter},
+    )
+    tools = {t.name: t for t in rt._tools}
+
+    # Without calling `/mail sync`, search_emails() automatically pulls fresh mail from IMAP
+    out = await tools["search_emails"].execute({"query": "Urgent"}, None)
+    assert "Urgent Live Ping" in out
+    assert "brand new email" in out or "alice@example.com" in out
+
+    # Empty query also returns latest synced messages
+    latest = await tools["search_emails"].execute({"query": ""}, None)
+    assert "Urgent Live Ping" in latest
+
+    # list_threads() returns the synced thread as well
+    threads_out = await tools["list_threads"].execute({}, None)
+    assert "urgent live ping" in threads_out.lower()

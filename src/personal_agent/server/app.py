@@ -4,6 +4,7 @@ import asyncio
 import base64
 import binascii
 import json
+import logging
 import re
 import socket
 import time
@@ -21,7 +22,17 @@ from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 
 from ..config import THINKING_LEVELS, validate_thinking_level
+from ..daemon import (
+    DaemonAlreadyRunningError,
+    DeliveryResult,
+    NotificationRecord,
+    PersistentRouterSessionHandler,
+    PersonalAgentDaemon,
+    build_notifiers_from_config,
+    load_daemon_config,
+)
 from ..daemon.router import EventRouter
+from ..mail import MailEventIngestor
 from ..orchestrator.models import SubagentEvent
 from ..permissions import PERMISSION_MODES, is_sensitive_workspace_path, redact_audit_text
 from ..runtime import AgentRuntime
@@ -166,6 +177,35 @@ class _GlobalEventHub:
                 pass
 
 
+logger = logging.getLogger(__name__)
+
+
+class _ServerEventHubNotifier:
+    """Notifier plugin that broadcasts routed daemon notifications directly to /api/events SSE clients."""
+
+    name = "desktop_sse"
+
+    def __init__(self, hub: _GlobalEventHub) -> None:
+        self._hub = hub
+
+    async def send(self, notification: NotificationRecord) -> DeliveryResult:
+        self._hub.publish(
+            "notification",
+            {
+                "id": notification.id,
+                "event_id": notification.event_id,
+                "approval_id": notification.approval_id,
+                "session_id": notification.session_id,
+                "level": notification.level.value,
+                "title": notification.title,
+                "body": notification.body,
+                "artifact_ids": list(notification.artifact_ids),
+                "created_at": notification.created_at,
+            },
+        )
+        return DeliveryResult(channel=self.name, ok=True, detail="broadcast to desktop SSE")
+
+
 @dataclass(slots=True)
 class ServerConfig:
     host: str = "127.0.0.1"
@@ -176,6 +216,7 @@ class ServerConfig:
     webhook_sources: dict[str, WebhookSourceConfig] = field(default_factory=dict)
     webhooks_db_path: Path | None = None
     event_router: EventRouter | None = None
+    embedded_daemon: bool = False
     clock: Callable[[], float] = time.time
 
 
@@ -997,11 +1038,108 @@ def create_server_app(
 
     @asynccontextmanager
     async def _lifespan(_app: Starlette) -> AsyncIterator[None]:
+        daemon_stop: asyncio.Event | None = None
+        daemon_task: asyncio.Task[None] | None = None
+
+        if cfg.embedded_daemon:
+            daemon_stop = asyncio.Event()
+
+            async def _tail_notifications(stop_ev: asyncio.Event) -> None:
+                seen_ids = {n.id for n in runtime.daemon_store.list_notifications(limit=100)}
+                while not stop_ev.is_set():
+                    try:
+                        await asyncio.wait_for(stop_ev.wait(), timeout=2.0)
+                        break
+                    except TimeoutError:
+                        pass
+                    try:
+                        latest = await asyncio.to_thread(runtime.daemon_store.list_notifications, limit=30)
+                        for n in reversed(latest):
+                            if n.id not in seen_ids:
+                                seen_ids.add(n.id)
+                                event_hub.publish(
+                                    "notification",
+                                    {
+                                        "id": n.id,
+                                        "event_id": n.event_id,
+                                        "approval_id": n.approval_id,
+                                        "session_id": n.session_id,
+                                        "level": n.level.value,
+                                        "title": n.title,
+                                        "body": n.body,
+                                        "artifact_ids": list(n.artifact_ids),
+                                        "created_at": n.created_at,
+                                    },
+                                )
+                    except Exception:
+                        logger.debug("Notification tailer poll error", exc_info=True)
+
+            async def _run_embedded_daemon(stop_ev: asyncio.Event) -> None:
+                try:
+                    daemon_cfg = load_daemon_config(runtime.paths.daemon_config_path)
+                    adapters = runtime.get_mail_adapters()
+                    mail_ingestors = [
+                        MailEventIngestor(ad, runtime.mail_store)
+                        for ad in adapters.values()
+                        if ad.account.adapter == "imap_smtp"
+                    ]
+                    router_handler = PersistentRouterSessionHandler(
+                        daemon_store=runtime.daemon_store,
+                        session_title=daemon_cfg.router_session_title,
+                        runtime_factory=lambda sid: AgentRuntime(
+                            cwd=runtime.cwd,
+                            paths=runtime.paths,
+                            session_id=sid,
+                            allow_shell=False,
+                            permission_mode="default",
+                            tool_role="router",
+                            auto_start_orchestrator=False,
+                            mail_store=runtime.mail_store,
+                            mail_config=runtime.mail_config,
+                            mail_adapters=adapters,
+                        ),
+                    )
+                    base_notifiers = build_notifiers_from_config(
+                        desktop_toast=False,
+                        webhooks=daemon_cfg.webhooks,
+                    )
+                    daemon_runner = PersonalAgentDaemon(
+                        paths=runtime.paths,
+                        config=daemon_cfg,
+                        store=runtime.daemon_store,
+                        router_handler=router_handler,
+                        ingestors=mail_ingestors,
+                        notifiers=[*base_notifiers, _ServerEventHubNotifier(event_hub)],
+                    )
+                    await daemon_runner.run_forever(stop_ev)
+                except DaemonAlreadyRunningError:
+                    logger.info(
+                        "Standalone personal-agent --daemon already holds lock; relaying notifications to desktop SSE."
+                    )
+                    await _tail_notifications(stop_ev)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.warning("Embedded daemon exited unexpectedly", exc_info=True)
+
+            daemon_task = asyncio.create_task(_run_embedded_daemon(daemon_stop), name="server:embedded-daemon")
+
         if on_startup is not None:
             on_startup()
         try:
             yield
         finally:
+            if daemon_stop is not None:
+                daemon_stop.set()
+            if daemon_task is not None:
+                if not daemon_task.done():
+                    try:
+                        await asyncio.wait_for(asyncio.shield(daemon_task), timeout=3.0)
+                    except TimeoutError:
+                        daemon_task.cancel()
+                        await asyncio.gather(daemon_task, return_exceptions=True)
+                    except Exception:
+                        pass
             broker.deny_all()
             if close_runtime_on_shutdown:
                 await runtime.aclose()

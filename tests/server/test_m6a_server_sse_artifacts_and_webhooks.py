@@ -625,3 +625,87 @@ async def test_share_image_tool_registers_screenshot_and_file_upload_supports_re
         assert rev.status_code == 200
         assert (await client.get(f"/api/artifacts/{up_art}", headers=auth)).status_code == 410
 
+
+@pytest.mark.asyncio
+async def test_server_embedded_daemon_ingests_imap_mail_and_pushes_sse_notification(
+    tmp_path: Path,
+    agent_paths: AgentPaths,
+    make_runtime: Any,
+) -> None:
+    from email.message import EmailMessage
+    from personal_agent.mail.adapters import build_email_received_event
+    from personal_agent.mail.models import RawInboundMessage
+
+    acc = MailAccountConfig(
+        id="srv_idle_mail",
+        adapter="imap_smtp",
+        email_address="bot@mybox.example",
+        imap_host="imap.example.com",
+        smtp_host="smtp.example.com",
+        password="secret",
+        idle_enabled=False,
+        poll_interval_seconds=1.0,
+        requires_router_llm=False,
+    )
+    eml = EmailMessage()
+    eml["Message-ID"] = "<auto-1@example.com>"
+    eml["From"] = "Boss <boss@example.com>"
+    eml["To"] = "bot@mybox.example"
+    eml["Subject"] = "Auto Push Test"
+    eml["Date"] = "Mon, 30 Nov 2026 09:40:00 +0000"
+    eml.set_content("Please notify desktop immediately!")
+    raw_bytes = eml.as_bytes()
+
+    class _FakeMailAdapter:
+        def __init__(self, account: MailAccountConfig) -> None:
+            self.account = account
+            self.account_id = account.id
+
+        async def sync_and_enqueue(self, store: Any, enqueue: Any = None) -> list[Any]:
+            rec, created = store.ingest_raw_email(
+                RawInboundMessage(
+                    account_id=self.account.id,
+                    provider_msg_id="<auto-1@example.com>",
+                    raw_eml=raw_bytes,
+                    provider_uid=1,
+                    uid_validity=901,
+                    folder="INBOX",
+                )
+            )
+            if enqueue is not None:
+                enqueue(build_email_received_event(rec, requires_router_llm=False))
+            return [rec] if created else []
+
+        async def watch_and_enqueue(self, stop_event: asyncio.Event, store: Any, enqueue: Any) -> None:
+            await self.sync_and_enqueue(store, enqueue)
+            await stop_event.wait()
+
+    adapter = _FakeMailAdapter(acc)
+    rt = make_runtime(
+        cwd=tmp_path,
+        paths=agent_paths,
+        mail_config=MailConfig(accounts=(acc,)),
+        mail_adapters={"srv_idle_mail": adapter},
+    )
+    app = create_server_app(
+        rt,
+        config=ServerConfig(token="daemon-tok", embedded_daemon=True),
+    )
+
+    received: list[tuple[str, dict[str, Any]]] = []
+    q = app.state.event_hub.subscribe()
+    try:
+        async with app.router.lifespan_context(app):
+            # Embedded daemon ingests IMAP mail -> routes via EventRouter -> pushes notification to SSE hub
+            ev_name, payload = await asyncio.wait_for(q.get(), timeout=5.0)
+            received.append((ev_name, payload))
+    finally:
+        app.state.event_hub.unsubscribe(q)
+
+    assert len(received) == 1
+    assert received[0][0] == "notification"
+    assert "Auto Push Test" in received[0][1]["title"]
+    # Also persisted into mail.db and daemon.db notifications inbox
+    assert len(rt.mail_store.search_messages("Auto Push")) == 1
+    assert any("Auto Push Test" in n.title for n in rt.daemon_store.list_notifications(limit=10))
+
