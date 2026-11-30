@@ -11,3 +11,9 @@ build/
 /skills/
 /prompts/
 /mcp/
+apps/desktop/node_modules/
+apps/desktop/.next/
+apps/desktop/out/
+apps/desktop/dist/
+apps/desktop/next-env.d.ts
+apps/desktop/tsconfig.tsbuildinfo

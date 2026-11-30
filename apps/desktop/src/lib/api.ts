@@ -1,0 +1,259 @@
+import { SseFrame, SseParser } from "./sse";
+import type {
+  AttachedFile,
+  ConnectionInfo,
+  InboxNotification,
+  ModelsResponse,
+  ServerStatus,
+  SessionSummary,
+  StoredMessage,
+} from "./types";
+
+export class ApiError extends Error {
+  status: number;
+  code: string;
+
+  constructor(status: number, code: string, message: string) {
+    super(message);
+    this.status = status;
+    this.code = code;
+  }
+}
+
+function authHeaders(conn: ConnectionInfo, extra?: Record<string, string>): HeadersInit {
+  return {
+    Authorization: `Bearer ${conn.token}`,
+    ...(extra || {}),
+  };
+}
+
+function baseUrl(conn: ConnectionInfo): string {
+  return conn.url.replace(/\/+$/, "");
+}
+
+async function requestJson<T>(
+  conn: ConnectionInfo,
+  path: string,
+  init: RequestInit = {}
+): Promise<T> {
+  const headers: Record<string, string> = {
+    Authorization: `Bearer ${conn.token}`,
+  };
+  if (init.body !== undefined) {
+    headers["Content-Type"] = "application/json";
+  }
+  const resp = await fetch(`${baseUrl(conn)}${path}`, {
+    ...init,
+    headers: { ...headers, ...(init.headers as Record<string, string> | undefined) },
+  });
+  const text = await resp.text();
+  let parsed: Record<string, unknown> = {};
+  if (text.trim()) {
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      parsed = { raw: text };
+    }
+  }
+  if (!resp.ok) {
+    const errObj = parsed.error as { code?: string; message?: string } | undefined;
+    throw new ApiError(
+      resp.status,
+      errObj?.code || "http_error",
+      errObj?.message || `HTTP ${resp.status}`
+    );
+  }
+  return parsed as T;
+}
+
+export async function fetchStatus(conn: ConnectionInfo): Promise<ServerStatus> {
+  return requestJson<ServerStatus>(conn, "/api/status");
+}
+
+export async function listSessions(
+  conn: ConnectionInfo,
+  limit = 40
+): Promise<{ active_session_id: string; sessions: SessionSummary[] }> {
+  return requestJson(conn, `/api/sessions?limit=${limit}&include_empty=true`);
+}
+
+export async function createSession(conn: ConnectionInfo, title = ""): Promise<{ id: string; title: string }> {
+  return requestJson(conn, "/api/sessions", {
+    method: "POST",
+    body: JSON.stringify({ title }),
+  });
+}
+
+export async function getSessionMessages(
+  conn: ConnectionInfo,
+  sessionId: string,
+  offset = 0,
+  limit = 200
+): Promise<{ session_id: string; total: number; messages: StoredMessage[] }> {
+  return requestJson(conn, `/api/sessions/${encodeURIComponent(sessionId)}/messages?offset=${offset}&limit=${limit}`);
+}
+
+export async function resumeSession(conn: ConnectionInfo, sessionId: string): Promise<void> {
+  await requestJson(conn, `/api/sessions/${encodeURIComponent(sessionId)}/resume`, { method: "POST" });
+}
+
+export async function listModels(conn: ConnectionInfo): Promise<ModelsResponse> {
+  return requestJson<ModelsResponse>(conn, "/api/models");
+}
+
+export async function selectModel(
+  conn: ConnectionInfo,
+  payload: { profile?: string; model?: string; thinking_level?: string }
+): Promise<void> {
+  await requestJson(conn, "/api/models/select", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function setPermissionMode(
+  conn: ConnectionInfo,
+  mode: "default" | "strict" | "plan" | "turbo"
+): Promise<{ permission_mode: ServerStatus["permission_mode"] }> {
+  return requestJson(conn, "/api/mode", {
+    method: "POST",
+    body: JSON.stringify({ mode, persist: true }),
+  });
+}
+
+export async function listFiles(conn: ConnectionInfo): Promise<{ files: AttachedFile[] }> {
+  return requestJson(conn, "/api/files?active_only=true");
+}
+
+export async function attachFile(conn: ConnectionInfo, relPath: string): Promise<AttachedFile> {
+  return requestJson(conn, "/api/files/attach", {
+    method: "POST",
+    body: JSON.stringify({ path: relPath }),
+  });
+}
+
+export async function revokeFile(conn: ConnectionInfo, bindingId: string): Promise<void> {
+  await requestJson(conn, `/api/files/${encodeURIComponent(bindingId)}/revoke`, { method: "POST" });
+}
+
+export async function fetchArtifactBlob(
+  conn: ConnectionInfo,
+  artifactId: string
+): Promise<{ blob: Blob; contentType: string }> {
+  const resp = await fetch(`${baseUrl(conn)}/api/artifacts/${encodeURIComponent(artifactId)}`, {
+    headers: authHeaders(conn),
+  });
+  if (!resp.ok) {
+    throw new ApiError(resp.status, "artifact_error", `HTTP ${resp.status}`);
+  }
+  const contentType = resp.headers.get("content-type") || "application/octet-stream";
+  const blob = await resp.blob();
+  return { blob, contentType };
+}
+
+export async function listInbox(conn: ConnectionInfo, limit = 30): Promise<{ notifications: InboxNotification[] }> {
+  return requestJson(conn, `/api/inbox?limit=${limit}`);
+}
+
+export async function markInboxRead(conn: ConnectionInfo, notificationId?: string): Promise<void> {
+  await requestJson(conn, "/api/inbox/read", {
+    method: "POST",
+    body: JSON.stringify(notificationId ? { notification_id: notificationId } : {}),
+  });
+}
+
+export async function resolveApproval(
+  conn: ConnectionInfo,
+  approvalId: string,
+  decision: "allow_once" | "allow_session" | "deny"
+): Promise<{ approval_id: string; decision: "allow_once" | "allow_session" | "deny" }> {
+  return requestJson(conn, `/api/approvals/${encodeURIComponent(approvalId)}`, {
+    method: "POST",
+    body: JSON.stringify({ decision }),
+  });
+}
+
+export async function abortChat(conn: ConnectionInfo): Promise<void> {
+  await requestJson(conn, "/api/chat/abort", { method: "POST" });
+}
+
+export async function streamChat(
+  conn: ConnectionInfo,
+  payload: { message: string; session_id?: string },
+  onFrame: (frame: SseFrame) => void,
+  signal?: AbortSignal
+): Promise<void> {
+  const resp = await fetch(`${baseUrl(conn)}/api/chat/stream`, {
+    method: "POST",
+    headers: authHeaders(conn, { "Content-Type": "application/json" }),
+    body: JSON.stringify(payload),
+    signal,
+  });
+  if (!resp.ok) {
+    const txt = await resp.text();
+    let msg = `HTTP ${resp.status}`;
+    try {
+      const parsed = JSON.parse(txt);
+      msg = parsed?.error?.message || msg;
+    } catch {
+      // ignore
+    }
+    throw new ApiError(resp.status, "stream_error", msg);
+  }
+  const reader = resp.body?.getReader();
+  if (!reader) {
+    throw new Error("Response stream unavailable.");
+  }
+  const decoder = new TextDecoder("utf-8");
+  const parser = new SseParser();
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      const chunk = decoder.decode(value, { stream: true });
+      for (const frame of parser.feed(chunk)) {
+        onFrame(frame);
+      }
+    }
+    const tail = decoder.decode();
+    if (tail) {
+      for (const frame of parser.feed(tail)) {
+        onFrame(frame);
+      }
+    }
+    for (const frame of parser.flush()) {
+      onFrame(frame);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+export async function subscribeGlobalEvents(
+  conn: ConnectionInfo,
+  onFrame: (frame: SseFrame) => void,
+  signal: AbortSignal
+): Promise<void> {
+  const resp = await fetch(`${baseUrl(conn)}/api/events`, {
+    headers: authHeaders(conn),
+    signal,
+  });
+  if (!resp.ok || !resp.body) return;
+  const reader = resp.body.getReader();
+  const decoder = new TextDecoder("utf-8");
+  const parser = new SseParser();
+  try {
+    while (!signal.aborted) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      const chunk = decoder.decode(value, { stream: true });
+      for (const frame of parser.feed(chunk)) {
+        onFrame(frame);
+      }
+    }
+  } catch {
+    // Expected on abort/disconnect
+  } finally {
+    reader.releaseLock();
+  }
+}
