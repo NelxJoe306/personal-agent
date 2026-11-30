@@ -538,7 +538,6 @@ async def test_dedicated_ses_router_reuse_m4_needs_human_and_router_commands(
     outcome = await worker.run_once()
     assert outcome is not None and outcome.task_status == TaskStatus.NEEDS_HUMAN
 
-    daemon.register_approval_executor(TaskResumeApprovalExecutor(orch_store))
     assert await daemon.run_once() >= 1
 
     rt_ui = make_runtime(cwd=repo, orchestrator_store=orch_store)

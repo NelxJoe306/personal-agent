@@ -12,11 +12,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
-PermissionMode = Literal["default", "strict", "plan"]
+PermissionMode = Literal["default", "strict", "plan", "turbo"]
 PermissionDecision = Literal["allow", "ask", "deny"]
 ApprovalOutcome = Literal["allow_once", "allow_session", "deny"]
 
-PERMISSION_MODES: tuple[PermissionMode, ...] = ("default", "strict", "plan")
+PERMISSION_MODES: tuple[PermissionMode, ...] = ("default", "strict", "plan", "turbo")
 
 # Configurable deny defaults (evaluated per sub-command segment for bash).
 DEFAULT_DENY_RULES: tuple[str, ...] = (
@@ -331,16 +331,64 @@ def _requires_git_content_approval(command: str) -> bool:
     )
 
 
+_PRIVILEGE_ESCALATION_COMMANDS = frozenset({
+    "sudo",
+    "doas",
+    "runas",
+    "su",
+    "pkexec",
+    "gsudo",
+    "visudo",
+    "passwd",
+    "bcdedit",
+})
+_HARD_DENY_POWERSHELL_RUNAS_RE = re.compile(
+    r"\b(?:start-process|saps|start)\b[^\n]*-verb[:\s]+['\"]?runas['\"]?",
+    re.IGNORECASE,
+)
+
+
+def _is_win_privilege_subcommand(cmd_head: str, args: list[str]) -> bool:
+    lower_args = [a.lower() for a in args]
+    if not lower_args:
+        return False
+    sub = lower_args[0]
+    if cmd_head in {"net", "net1"}:
+        if sub == "user":
+            return True
+        if sub == "localgroup" and len(lower_args) >= 2 and lower_args[1] == "administrators":
+            return True
+    if cmd_head == "reg" and sub in {"add", "delete", "import", "restore", "save"}:
+        return any(
+            arg in {"hklm", "hkey_local_machine"}
+            or arg.startswith(("hklm\\", "hkey_local_machine\\", "hklm/", "hkey_local_machine/"))
+            for arg in lower_args[1:]
+        )
+    if cmd_head == "sc" and sub in {"create", "config", "delete", "sdset"}:
+        return True
+    return False
+
+
 def _is_hard_denied_shell(command: str) -> str | None:
     if _HARD_DENY_SEGMENT_PATTERNS[-1].search(command):
         return "fork bomb pattern"
+    if _HARD_DENY_POWERSHELL_RUNAS_RE.search(command):
+        return "privilege escalation denied (RunAs)"
     if _HARD_DENY_SENSITIVE_SHELL_RE.search(command):
         return "hard-denied sensitive credential or agent state path"
     sys_prefix = str(Path(sys.prefix).resolve()).replace("\\", "/").lower()
     if sys_prefix and len(sys_prefix) > 6 and sys_prefix in command.replace("\\", "/").lower():
         return "hard-denied agent runtime environment path (sys.prefix)"
     for tokens in _shell_commands(command):
-        if _command_name(tokens[0]) in {"sudo", "doas", "runas", "su"}:
+        cmd_head = _command_name(tokens[0])
+        if cmd_head in _PRIVILEGE_ESCALATION_COMMANDS:
+            return "privilege escalation denied"
+        if cmd_head == "chmod" and any(
+            re.search(r"(?:^|[ugoa])\+[^,\s]*s", arg) or re.fullmatch(r"[2467][0-7]{3}", arg)
+            for arg in tokens[1:]
+        ):
+            return "privilege escalation denied (setuid/setgid chmod)"
+        if _is_win_privilege_subcommand(cmd_head, tokens[1:]):
             return "privilege escalation denied"
         if any(_has_sensitive_shell_path(arg) for arg in tokens[1:]):
             return "hard-denied sensitive credential or agent state path"
@@ -495,6 +543,11 @@ def _extract_subject(tool_name: str, args: dict[str, Any]) -> str:
         aid = str(args.get("account_id", "")).strip()
         email_addr = str(args.get("email_address", "")).strip()
         return f"{act} {aid or email_addr}".strip()
+    if name == "manage_browser":
+        act = str(args.get("action", "")).strip()
+        adapter = str(args.get("adapter", "")).strip()
+        target_path = str(args.get("path", "")).strip()
+        return " ".join(part for part in (act, adapter, target_path) if part).strip()
     return json.dumps(args, ensure_ascii=False, sort_keys=True)
 
 
@@ -544,8 +597,15 @@ def _session_allow_key(tool_name: str, subject: str) -> str:
     if name == "web_fetch":
         host = _extract_url_host(subject)
         return f"web_fetch:domain:{host}" if host else ""
-    if name in {"dispatch_coding_task", "resume_task", "send_email", "reply_email", "manage_mail_account"}:
-        # Never bulk-allow background worker dispatches, outbound emails, or mailbox config mutations across a session.
+    if name in {
+        "dispatch_coding_task",
+        "resume_task",
+        "send_email",
+        "reply_email",
+        "manage_mail_account",
+        "manage_browser",
+    }:
+        # Never bulk-allow background worker dispatches, outbound emails, mailbox or browser config mutations across a session.
         return ""
     return f"{name}:*"
 
@@ -582,15 +642,18 @@ class PermissionGate:
             "orchestrator-write",
             "mail-send",
             "mail-config",
+            "browser-config",
         }:
             return "deny", "denied in plan mode (read-only)"
-        # Mandatory per-action interactive confirmation for outbound email & mailbox mutations:
-        # evaluated BEFORE session_allows and rules.allow so no allow rule can ever bypass [Y]/[N].
-        if tier in {"mail-send", "mail-config"}:
+        # Mandatory per-action interactive confirmation for outbound email, mailbox & browser mutations:
+        # evaluated BEFORE turbo mode, session_allows, and rules.allow so nothing can bypass [Y]/[N].
+        if tier in {"mail-send", "mail-config", "browser-config"}:
             return "ask", f"explicit confirmation required ({tier})"
         for rule in self.rules.ask:
             if _match_rule(rule, tool_name, subject, per_segment=True):
                 return "ask", f"ask rule: {rule}"
+        if self.mode == "turbo":
+            return "allow", f"turbo mode ({tier})"
         if canonical_tool == "bash" and _requires_git_content_approval(subject):
             return "ask", "ask rule: Git content can include sensitive files"
         sess_key = _session_allow_key(tool_name, subject)

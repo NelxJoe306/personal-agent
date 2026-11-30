@@ -64,5 +64,11 @@ async def make_runtime(tmp_path: Path, agent_paths: AgentPaths) -> AsyncIterator
     try:
         yield _factory
     finally:
+        errors: list[Exception] = []
         for rt in reversed(created):
-            await rt.aclose()
+            try:
+                await rt.aclose()
+            except Exception as exc:
+                errors.append(exc)
+        if errors:
+            raise errors[0]

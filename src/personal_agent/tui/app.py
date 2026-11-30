@@ -513,26 +513,39 @@ class PersonalAgentApp(App[None]):
         except Exception:
             pass
         badge_suffix = f"  [#526070]|[/]  {' · '.join(badge_parts)}" if badge_parts else ""
+        mode_str = self.runtime.permissions.mode
+        mode_tag = (
+            "[bold #f59e0b]mode:TURBO[/]"
+            if mode_str == "turbo"
+            else f"[#667085]mode:{escape_markup(mode_str)}[/]"
+        )
         status_left.update(
             f"[{dot_color}]●[/] [#aab4c2]{escape_markup(state)}[/]  [#526070]|[/]  "
             f"[#9cffb1]{safe_label}[/]  [#526070]|[/]  "
-            f"[#667085]mode:{escape_markup(self.runtime.permissions.mode)} · {escape_markup(self.runtime.session.id)}[/]"
+            f"{mode_tag} [#667085]· {escape_markup(self.runtime.session.id)}[/]"
             f"{badge_suffix}"
         )
 
     def _transcript(self) -> VerticalScroll:
         return self.query_one("#transcript", VerticalScroll)
 
-    def _scroll_bottom(self) -> None:
-        self._transcript().scroll_end(animate=False)
+    def _is_transcript_near_bottom(self, *, tolerance: float = 2.0) -> bool:
+        transcript = self._transcript()
+        return (transcript.max_scroll_y - transcript.scroll_y) <= tolerance
+
+    def _scroll_bottom(self, *, force: bool = False) -> None:
+        if force or self._is_transcript_near_bottom():
+            self._transcript().scroll_end(animate=False)
 
     def _append_system(self, text: str, *, classes: str = "msg-system", markup: bool = True) -> None:
+        pinned = self._is_transcript_near_bottom()
         self._transcript().mount(Static(text, classes=classes, markup=markup))
-        self._scroll_bottom()
+        if pinned:
+            self._scroll_bottom(force=True)
 
     def _append_user(self, text: str) -> None:
         self._transcript().mount(Static(Text(text), classes="msg-user"))
-        self._scroll_bottom()
+        self._scroll_bottom(force=True)
 
     def _ensure_stream_widget(self) -> Static:
         if self._active_stream_widget is None:
@@ -556,11 +569,13 @@ class PersonalAgentApp(App[None]):
                 collapsed=True,
                 classes="activity-group",
             )
+            pinned = self._is_transcript_near_bottom()
             self._transcript().mount(group)
             self._active_activity_group = group
             self._active_activity_steps = steps
             self._last_activity_group = group
-            self._scroll_bottom()
+            if pinned:
+                self._scroll_bottom(force=True)
         elif self._active_activity_started_at is None:
             # Resuming a paused standalone background-subagent group without counting idle time.
             self._active_activity_started_at = time.monotonic()
@@ -654,8 +669,10 @@ class PersonalAgentApp(App[None]):
         if widget is not None:
             widget.remove()
         if text.strip():
+            pinned = self._is_transcript_near_bottom()
             self._transcript().mount(Markdown(text, classes="msg-assistant"))
-            self._scroll_bottom()
+            if pinned:
+                self._scroll_bottom(force=True)
 
     def _start_activity(self, phase: str) -> None:
         self._activity_phase = phase
@@ -699,13 +716,17 @@ class PersonalAgentApp(App[None]):
         if self._busy:
             self._render_activity_bar()
         if self._thinking_dirty and self._active_thinking_body is not None:
+            pinned = self._is_transcript_near_bottom()
             self._active_thinking_body.update(Text(self._thinking_buffer))
             self._thinking_dirty = False
-            self._scroll_bottom()
+            if pinned:
+                self._scroll_bottom(force=True)
         if self._stream_dirty and self._active_stream_widget is not None:
+            pinned = self._is_transcript_near_bottom()
             self._active_stream_widget.update(Text(self._stream_buffer))
             self._stream_dirty = False
-            self._scroll_bottom()
+            if pinned:
+                self._scroll_bottom(force=True)
 
     def action_toggle_thinking(self) -> None:
         group = self._active_activity_group or self._last_activity_group
@@ -750,12 +771,14 @@ class PersonalAgentApp(App[None]):
             collapsed=True,
             classes="subagent-card",
         )
+        pinned = self._is_transcript_near_bottom()
         _group, steps = self._ensure_activity_group()
         steps.add_step(card)
         self._active_activity_subagents += 1
         self._active_activity_current = f"Subagent #{event.subagent_index}..."
         self._update_activity_group_title()
-        self._scroll_bottom()
+        if pinned:
+            self._scroll_bottom(force=True)
         state = _SubagentCardState(
             index=event.subagent_index,
             task_id=event.task_id,
@@ -1013,7 +1036,7 @@ class PersonalAgentApp(App[None]):
                 pending_tools += 1
                 self._last_tool_card = card
         _flush_pending_group()
-        self._scroll_bottom()
+        self._scroll_bottom(force=True)
 
     def _suggest_slash_items(self, raw: str, *, limit: int = 8) -> list[tuple[str, str, str]]:
         """Return (insert_prefix, usage_label, description) combining built-in commands, /skill:<name>, and prompts."""
@@ -1149,13 +1172,15 @@ class PersonalAgentApp(App[None]):
             safe_arg = escape_markup(short_arg)
             title = f"{safe_name}({safe_arg}) · running..." if safe_arg else f"{safe_name} · running..."
             card = Collapsible(body, title=title, collapsed=True, classes="tool-card")
+            pinned = self._is_transcript_near_bottom()
             steps.add_step(card)
             self._tool_cards[call_id] = (card, body, name, short_arg, time.monotonic())
             self._last_tool_card = card
             self._active_activity_tools += 1
             self._active_activity_current = f"{safe_name}({safe_arg})..." if safe_arg else f"{safe_name}..."
             self._update_activity_group_title()
-            self._scroll_bottom()
+            if pinned:
+                self._scroll_bottom(force=True)
             self._activity_phase = f"Running {name}"
             self._refresh_chrome(f"tool: {name}")
         elif event.type == "tool_execution_end":
@@ -1299,8 +1324,10 @@ class PersonalAgentApp(App[None]):
             if self._active_stream_widget is not None or self._stream_buffer:
                 self._finalize_stream_markdown()
             elif final_text:
+                pinned = self._is_transcript_near_bottom()
                 self._transcript().mount(Markdown(final_text, classes="msg-assistant"))
-                self._scroll_bottom()
+                if pinned:
+                    self._scroll_bottom(force=True)
             if result.status != "completed":
                 err_detail = "; ".join(str(e) for e in (result.errors or [])) or result.status
                 self._append_system(
