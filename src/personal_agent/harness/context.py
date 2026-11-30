@@ -25,6 +25,7 @@ from pi_python import (
 
 from pi_python.estimate import estimate_message_tokens
 
+from ..config import DEFAULT_CONTEXT_WINDOW
 from ..documents import read_rich_document
 from ..runtime_ext import ExtensionHealth
 from ..storage.blobs import LocalBlobStore
@@ -48,7 +49,6 @@ from .semantic import (
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_CONTEXT_WINDOW = 32_000
 DEFAULT_OUTPUT_RESERVE = 4_000
 DEFAULT_SAFETY_MARGIN = 1_000
 MAX_MEMORY_MD_CHARS = 4_000

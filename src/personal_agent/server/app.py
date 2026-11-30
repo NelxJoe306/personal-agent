@@ -10,6 +10,7 @@ import socket
 import time
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
+from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -419,6 +420,7 @@ def create_server_app(
         event_sink: Callable[[Event], None] | None = None
         pending_steers: list[str] = field(default_factory=list)
         needs_config_sync: bool = False
+        send_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
         def dispatch(self, event: Event) -> None:
             if self.event_sink is not None:
@@ -462,14 +464,17 @@ def create_server_app(
                     permission_mode=runtime.permissions.mode,
                     sandbox_mode=runtime.sandbox_mode,
                     docker_image=runtime._docker_image,
+                    orchestrator_store=runtime.orchestrator_store,
                     auto_start_orchestrator=False,
+                    on_orchestrator_task_ready=lambda _tid: runtime.ensure_orchestrator_running(),
+                    restore_model=False,
                     mail_store=runtime.mail_store,
                     mail_config=runtime.mail_config,
                     mail_adapters=runtime.get_mail_adapters(),
                 )
                 child.set_approval_handler(broker.make_handler(bot.id))
                 child.set_active_bot_persona(bot.name, bot.persona)
-                slot = _BotSlot(bot_id=bot.id, runtime=child, owns_runtime=True)
+                slot = _BotSlot(bot_id=bot.id, runtime=child, owns_runtime=True, needs_config_sync=True)
                 child.subscribe(slot.dispatch)
                 self.slots[bot.id] = slot
                 return slot
@@ -482,36 +487,42 @@ def create_server_app(
             if rt is not runtime:
                 if rt.permissions.mode != runtime.permissions.mode:
                     rt.set_permission_mode(runtime.permissions.mode, persist=False)
-                active_prof = runtime.config.active_profile
-                if active_prof and active_prof in runtime.config.profiles:
-                    target_prof = runtime.config.profiles[active_prof]
-                    if (
-                        rt.config.active_profile != active_prof
-                        or rt.active_model_name != target_prof.model
-                        or rt._thinking_level != target_prof.thinking_level
-                    ):
-                        rt.config = runtime.config
-                        try:
-                            await rt.select_profile(
-                                active_prof,
-                                model=target_prof.model,
-                                thinking_level=target_prof.thinking_level,
-                            )
-                        except Exception:
-                            logger.debug("Bot slot model sync skipped", exc_info=True)
+                # Always work on an isolated copy of AppConfig so per-Bot overrides never mutate global config
+                rt.config = deepcopy(runtime.config)
             if bot is not None:
                 rt.set_active_bot_persona(bot.name, bot.persona)
-                if bot.preferred_profile and bot.preferred_profile in rt.config.profiles:
-                    need_prof = rt.config.active_profile != bot.preferred_profile
-                    need_mdl = bool(bot.preferred_model and rt.active_model_name != bot.preferred_model)
-                    if need_prof or need_mdl:
-                        try:
-                            await rt.select_profile(
-                                bot.preferred_profile,
-                                model=bot.preferred_model or None,
-                            )
-                        except Exception:
-                            logger.debug("Bot preferred model switch skipped", exc_info=True)
+
+            # Determine target profile/model for this slot without persisting local Bot overrides globally
+            pref_prof = (bot.preferred_profile if bot is not None else "") or ""
+            pref_model = (bot.preferred_model if bot is not None else "") or ""
+            if pref_prof and pref_prof in rt.config.profiles:
+                target_name = pref_prof
+                target_prof = rt.config.profiles[target_name]
+                desired_model = pref_model or target_prof.model
+                desired_thinking = target_prof.thinking_level
+            else:
+                target_name = runtime.config.active_profile or ""
+                target_prof = rt.config.profiles.get(target_name) if target_name else None
+                desired_model = target_prof.model if target_prof is not None else ""
+                desired_thinking = target_prof.thinking_level if target_prof is not None else rt._thinking_level
+
+            if target_name and target_name in rt.config.profiles and target_prof is not None:
+                need_switch = (
+                    rt.config.active_profile != target_name
+                    or (desired_model and rt.active_model_name != desired_model)
+                    or rt._thinking_level != desired_thinking
+                )
+                # Only apply non-persisting local switch when this slot is isolated OR explicitly using a Bot override
+                if need_switch and (rt is not runtime or bool(pref_prof)):
+                    try:
+                        await rt.select_profile(
+                            target_name,
+                            model=desired_model or None,
+                            thinking_level=desired_thinking,
+                            persist=False,
+                        )
+                    except Exception:
+                        logger.debug("Bot slot model sync skipped", exc_info=True)
             slot.needs_config_sync = False
 
         async def sync_all_idle(self) -> None:
@@ -521,7 +532,8 @@ def create_server_app(
                 if slot.busy:
                     slot.needs_config_sync = True
                 else:
-                    await self.sync_slot_config(slot)
+                    bot = await asyncio.to_thread(bot_store.get_bot, slot.bot_id)
+                    await self.sync_slot_config(slot, bot)
 
         async def drop_slot(self, bot_id: str) -> None:
             slot = self.slots.pop(bot_id, None)
@@ -585,7 +597,13 @@ def create_server_app(
     async def api_status(request: Request) -> JSONResponse:
         if err := _require_auth(request):
             return err
-        stats = runtime.get_stats()
+        bot_id = request.query_params.get("bot_id", "").strip()
+        target_rt = runtime
+        if bot_id:
+            slot = bot_pool.slot_for(bot_id)
+            if slot is not None:
+                target_rt = slot.runtime
+        stats = target_rt.get_stats()
         browser = runtime.probe_browser_status().to_dict()
         try:
             daemon_counts = runtime.daemon_store.summary_counts()
@@ -595,13 +613,13 @@ def create_server_app(
             {
                 "workspace": str(runtime.cwd),
                 "home": str(runtime.paths.home),
-                "provider": runtime.active_provider_name,
-                "model": runtime.active_model_name,
-                "resolved_model": runtime.resolved_model_name,
-                "thinking_level": runtime._thinking_level,
+                "provider": target_rt.active_provider_name,
+                "model": target_rt.active_model_name,
+                "resolved_model": target_rt.resolved_model_name,
+                "thinking_level": target_rt._thinking_level,
                 "permission_mode": runtime.permissions.mode,
                 "sandbox_mode": runtime.sandbox_mode,
-                "is_ready": runtime.is_ready,
+                "is_ready": target_rt.is_ready,
                 "session": {
                     "id": stats.session_id,
                     "title": stats.title,
@@ -647,7 +665,7 @@ def create_server_app(
     async def api_create_session(request: Request) -> JSONResponse:
         if err := _require_auth(request):
             return err
-        if chat_busy[0]:
+        if bot_pool.is_primary_busy():
             return _json_error(409, "Cannot create or switch session while a chat turn is running.", code="busy")
         try:
             body = await _read_json_object(request)
@@ -691,7 +709,7 @@ def create_server_app(
     async def api_resume_session(request: Request) -> JSONResponse:
         if err := _require_auth(request):
             return err
-        if chat_busy[0]:
+        if bot_pool.is_primary_busy():
             return _json_error(409, "Cannot resume another session while a chat turn is running.", code="busy")
         session_id = request.path_params["session_id"]
         try:
@@ -729,7 +747,7 @@ def create_server_app(
     async def api_clear_session(request: Request) -> JSONResponse:
         if err := _require_auth(request):
             return err
-        if chat_busy[0]:
+        if bot_pool.is_primary_busy():
             return _json_error(409, "Cannot clear session while a chat turn is running.", code="busy")
         rec = await runtime.new_session()
         return JSONResponse({"status": "cleared", "new_session_id": rec.id})
@@ -926,11 +944,26 @@ def create_server_app(
         await bot_pool.sync_all_idle()
         return JSONResponse({"permission_mode": new_mode, "available_modes": list(PERMISSION_MODES)})
 
+    async def _resolve_file_target(bot_id: str) -> tuple[AgentRuntime, str]:
+        clean_bid = bot_id.strip()
+        if not clean_bid:
+            return runtime, runtime.session.id
+        bot = await asyncio.to_thread(bot_store.get_bot, clean_bid)
+        if bot is None:
+            raise KeyError(f"Bot not found: {clean_bid}")
+        slot = await bot_pool.ensure_slot(bot)
+        return slot.runtime, bot.session_id
+
     async def api_list_files(request: Request) -> JSONResponse:
         if err := _require_auth(request):
             return err
         active_only = request.query_params.get("active_only", "true").lower() not in {"0", "false", "no"}
-        files = runtime.list_attached_files(active_only=active_only)
+        bot_id = request.query_params.get("bot_id", "").strip()
+        try:
+            target_rt, target_sid = await _resolve_file_target(bot_id)
+        except KeyError as exc:
+            return _json_error(404, str(exc), code="not_found")
+        files = target_rt.store.list_file_bindings(session_id=target_sid, active_only=active_only)
         return JSONResponse(
             {
                 "files": [
@@ -958,6 +991,11 @@ def create_server_app(
         rel_path = str(body.get("path", "")).strip()
         if not rel_path:
             return _json_error(400, "path is required.", code="bad_request")
+        bot_id = str(body.get("bot_id", "")).strip()
+        try:
+            target_rt, target_sid = await _resolve_file_target(bot_id)
+        except KeyError as exc:
+            return _json_error(404, str(exc), code="not_found")
         # Confine attachable files strictly inside workspace and block L3 sensitive secret files
         candidate = (runtime.cwd / rel_path).resolve() if not Path(rel_path).is_absolute() else Path(rel_path).resolve()
         try:
@@ -967,7 +1005,10 @@ def create_server_app(
         if is_sensitive_workspace_path(rel_posix):
             return _json_error(403, f"Hard-denied sensitive secret path: {rel_posix}", code="forbidden")
         try:
-            binding = runtime.attach_file(candidate)
+            if bot_id:
+                binding = target_rt.harness.attach_file(candidate, session_id=target_sid, task_id=target_rt.active_task_id)
+            else:
+                binding = target_rt.attach_file(candidate)
         except (FileNotFoundError, ValueError, PermissionError) as exc:
             return _json_error(400, str(exc), code="bad_request")
         return JSONResponse(
@@ -1021,9 +1062,23 @@ def create_server_app(
                 f"Uploaded file '{clean_name}' ({len(raw_bytes)} bytes) exceeds max allowed ({runtime.blobs.max_bytes} bytes).",
                 code="payload_too_large",
             )
+        bot_id = str(payload.get("bot_id", "")).strip()
+        try:
+            target_rt, target_sid = await _resolve_file_target(bot_id)
+        except KeyError as exc:
+            return _json_error(404, str(exc), code="not_found")
         mime_hint = str(payload.get("mime", "")).strip() or None
         try:
-            binding = runtime.attach_bytes(clean_name, raw_bytes, mime=mime_hint)
+            if bot_id:
+                binding = target_rt.harness.attach_bytes(
+                    clean_name,
+                    raw_bytes,
+                    session_id=target_sid,
+                    task_id=target_rt.active_task_id,
+                    mime=mime_hint,
+                )
+            else:
+                binding = target_rt.attach_bytes(clean_name, raw_bytes, mime=mime_hint)
         except ValueError as exc:
             return _json_error(400, str(exc), code="bad_request")
         return JSONResponse(
@@ -1043,8 +1098,25 @@ def create_server_app(
         if err := _require_auth(request):
             return err
         ref = request.path_params["binding_id"]
+        bot_id = request.query_params.get("bot_id", "").strip()
+        if not bot_id:
+            try:
+                body = await _read_json_object(request)
+                bot_id = str(body.get("bot_id", "")).strip()
+            except ValueError:
+                bot_id = ""
         try:
-            revoked = runtime.revoke_files(ref)
+            target_rt, target_sid = await _resolve_file_target(bot_id)
+        except KeyError as exc:
+            return _json_error(404, str(exc), code="not_found")
+        try:
+            if bot_id:
+                revoked = target_rt.harness.revoke_files(ref, session_id=target_sid)
+                if not target_rt._prompt_running and target_rt.session.id == target_sid:
+                    target_rt._revocation_revision = target_rt.store.revocation_revision()
+                    target_rt._reload_history()
+            else:
+                revoked = target_rt.revoke_files(ref)
         except (KeyError, FileNotFoundError, ValueError) as exc:
             return _json_error(404, str(exc), code="not_found")
         return JSONResponse({"revoked": [r.id for r in revoked], "count": len(revoked)})
@@ -1166,205 +1238,207 @@ def create_server_app(
             return _json_error(404, f"Bot not found: {bot_id}", code="not_found")
         slot = await bot_pool.ensure_slot(bot)
 
-        # If this Bot is already actively running a turn, steer (mid-turn interjection) without aborting!
-        if slot.busy:
-            steered_now = slot.runtime.steer(message)
-            if not steered_now:
-                slot.pending_steers.append(message)
-            event_hub.publish(
-                "bot_steered",
-                {
-                    "bot_id": bot.id,
-                    "turn_id": slot.active_turn_id,
-                    "text": message,
-                    "timestamp": int(time.time() * 1000),
-                },
-            )
-            return JSONResponse(
-                {"status": "steered", "bot_id": bot.id, "turn_id": slot.active_turn_id},
-                status_code=202,
-            )
+        async with slot.send_lock:
+            # If this Bot is already actively running a turn, steer (mid-turn interjection) without aborting!
+            if slot.busy:
+                steered_now = slot.runtime.steer(message)
+                if not steered_now:
+                    slot.pending_steers.append(message)
+                event_hub.publish(
+                    "bot_steered",
+                    {
+                        "bot_id": bot.id,
+                        "turn_id": slot.active_turn_id,
+                        "text": message,
+                        "timestamp": int(time.time() * 1000),
+                    },
+                )
+                return JSONResponse(
+                    {"status": "steered", "bot_id": bot.id, "turn_id": slot.active_turn_id},
+                    status_code=202,
+                )
 
-        # Prepare slot runtime for this Bot (non-blocking relative to other Bots)
-        if slot.runtime is runtime and chat_busy[0]:
-            return _json_error(409, "Primary stream is currently busy.", code="busy")
-        if slot.runtime.session.id != bot.session_id:
-            try:
-                await slot.runtime.resume_session(bot.session_id, restore_model=False)
-            except KeyError:
-                bot = await asyncio.to_thread(bot_store.reset_bot_session, bot.id)
-                await slot.runtime.resume_session(bot.session_id, restore_model=False)
-        await bot_pool.sync_slot_config(slot, bot)
+            # Prepare slot runtime for this Bot (serialized per-slot under send_lock; non-blocking across Bots)
+            if slot.runtime is runtime and chat_busy[0]:
+                return _json_error(409, "Primary stream is currently busy.", code="busy")
+            if slot.runtime.session.id != bot.session_id:
+                try:
+                    await slot.runtime.resume_session(bot.session_id, restore_model=False)
+                except KeyError:
+                    bot = await asyncio.to_thread(bot_store.reset_bot_session, bot.id)
+                    await slot.runtime.resume_session(bot.session_id, restore_model=False)
+            await bot_pool.sync_slot_config(slot, bot)
 
-        turn_id = f"turn_{uuid4().hex[:12]}"
-        slot.busy = True
-        slot.active_turn_id = turn_id
-        slot.live_status = "思考中..."
-        slot.pending_steers.clear()
+            turn_id = f"turn_{uuid4().hex[:12]}"
+            slot.busy = True
+            slot.active_turn_id = turn_id
+            slot.live_status = "思考中..."
+            slot.pending_steers.clear()
 
-        async def _run_bot_turn() -> None:
-            rt = slot.runtime
-            started_at = time.monotonic()
-            first_token_at: float | None = None
-            tool_calls_count = 0
-            tool_names_by_call: dict[str, str] = {}
+            async def _run_bot_turn() -> None:
+                rt = slot.runtime
+                started_at = time.monotonic()
+                first_token_at: float | None = None
+                tool_calls_count = 0
+                tool_names_by_call: dict[str, str] = {}
 
-            def _pub(ev_name: str, payload: dict[str, Any]) -> None:
-                event_hub.publish(ev_name, {"bot_id": bot.id, "turn_id": turn_id, **payload})
+                def _pub(ev_name: str, payload: dict[str, Any]) -> None:
+                    event_hub.publish(ev_name, {"bot_id": bot.id, "turn_id": turn_id, **payload})
 
-            def _flush_pending_steers() -> None:
-                if not slot.pending_steers:
-                    return
-                remaining: list[str] = []
-                for queued in slot.pending_steers:
-                    if not rt.steer(queued):
-                        remaining.append(queued)
-                slot.pending_steers = remaining
+                def _flush_pending_steers() -> None:
+                    if not slot.pending_steers:
+                        return
+                    remaining: list[str] = []
+                    for queued in slot.pending_steers:
+                        if not rt.steer(queued):
+                            remaining.append(queued)
+                    slot.pending_steers = remaining
 
-            def _on_agent_event(event: Event) -> None:
-                nonlocal first_token_at, tool_calls_count
-                if event.type == "turn_start":
-                    _flush_pending_steers()
-                elif event.type == "message_update":
-                    delta_type = event.data.get("delta_type")
-                    delta = event.data.get("delta", "")
-                    if delta_type == "thinking_delta" and delta:
+                def _on_agent_event(event: Event) -> None:
+                    nonlocal first_token_at, tool_calls_count
+                    if event.type == "turn_start":
+                        _flush_pending_steers()
+                    elif event.type == "message_update":
+                        delta_type = event.data.get("delta_type")
+                        delta = event.data.get("delta", "")
+                        if delta_type == "thinking_delta" and delta:
+                            if first_token_at is None:
+                                first_token_at = time.monotonic()
+                            slot.live_status = "思考中..."
+                            _pub("bot_thinking_delta", {"delta": str(delta)})
+                        elif delta_type == "text_delta" and delta:
+                            if first_token_at is None:
+                                first_token_at = time.monotonic()
+                            slot.live_status = "正在输入..."
+                            _pub("bot_text_delta", {"delta": str(delta)})
+                    elif event.type == "tool_execution_start":
                         if first_token_at is None:
                             first_token_at = time.monotonic()
+                        tool_calls_count += 1
+                        name = str(event.data.get("tool_name") or event.data.get("name") or "tool")
+                        call_id = str(getattr(event, "call_id", "") or event.data.get("call_id") or "")
+                        if call_id:
+                            tool_names_by_call[call_id] = name
+                        args = event.data.get("arguments") if "arguments" in event.data else event.data.get("args")
+                        short_arg = _short_arg_preview(args)
+                        slot.live_status = _friendly_tool_status(name, short_arg)
+                        _pub(
+                            "bot_tool_start",
+                            {"call_id": call_id, "tool_name": name, "short_arg": short_arg},
+                        )
+                    elif event.type == "tool_execution_end":
+                        call_id = str(getattr(event, "call_id", "") or event.data.get("call_id") or "")
+                        name = str(
+                            event.data.get("tool_name")
+                            or event.data.get("name")
+                            or tool_names_by_call.pop(call_id, "")
+                            or "tool"
+                        )
+                        result_obj = event.data.get("result") or {}
+                        blocks = result_obj.get("content") or []
+                        full_out = "\n".join(
+                            str(b.get("text", "[image]")) for b in blocks if isinstance(b, dict)
+                        ).strip()
+                        is_err = bool(
+                            event.data.get("is_error") or (isinstance(result_obj, dict) and result_obj.get("is_error"))
+                        )
+                        artifact_ids = list(dict.fromkeys(_ARTIFACT_ID_INLINE_RE.findall(full_out)))
                         slot.live_status = "思考中..."
-                        _pub("bot_thinking_delta", {"delta": str(delta)})
-                    elif delta_type == "text_delta" and delta:
-                        if first_token_at is None:
-                            first_token_at = time.monotonic()
-                        slot.live_status = "正在输入..."
-                        _pub("bot_text_delta", {"delta": str(delta)})
-                elif event.type == "tool_execution_start":
-                    if first_token_at is None:
-                        first_token_at = time.monotonic()
-                    tool_calls_count += 1
-                    name = str(event.data.get("tool_name") or event.data.get("name") or "tool")
-                    call_id = str(getattr(event, "call_id", "") or event.data.get("call_id") or "")
-                    if call_id:
-                        tool_names_by_call[call_id] = name
-                    args = event.data.get("arguments") if "arguments" in event.data else event.data.get("args")
-                    short_arg = _short_arg_preview(args)
-                    slot.live_status = _friendly_tool_status(name, short_arg)
+                        _pub(
+                            "bot_tool_end",
+                            {
+                                "call_id": call_id,
+                                "tool_name": name,
+                                "is_error": is_err,
+                                "preview": redact_audit_text(" ".join(full_out.split()))[:160],
+                                "artifact_ids": artifact_ids,
+                            },
+                        )
+
+                def _on_subagent(ev: SubagentEvent) -> None:
+                    slot.live_status = "正在协同处理..."
                     _pub(
-                        "bot_tool_start",
-                        {"call_id": call_id, "tool_name": name, "short_arg": short_arg},
-                    )
-                elif event.type == "tool_execution_end":
-                    call_id = str(getattr(event, "call_id", "") or event.data.get("call_id") or "")
-                    name = str(
-                        event.data.get("tool_name")
-                        or event.data.get("name")
-                        or tool_names_by_call.pop(call_id, "")
-                        or "tool"
-                    )
-                    result_obj = event.data.get("result") or {}
-                    blocks = result_obj.get("content") or []
-                    full_out = "\n".join(
-                        str(b.get("text", "[image]")) for b in blocks if isinstance(b, dict)
-                    ).strip()
-                    is_err = bool(
-                        event.data.get("is_error") or (isinstance(result_obj, dict) and result_obj.get("is_error"))
-                    )
-                    artifact_ids = list(dict.fromkeys(_ARTIFACT_ID_INLINE_RE.findall(full_out)))
-                    slot.live_status = "思考中..."
-                    _pub(
-                        "bot_tool_end",
+                        "bot_subagent_event",
                         {
-                            "call_id": call_id,
-                            "tool_name": name,
-                            "is_error": is_err,
-                            "preview": redact_audit_text(" ".join(full_out.split()))[:160],
-                            "artifact_ids": artifact_ids,
+                            "subagent_index": ev.subagent_index,
+                            "task_id": ev.task_id,
+                            "run_id": ev.run_id,
+                            "title": ev.title,
+                            "attempt": ev.attempt,
+                            "kind": ev.kind,
+                            "delta": ev.delta,
+                            "tool_name": ev.tool_name,
+                            "short_arg": ev.short_arg,
+                            "status": ev.status,
+                            "is_error": ev.is_error,
                         },
                     )
 
-            def _on_subagent(ev: SubagentEvent) -> None:
-                slot.live_status = "正在协同处理..."
-                _pub(
-                    "bot_subagent_event",
-                    {
-                        "subagent_index": ev.subagent_index,
-                        "task_id": ev.task_id,
-                        "run_id": ev.run_id,
-                        "title": ev.title,
-                        "attempt": ev.attempt,
-                        "kind": ev.kind,
-                        "delta": ev.delta,
-                        "tool_name": ev.tool_name,
-                        "short_arg": ev.short_arg,
-                        "status": ev.status,
-                        "is_error": ev.is_error,
-                    },
-                )
-
-            if rt is runtime:
-                active_event_sink[0] = _on_agent_event
-                rt.set_approval_handler(broker.make_handler(bot.id))
-            else:
-                slot.event_sink = _on_agent_event
-            unsub_subagent = rt.subscribe_subagent(_on_subagent)
-
-            try:
-                _pub("bot_turn_start", {"session_id": rt.session.id, "user_message": message})
-                result = await rt.prompt(message)
-                final_text, collected_errors = _extract_turn_outcome(result)
-                elapsed_ms = int((time.monotonic() - started_at) * 1000)
-                ttft_ms = int((first_token_at - started_at) * 1000) if first_token_at is not None else 0
-                telemetry = _compute_turn_telemetry(
-                    rt,
-                    list(getattr(result, "messages", None) or []),
-                    elapsed_ms=elapsed_ms,
-                    ttft_ms=ttft_ms,
-                    tool_calls_count=tool_calls_count,
-                )
-                if rt.last_persisted_assistant_id:
-                    try:
-                        await asyncio.to_thread(
-                            rt.store.save_turn_telemetry,
-                            rt.session.id,
-                            rt.last_persisted_assistant_id,
-                            telemetry,
-                        )
-                    except Exception:
-                        logger.debug("Failed persisting turn telemetry", exc_info=True)
-                _pub("bot_telemetry", telemetry)
-                _pub(
-                    "bot_turn_end",
-                    {
-                        "status": getattr(result, "status", "completed"),
-                        "final_text": final_text,
-                        "errors": collected_errors,
-                        "session_id": rt.session.id,
-                    },
-                )
-            except Exception as exc:
-                _pub("bot_error", {"message": str(exc)})
-            finally:
                 if rt is runtime:
-                    active_event_sink[0] = None
-                    rt.set_approval_handler(broker.handle_approval)
+                    active_event_sink[0] = _on_agent_event
+                    rt.set_approval_handler(broker.make_handler(bot.id))
                 else:
-                    slot.event_sink = None
-                unsub_subagent()
-                slot.busy = False
-                slot.active_turn_id = ""
-                slot.live_status = ""
-                slot.task = None
-                if slot.needs_config_sync:
-                    try:
-                        await bot_pool.sync_slot_config(slot)
-                    except Exception:
-                        pass
+                    slot.event_sink = _on_agent_event
+                unsub_subagent = rt.subscribe_subagent(_on_subagent)
 
-        slot.task = asyncio.create_task(_run_bot_turn(), name=f"server:bot-turn:{bot.id}")
-        return JSONResponse(
-            {"status": "started", "bot_id": bot.id, "turn_id": turn_id},
-            status_code=202,
-        )
+                try:
+                    _pub("bot_turn_start", {"session_id": rt.session.id, "user_message": message})
+                    result = await rt.prompt(message)
+                    final_text, collected_errors = _extract_turn_outcome(result)
+                    elapsed_ms = int((time.monotonic() - started_at) * 1000)
+                    ttft_ms = int((first_token_at - started_at) * 1000) if first_token_at is not None else 0
+                    telemetry = _compute_turn_telemetry(
+                        rt,
+                        list(getattr(result, "messages", None) or []),
+                        elapsed_ms=elapsed_ms,
+                        ttft_ms=ttft_ms,
+                        tool_calls_count=tool_calls_count,
+                    )
+                    if rt.last_persisted_assistant_id:
+                        try:
+                            await asyncio.to_thread(
+                                rt.store.save_turn_telemetry,
+                                rt.session.id,
+                                rt.last_persisted_assistant_id,
+                                telemetry,
+                            )
+                        except Exception:
+                            logger.debug("Failed persisting turn telemetry", exc_info=True)
+                    _pub("bot_telemetry", telemetry)
+                    _pub(
+                        "bot_turn_end",
+                        {
+                            "status": getattr(result, "status", "completed"),
+                            "final_text": final_text,
+                            "errors": collected_errors,
+                            "session_id": rt.session.id,
+                        },
+                    )
+                except Exception as exc:
+                    _pub("bot_error", {"message": str(exc)})
+                finally:
+                    if rt is runtime:
+                        active_event_sink[0] = None
+                        rt.set_approval_handler(broker.handle_approval)
+                    else:
+                        slot.event_sink = None
+                    unsub_subagent()
+                    slot.busy = False
+                    slot.active_turn_id = ""
+                    slot.live_status = ""
+                    slot.task = None
+                    if slot.needs_config_sync:
+                        try:
+                            latest_bot = await asyncio.to_thread(bot_store.get_bot, bot.id)
+                            await bot_pool.sync_slot_config(slot, latest_bot)
+                        except Exception:
+                            pass
+
+            slot.task = asyncio.create_task(_run_bot_turn(), name=f"server:bot-turn:{bot.id}")
+            return JSONResponse(
+                {"status": "started", "bot_id": bot.id, "turn_id": turn_id},
+                status_code=202,
+            )
 
     async def api_chat_stream(request: Request) -> Response:
         if err := _require_auth(request):
@@ -1378,7 +1452,7 @@ def create_server_app(
             return _json_error(400, "message cannot be empty.", code="bad_request")
         requested_sid = str(body.get("session_id", "")).strip()
         requested_bot_id = str(body.get("bot_id", "")).strip()
-        if chat_busy[0]:
+        if bot_pool.is_primary_busy():
             return _json_error(409, "Another chat turn is currently running.", code="busy")
         chat_busy[0] = True
 
@@ -1706,6 +1780,8 @@ def create_server_app(
         slot = bot_pool.slot_for(bot_id)
         if slot is not None:
             slot.runtime.set_active_bot_persona(bot.name, bot.persona)
+            if "preferred_profile" in body or "preferred_model" in body:
+                await bot_pool.sync_slot_config(slot, bot)
         elif bot.session_id == runtime.session.id:
             runtime.set_active_bot_persona(bot.name, bot.persona)
         return JSONResponse({"bot": bot_store.enrich_bot(bot)})

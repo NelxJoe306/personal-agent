@@ -7,6 +7,7 @@ import platform
 import sys
 import time
 from collections.abc import Callable, Sequence
+from copy import deepcopy
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -243,6 +244,8 @@ class AgentRuntime:
         orchestrator_store: OrchestratorStore | None = None,
         orchestrator_worker: OrchestratorWorker | None = None,
         auto_start_orchestrator: bool = False,
+        on_orchestrator_task_ready: Callable[[str], None] | None = None,
+        restore_model: bool = True,
         mail_store: MailStore | None = None,
         mail_config: MailConfig | None = None,
         mail_adapters: dict[str, MailAdapter] | None = None,
@@ -279,6 +282,7 @@ class AgentRuntime:
         self.daemon_store: DaemonStore = DaemonStore(self.paths.daemon_db_path)
         self._orchestrator_worker: OrchestratorWorker | None = orchestrator_worker
         self._auto_start_orchestrator = auto_start_orchestrator
+        self._on_orchestrator_task_ready_hook: Callable[[str], None] | None = on_orchestrator_task_ready
         self._orchestrator_stop: asyncio.Event | None = None
         self._orchestrator_task: asyncio.Task[None] | None = None
         self.blobs = LocalBlobStore(self.paths.blobs_dir)
@@ -370,7 +374,8 @@ class AgentRuntime:
         if existing is not None:
             self.session = existing
             self._session_persisted = True
-            self._restore_model_for_session(existing)
+            if restore_model:
+                self._restore_model_for_session(existing)
             initial_messages = self.store.load_messages(existing.id)
             self._window_message_ids = [
                 r.id for r in self.store.list_ledger_records(existing.id, limit=100_000)
@@ -907,7 +912,10 @@ class AgentRuntime:
             self._create_plan_tool(),
         ]
 
-    def _on_orchestrator_task_ready(self, _task_id: str) -> None:
+    def _on_orchestrator_task_ready(self, task_id: str) -> None:
+        if self._on_orchestrator_task_ready_hook is not None:
+            self._on_orchestrator_task_ready_hook(task_id)
+            return
         if self._orchestrator_worker is None and not self._auto_start_orchestrator:
             return
         self.ensure_orchestrator_running()
@@ -1189,7 +1197,13 @@ class AgentRuntime:
         for listener in self._listeners:
             self._unsubscribes.append(self._agent.subscribe(listener))
 
-    async def apply_profile(self, profile: ModelProfile, *, name: str | None = None) -> str:
+    async def apply_profile(
+        self,
+        profile: ModelProfile,
+        *,
+        name: str | None = None,
+        persist: bool = True,
+    ) -> str:
         validated_thinking = validate_thinking_level(profile.thinking_level)
         profile.thinking_level = validated_thinking
 
@@ -1207,7 +1221,11 @@ class AgentRuntime:
             return True
 
         try:
-            next_config = update_config(self.paths, install_profile, initial=self.config)
+            if persist:
+                next_config = update_config(self.paths, install_profile, initial=self.config)
+            else:
+                next_config = deepcopy(self.config)
+                install_profile(next_config)
         except Exception:
             close = getattr(prov, "aclose", None)
             if callable(close):
@@ -1256,6 +1274,7 @@ class AgentRuntime:
         *,
         model: str | None = None,
         thinking_level: ThinkingLevel | str | None = None,
+        persist: bool = True,
     ) -> ModelProfile:
         clean = name.strip()
         if clean not in self.config.profiles:
@@ -1276,7 +1295,7 @@ class AgentRuntime:
             )
         else:
             updated = replace(target, thinking_level=validated_thinking)
-        await self.apply_profile(updated, name=clean)
+        await self.apply_profile(updated, name=clean, persist=persist)
         return updated
 
     async def new_session(self, *, title: str = "") -> SessionRecord:

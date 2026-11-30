@@ -312,7 +312,3 @@ class SkillsPromptsExtension:
 
     async def aclose(self) -> None:
         return None
-
-
-def summarize_skill_roots(roots: Sequence[tuple[str, Path]]) -> str:
-    return " · ".join(f"{label}: {path}" for label, path in roots)

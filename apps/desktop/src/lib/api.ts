@@ -69,8 +69,9 @@ async function requestJson<T>(
   return parsed as T;
 }
 
-export async function fetchStatus(conn: ConnectionInfo): Promise<ServerStatus> {
-  return requestJson<ServerStatus>(conn, "/api/status");
+export async function fetchStatus(conn: ConnectionInfo, botId?: string): Promise<ServerStatus> {
+  const qs = botId ? `?bot_id=${encodeURIComponent(botId)}` : "";
+  return requestJson<ServerStatus>(conn, `/api/status${qs}`);
 }
 
 export async function fetchHome(conn: ConnectionInfo): Promise<HomeDashboardData> {
@@ -222,14 +223,22 @@ export async function setPermissionMode(
 
 // --- Files & Artifacts ---
 
-export async function listFiles(conn: ConnectionInfo): Promise<{ files: AttachedFile[] }> {
-  return requestJson(conn, "/api/files?active_only=true");
+export async function listFiles(
+  conn: ConnectionInfo,
+  botId?: string
+): Promise<{ files: AttachedFile[] }> {
+  const qs = botId ? `&bot_id=${encodeURIComponent(botId)}` : "";
+  return requestJson(conn, `/api/files?active_only=true${qs}`);
 }
 
-export async function attachFile(conn: ConnectionInfo, relPath: string): Promise<AttachedFile> {
+export async function attachFile(
+  conn: ConnectionInfo,
+  relPath: string,
+  botId?: string
+): Promise<AttachedFile> {
   return requestJson(conn, "/api/files/attach", {
     method: "POST",
-    body: JSON.stringify({ path: relPath }),
+    body: JSON.stringify(botId ? { path: relPath, bot_id: botId } : { path: relPath }),
   });
 }
 
@@ -237,7 +246,8 @@ export async function uploadFile(
   conn: ConnectionInfo,
   filename: string,
   contentBase64: string,
-  mime = ""
+  mime = "",
+  botId?: string
 ): Promise<AttachedFile> {
   return requestJson(conn, "/api/files/upload", {
     method: "POST",
@@ -245,12 +255,20 @@ export async function uploadFile(
       filename,
       content_base64: contentBase64,
       mime,
+      ...(botId ? { bot_id: botId } : {}),
     }),
   });
 }
 
-export async function revokeFile(conn: ConnectionInfo, bindingId: string): Promise<void> {
-  await requestJson(conn, `/api/files/${encodeURIComponent(bindingId)}/revoke`, { method: "POST" });
+export async function revokeFile(
+  conn: ConnectionInfo,
+  bindingId: string,
+  botId?: string
+): Promise<void> {
+  const qs = botId ? `?bot_id=${encodeURIComponent(botId)}` : "";
+  await requestJson(conn, `/api/files/${encodeURIComponent(bindingId)}/revoke${qs}`, {
+    method: "POST",
+  });
 }
 
 export async function fetchArtifactBlob(
@@ -308,59 +326,7 @@ export async function abortChat(conn: ConnectionInfo, botId?: string): Promise<v
   });
 }
 
-// --- Streaming Chat & Global Events ---
-
-export async function streamChat(
-  conn: ConnectionInfo,
-  payload: { message: string; session_id?: string; bot_id?: string },
-  onFrame: (frame: SseFrame) => void,
-  signal?: AbortSignal
-): Promise<void> {
-  const resp = await fetch(`${baseUrl(conn)}/api/chat/stream`, {
-    method: "POST",
-    headers: authHeaders(conn, { "Content-Type": "application/json" }),
-    body: JSON.stringify(payload),
-    signal,
-  });
-  if (!resp.ok) {
-    const raw = await resp.text();
-    let msg = `HTTP ${resp.status}`;
-    try {
-      const parsed = JSON.parse(raw) as { error?: { message?: string } };
-      if (parsed.error?.message) msg = parsed.error.message;
-    } catch {
-      // ignore
-    }
-    throw new ApiError(resp.status, "chat_error", msg);
-  }
-  if (!resp.body) return;
-
-  const reader = resp.body.getReader();
-  const decoder = new TextDecoder("utf-8");
-  const parser = new SseParser();
-
-  try {
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      const chunk = decoder.decode(value, { stream: true });
-      for (const frame of parser.feed(chunk)) {
-        onFrame(frame);
-      }
-    }
-    const tail = decoder.decode();
-    if (tail) {
-      for (const frame of parser.feed(tail)) {
-        onFrame(frame);
-      }
-    }
-    for (const frame of parser.flush()) {
-      onFrame(frame);
-    }
-  } finally {
-    reader.releaseLock();
-  }
-}
+// --- Global SSE Events ---
 
 function sleepWithSignal(ms: number, signal: AbortSignal): Promise<void> {
   return new Promise((resolve) => {

@@ -172,8 +172,17 @@ function storedMessagesToTurns(
   for (const m of messages) {
     if (m.role === "user") {
       const parsed = parseQuotedMessage(m.text || "");
-      // Consecutive UserMessage before any assistant reply represents a persisted mid-turn steer
-      if (current && !current.assistantText && !current.errorMessage) {
+      // Consecutive UserMessage within a short window before any assistant/tool output represents a persisted mid-turn steer
+      const msgTs = m.timestamp || 0;
+      const withinSteerWindow =
+        !msgTs || !current?.userTimestamp || Math.abs(msgTs - current.userTimestamp) <= 600_000;
+      if (
+        current &&
+        !current.assistantText &&
+        !current.errorMessage &&
+        turnToolCalls === 0 &&
+        withinSteerWindow
+      ) {
         current.steeredMessages = [
           ...(current.steeredMessages || []),
           {
@@ -327,7 +336,6 @@ export function ChatWorkspace() {
     [activeBotId, turnsByBot]
   );
   const activeBotBusy = activeBotId ? Boolean(busyByBot[activeBotId]) : false;
-  const anyBotBusy = useMemo(() => Object.values(busyByBot).some(Boolean), [busyByBot]);
   const liveHeaderStatus = activeBotId ? liveStatusByBot[activeBotId] || "" : "";
 
   const updateBotTurn = useCallback(
@@ -518,9 +526,9 @@ export function ChatWorkspace() {
           });
         }
         const [st, mdls, files] = await Promise.all([
-          fetchStatus(conn),
+          fetchStatus(conn, botId),
           listModels(conn),
-          listFiles(conn),
+          listFiles(conn, botId),
         ]);
         setStatus(st);
         setModels(mdls);
@@ -1026,11 +1034,12 @@ export function ChatWorkspace() {
     if (!conn || attachSubmitting) return;
     const rel = attachPathInput.trim();
     if (!rel) return;
+    const targetBotId = activeBotId || undefined;
     setAttachSubmitting(true);
     setActionError("");
     try {
-      await attachFile(conn, rel);
-      const res = await listFiles(conn);
+      await attachFile(conn, rel, targetBotId);
+      const res = await listFiles(conn, targetBotId);
       setAttachedFiles(res.files);
       setAttachPathInput("");
       setAttachOpen(false);
@@ -1043,6 +1052,7 @@ export function ChatWorkspace() {
 
   const handleUploadFiles = async (files: File[]) => {
     if (!conn || files.length === 0 || uploadingRef.current) return;
+    const targetBotId = activeBotId || undefined;
     uploadingRef.current = true;
     setAttachSubmitting(true);
     setActionError("");
@@ -1056,9 +1066,9 @@ export function ChatWorkspace() {
           file.name && file.name !== "image.png"
             ? file.name
             : `clipboard-${new Date().toISOString().replace(/[:.]/g, "-")}.png`;
-        await uploadFile(conn, safeName, b64, file.type || "");
+        await uploadFile(conn, safeName, b64, file.type || "", targetBotId);
       }
-      const res = await listFiles(conn);
+      const res = await listFiles(conn, targetBotId);
       setAttachedFiles(res.files);
       setAttachOpen(false);
     } catch (err) {
@@ -1097,10 +1107,11 @@ export function ChatWorkspace() {
 
   const handleRevoke = async (bindingId: string) => {
     if (!conn) return;
+    const targetBotId = activeBotId || undefined;
     try {
       setActionError("");
-      await revokeFile(conn, bindingId);
-      const res = await listFiles(conn);
+      await revokeFile(conn, bindingId, targetBotId);
+      const res = await listFiles(conn, targetBotId);
       setAttachedFiles(res.files);
     } catch (err) {
       setActionError(err instanceof Error ? err.message : "撤销文件绑定失败");
@@ -1110,21 +1121,27 @@ export function ChatWorkspace() {
   const handleModeChange = async (mode: "default" | "strict" | "plan" | "turbo") => {
     if (!conn) return;
     await setPermissionMode(conn, mode);
-    const st = await fetchStatus(conn);
+    const st = await fetchStatus(conn, activeBotId || undefined);
     setStatus(st);
   };
 
   const handleSelectModel = async (profile: string, model?: string, thinking?: string) => {
     if (!conn) return;
     await selectModel(conn, { profile, model, thinking_level: thinking });
-    const [st, mdls] = await Promise.all([fetchStatus(conn), listModels(conn)]);
+    const [st, mdls] = await Promise.all([
+      fetchStatus(conn, activeBotId || undefined),
+      listModels(conn),
+    ]);
     setStatus(st);
     setModels(mdls);
   };
 
   const handleRefreshModels = async () => {
     if (!conn) return;
-    const [st, mdls] = await Promise.all([fetchStatus(conn), listModels(conn)]);
+    const [st, mdls] = await Promise.all([
+      fetchStatus(conn, activeBotId || undefined),
+      listModels(conn),
+    ]);
     setStatus(st);
     setModels(mdls);
   };
@@ -2041,7 +2058,7 @@ export function ChatWorkspace() {
         status={status}
         models={models}
         userProfile={userProfile}
-        busy={anyBotBusy}
+        busy={false}
         onClose={() => setSettingsOpen(false)}
         onModeChange={handleModeChange}
         onSelectModel={handleSelectModel}

@@ -419,7 +419,3 @@ class DockerSandboxRunner:
         if was_capped:
             decoded += "\n... [container output capped at 2 MiB]"
         return ShellRunResult(exit_code=exit_code, output=decoded, timed_out=False)
-
-
-def describe_docker_command(argv: Sequence[str]) -> str:
-    return " ".join(argv)
