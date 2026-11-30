@@ -6,6 +6,7 @@ import {
   formatCompactCount,
   formatDuration,
   formatTelemetryLine,
+  isLoopbackHttpUrl,
 } from "../sse";
 
 test("SseParser handles split chunks, comments, and multiple events", () => {
@@ -41,4 +42,14 @@ test("formatTelemetryLine matches compact single-line IM footer", () => {
     thinking_level: "medium",
   });
   assert.equal(line, "58s · tokens 318.0k · magpie/deepseek/deepseek-flash · 轮 6 · ctx 318.0k/1.0M · tools 7");
+});
+
+test("isLoopbackHttpUrl allows only loopback http URLs", () => {
+  assert.equal(isLoopbackHttpUrl("http://127.0.0.1:8765"), true);
+  assert.equal(isLoopbackHttpUrl("http://localhost:8765"), true);
+  assert.equal(isLoopbackHttpUrl("http://[::1]:8765"), true);
+  assert.equal(isLoopbackHttpUrl("https://127.0.0.1:8765"), false);
+  assert.equal(isLoopbackHttpUrl("http://192.168.1.10:8765"), false);
+  assert.equal(isLoopbackHttpUrl("http://evil.example.com"), false);
+  assert.equal(isLoopbackHttpUrl("not-a-url"), false);
 });

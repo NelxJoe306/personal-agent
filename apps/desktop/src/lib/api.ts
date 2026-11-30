@@ -229,31 +229,66 @@ export async function streamChat(
   }
 }
 
+function sleepWithSignal(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal.aborted) {
+      resolve();
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
 export async function subscribeGlobalEvents(
   conn: ConnectionInfo,
   onFrame: (frame: SseFrame) => void,
   signal: AbortSignal
 ): Promise<void> {
-  const resp = await fetch(`${baseUrl(conn)}/api/events`, {
-    headers: authHeaders(conn),
-    signal,
-  });
-  if (!resp.ok || !resp.body) return;
-  const reader = resp.body.getReader();
-  const decoder = new TextDecoder("utf-8");
-  const parser = new SseParser();
-  try {
-    while (!signal.aborted) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      const chunk = decoder.decode(value, { stream: true });
-      for (const frame of parser.feed(chunk)) {
-        onFrame(frame);
+  let backoffMs = 1000;
+
+  while (!signal.aborted) {
+    let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+    try {
+      const resp = await fetch(`${baseUrl(conn)}/api/events`, {
+        headers: authHeaders(conn),
+        signal,
+      });
+      if (resp.ok && resp.body) {
+        reader = resp.body.getReader();
+        const decoder = new TextDecoder("utf-8");
+        const parser = new SseParser();
+        while (!signal.aborted) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          backoffMs = 1000;
+          const chunk = decoder.decode(value, { stream: true });
+          for (const frame of parser.feed(chunk)) {
+            onFrame(frame);
+          }
+        }
+      }
+    } catch {
+      // Network hiccup or intentional abort
+    } finally {
+      if (reader) {
+        try {
+          reader.releaseLock();
+        } catch {
+          // ignore
+        }
       }
     }
-  } catch {
-    // Expected on abort/disconnect
-  } finally {
-    reader.releaseLock();
+
+    if (signal.aborted) break;
+    await sleepWithSignal(backoffMs, signal);
+    backoffMs = Math.min(backoffMs * 2, 15_000);
   }
 }

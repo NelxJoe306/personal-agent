@@ -33,7 +33,7 @@ import {
   streamChat,
   subscribeGlobalEvents,
 } from "@/lib/api";
-import { extractArtifactIds } from "@/lib/sse";
+import { extractArtifactIds, isLoopbackHttpUrl } from "@/lib/sse";
 import type {
   ApprovalPayload,
   AttachedFile,
@@ -118,11 +118,17 @@ export function ChatWorkspace() {
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [inboxOpen, setInboxOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [attachOpen, setAttachOpen] = useState(false);
+  const [attachPathInput, setAttachPathInput] = useState("");
+  const [attachSubmitting, setAttachSubmitting] = useState(false);
+  const [actionError, setActionError] = useState("");
   const [showScrollBtn, setShowScrollBtn] = useState(false);
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const pinnedRef = useRef<boolean>(true);
   const abortRef = useRef<AbortController | null>(null);
+  const busyRef = useRef<boolean>(false);
+  busyRef.current = busy;
 
   const isNearBottom = useCallback(() => {
     const el = scrollRef.current;
@@ -165,15 +171,27 @@ export function ChatWorkspace() {
         const params = new URLSearchParams(window.location.search);
         const qUrl = params.get("url");
         const qToken = params.get("token");
+        if (qUrl || qToken) {
+          // Immediately strip credentials from browser history/address bar
+          window.history.replaceState(
+            null,
+            "",
+            `${window.location.pathname}${window.location.hash}`
+          );
+        }
         if (qUrl && qToken) {
-          setConn({ url: qUrl, token: qToken });
-          return;
+          const normalized = qUrl.trim().replace(/\/+$/, "");
+          if (isLoopbackHttpUrl(normalized)) {
+            setConn({ url: normalized, token: qToken.trim() });
+            return;
+          }
+          setConnError("仅允许连接本机回环地址（http://127.0.0.1 / localhost / [::1]）。");
         }
         try {
           const saved = window.localStorage.getItem(STORAGE_KEY);
           if (saved) {
             const parsed = JSON.parse(saved) as ConnectionInfo;
-            if (parsed.url && parsed.token) {
+            if (parsed.url && parsed.token && isLoopbackHttpUrl(parsed.url)) {
               setConnUrlInput(parsed.url);
               setConnTokenInput(parsed.token);
               setConn(parsed);
@@ -216,13 +234,15 @@ export function ChatWorkspace() {
     });
 
     const globalAbort = new AbortController();
-    subscribeGlobalEvents(
+    void subscribeGlobalEvents(
       conn,
       (frame) => {
         if (frame.event === "webhook_delivery" || frame.event === "notification") {
           const title = String(frame.data.title || "Personal Agent 通知");
           const body = String(frame.data.event_type || frame.data.body || "");
-          window.paDesktop?.notify(title, body);
+          const sessionId =
+            typeof frame.data.session_id === "string" ? frame.data.session_id : "";
+          window.paDesktop?.notify(title, body, sessionId);
           listInbox(conn)
             .then((res) => setInbox(res.notifications))
             .catch(() => {});
@@ -233,8 +253,20 @@ export function ChatWorkspace() {
       },
       globalAbort.signal
     );
+
+    const unsubFocus = window.paDesktop?.onFocusSession?.((sessionId) => {
+      if (!sessionId || busyRef.current) return;
+      resumeSession(conn, sessionId)
+        .then(() => refreshAll(conn))
+        .then(() => setActionError(""))
+        .catch((err) => {
+          setActionError(err instanceof Error ? err.message : "切换通知会话失败");
+        });
+    });
+
     return () => {
       globalAbort.abort();
+      unsubFocus?.();
     };
   }, [conn, refreshAll]);
 
@@ -254,6 +286,10 @@ export function ChatWorkspace() {
     };
     if (!candidate.url || !candidate.token) {
       setConnError("请填写本机服务地址与 Bearer Token。");
+      return;
+    }
+    if (!isLoopbackHttpUrl(candidate.url)) {
+      setConnError("仅允许连接本机回环地址（http://127.0.0.1 / localhost / [::1]）。");
       return;
     }
     try {
@@ -313,7 +349,7 @@ export function ChatWorkspace() {
             updateTurn((t) => {
               const nextText = t.assistantText + delta;
               const arts = new Set(t.artifactIds);
-              for (const id of extractArtifactIds(delta)) arts.add(id);
+              for (const id of extractArtifactIds(nextText)) arts.add(id);
               return { ...t, assistantText: nextText, artifactIds: Array.from(arts) };
             });
           } else if (frame.event === "tool_start") {
@@ -495,51 +531,95 @@ export function ChatWorkspace() {
 
   const handleSwitchSession = async (sessionId: string) => {
     if (!conn || busy) return;
-    await resumeSession(conn, sessionId);
-    await refreshAll(conn);
-    setDrawerOpen(false);
+    try {
+      setActionError("");
+      await resumeSession(conn, sessionId);
+      await refreshAll(conn);
+      setDrawerOpen(false);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : "切换会话失败");
+    }
   };
 
   const handleNewSession = async () => {
     if (!conn || busy) return;
-    await createSession(conn);
-    await refreshAll(conn);
-    setDrawerOpen(false);
+    try {
+      setActionError("");
+      await createSession(conn);
+      await refreshAll(conn);
+      setDrawerOpen(false);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : "新建会话失败");
+    }
   };
 
-  const handleAttachPrompt = async () => {
-    if (!conn) return;
-    const rel = window.prompt("输入当前工作区内的文件相对路径（如 README.md 或 notes.png）：");
-    if (!rel || !rel.trim()) return;
+  const handleAttachSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!conn || attachSubmitting) return;
+    const rel = attachPathInput.trim();
+    if (!rel) return;
+    setAttachSubmitting(true);
+    setActionError("");
     try {
-      await attachFile(conn, rel.trim());
+      await attachFile(conn, rel);
       const res = await listFiles(conn);
       setAttachedFiles(res.files);
+      setAttachPathInput("");
+      setAttachOpen(false);
     } catch (err) {
-      window.alert(err instanceof Error ? err.message : "附加文件失败");
+      setActionError(err instanceof Error ? err.message : "附加文件失败");
+    } finally {
+      setAttachSubmitting(false);
     }
   };
 
   const handleRevoke = async (bindingId: string) => {
     if (!conn) return;
-    await revokeFile(conn, bindingId);
-    const res = await listFiles(conn);
-    setAttachedFiles(res.files);
+    try {
+      setActionError("");
+      await revokeFile(conn, bindingId);
+      const res = await listFiles(conn);
+      setAttachedFiles(res.files);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : "撤销文件绑定失败");
+    }
   };
 
   const handleModeChange = async (mode: "default" | "strict" | "plan" | "turbo") => {
     if (!conn || busy) return;
-    await setPermissionMode(conn, mode);
-    const st = await fetchStatus(conn);
-    setStatus(st);
+    try {
+      setActionError("");
+      await setPermissionMode(conn, mode);
+      const st = await fetchStatus(conn);
+      setStatus(st);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : "切换权限模式失败");
+    }
   };
 
   const handleProfileChange = async (profile: string, thinking?: string) => {
     if (!conn || busy) return;
-    await selectModel(conn, { profile, thinking_level: thinking });
-    const [st, mdls] = await Promise.all([fetchStatus(conn), listModels(conn)]);
-    setStatus(st);
-    setModels(mdls);
+    try {
+      setActionError("");
+      await selectModel(conn, { profile, thinking_level: thinking });
+      const [st, mdls] = await Promise.all([fetchStatus(conn), listModels(conn)]);
+      setStatus(st);
+      setModels(mdls);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : "切换模型配置失败");
+    }
+  };
+
+  const handleMarkAllRead = async () => {
+    if (!conn) return;
+    try {
+      setActionError("");
+      await markInboxRead(conn);
+      const res = await listInbox(conn);
+      setInbox(res.notifications);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : "标记已读失败");
+    }
   };
 
   if (!conn) {
@@ -609,7 +689,7 @@ export function ChatWorkspace() {
           </button>
           <div className="min-w-0">
             <div className="flex items-center gap-2">
-              <span className="truncate text-[15px] font-semibold text-white">大肥鱼</span>
+              <span className="truncate text-[15px] font-semibold text-white">Personal Agent</span>
               {status?.permission_mode === "turbo" && (
                 <span className="inline-flex items-center gap-0.5 rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-amber-300">
                   <Zap className="h-2.5 w-2.5" />
@@ -710,11 +790,7 @@ export function ChatWorkspace() {
             {unreadCount > 0 && (
               <button
                 type="button"
-                onClick={async () => {
-                  await markInboxRead(conn);
-                  const res = await listInbox(conn);
-                  setInbox(res.notifications);
-                }}
+                onClick={() => void handleMarkAllRead()}
                 className="text-[11px] text-[#6ab2f2] hover:underline"
               >
                 全部已读
@@ -831,12 +907,26 @@ export function ChatWorkspace() {
             </div>
           )}
 
+          {actionError && (
+            <div className="flex items-center justify-between gap-3 rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-2 text-xs text-amber-200">
+              <span className="break-all">{actionError}</span>
+              <button
+                type="button"
+                onClick={() => setActionError("")}
+                className="shrink-0 text-amber-300 hover:text-white"
+                title="关闭提示"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          )}
+
           {turns.length === 0 && !connError && (
             <div className="py-20 text-center">
               <div className="mx-auto mb-3 flex h-14 w-14 items-center justify-center rounded-full bg-[#182533] text-[#6ab2f2] ring-1 ring-[#6ab2f2]/25">
                 <Bot className="h-7 w-7" />
               </div>
-              <p className="text-sm font-medium text-slate-200">大肥鱼已就绪</p>
+              <p className="text-sm font-medium text-slate-200">Personal Agent 已就绪</p>
               <p className="mt-1 text-xs text-[#6c7f92]">
                 工作区：{status?.workspace || "..."} · 支持 ego-browser、邮箱、代码与子代理编排
               </p>
@@ -892,12 +982,52 @@ export function ChatWorkspace() {
             </div>
           )}
 
+          {attachOpen && (
+            <form
+              onSubmit={handleAttachSubmit}
+              className="mb-2 flex items-center gap-2 rounded-xl border border-[#22303c] bg-[#0e1621] p-2"
+            >
+              <input
+                type="text"
+                autoFocus
+                value={attachPathInput}
+                onChange={(e) => setAttachPathInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Escape") {
+                    setAttachOpen(false);
+                  }
+                }}
+                placeholder="输入当前工作区内的文件相对路径（如 README.md 或 notes.png）"
+                className="flex-1 bg-transparent px-2 text-xs text-white placeholder-[#6c7f92] outline-none"
+              />
+              <button
+                type="submit"
+                disabled={attachSubmitting || !attachPathInput.trim()}
+                className="rounded-lg bg-[#2b5278] px-3 py-1 text-xs font-medium text-white hover:bg-[#386996] disabled:opacity-40"
+              >
+                {attachSubmitting ? "附加中..." : "附加"}
+              </button>
+              <button
+                type="button"
+                onClick={() => setAttachOpen(false)}
+                className="rounded-lg p-1 text-[#8ea1b5] hover:bg-white/[0.06] hover:text-white"
+                title="取消"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </form>
+          )}
+
           <div className="flex items-end gap-2">
             <button
               type="button"
-              onClick={handleAttachPrompt}
+              onClick={() => setAttachOpen((v) => !v)}
               disabled={busy}
-              className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full text-[#8ea1b5] transition hover:bg-white/[0.06] hover:text-white disabled:opacity-40"
+              className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-full transition disabled:opacity-40 ${
+                attachOpen
+                  ? "bg-[#2b5278] text-white"
+                  : "text-[#8ea1b5] hover:bg-white/[0.06] hover:text-white"
+              }`}
               title="附加工作区文件"
             >
               <Paperclip className="h-5 w-5" />
@@ -908,12 +1038,17 @@ export function ChatWorkspace() {
               value={input}
               onChange={(e) => setInput(e.target.value)}
               onKeyDown={(e) => {
-                if (e.key === "Enter" && !e.shiftKey) {
+                if (
+                  e.key === "Enter" &&
+                  !e.shiftKey &&
+                  !e.nativeEvent.isComposing &&
+                  e.keyCode !== 229
+                ) {
                   e.preventDefault();
                   void handleSend();
                 }
               }}
-              placeholder="发消息给大肥鱼... (Enter 发送，Shift+Enter 换行)"
+              placeholder="发消息给 Personal Agent... (Enter 发送，Shift+Enter 换行)"
               className="max-h-36 min-h-[40px] flex-1 resize-none rounded-2xl border border-[#22303c] bg-[#0e1621] px-4 py-2.5 text-[14px] leading-snug text-white placeholder-[#6c7f92] outline-none focus:border-[#5288c1]"
             />
 

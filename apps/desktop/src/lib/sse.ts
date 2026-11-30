@@ -117,3 +117,17 @@ export function formatTimeShort(tsMs: number): string {
   const d = new Date(tsMs || Date.now());
   return d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
 }
+
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
+
+export function isLoopbackHttpUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== "http:") {
+      return false;
+    }
+    return LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase());
+  } catch {
+    return false;
+  }
+}
