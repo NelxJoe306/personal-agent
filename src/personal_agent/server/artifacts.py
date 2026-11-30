@@ -16,7 +16,7 @@ _ARTIFACT_ID_RE = re.compile(r"^art_[0-9a-f]{16}$")
 # - `files` is intentionally EXCLUDED so attached files can ONLY be served via workspace-scoped active
 #   `file_bindings` (step 1), preventing cross-workspace /revoke bypass.
 # - `undo` is excluded so internal rollback snapshots are never exposed.
-_SERVABLE_NAMESPACES: tuple[str, ...] = ("screenshots", "web")
+_SERVABLE_NAMESPACES: tuple[str, ...] = ("screenshots", "web", "avatars")
 
 _SAFE_MIME_BY_SUFFIX: dict[str, str] = {
     ".png": "image/png",

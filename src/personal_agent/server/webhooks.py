@@ -17,7 +17,6 @@ from uuid import uuid4
 from pydantic import BaseModel, ConfigDict, Field
 
 from ..daemon.models import EventPriority, InboundEventSpec
-from ..daemon.notifiers import DeliveryResult
 from ..daemon.router import EventRouter
 from ..daemon.store import DaemonStore
 

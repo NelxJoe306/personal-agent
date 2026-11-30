@@ -2,24 +2,13 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
+from typing import Any
 
-from pi_python import ScriptedProvider
 from textual.pilot import Pilot
 from textual.widgets import Input, Static
 
-from personal_agent.paths import AgentPaths
 from personal_agent.permissions import PermissionRules
-from personal_agent.runtime import AgentRuntime
 from personal_agent.tui import PersonalAgentApp, SetupModal
-
-
-def _make_runtime(tmp_path: Path) -> AgentRuntime:
-    return AgentRuntime(
-        cwd=tmp_path,
-        paths=AgentPaths(home=tmp_path / "pa-home"),
-        provider=ScriptedProvider([]),
-        model="mock",
-    )
 
 
 async def _wait_for_approval(pilot: Pilot[None], bar: Static) -> None:
@@ -28,8 +17,8 @@ async def _wait_for_approval(pilot: Pilot[None], bar: Static) -> None:
             await pilot.pause(0.02)
 
 
-async def test_slash_suggestions_complete_skills_and_label_shadowed_prompts(tmp_path: Path) -> None:
-    runtime = _make_runtime(tmp_path)
+async def test_slash_suggestions_complete_skills_and_label_shadowed_prompts(make_runtime: Any) -> None:
+    runtime = make_runtime()
     skill_dir = runtime.paths.skills_dir / "deploy"
     skill_dir.mkdir(parents=True, exist_ok=True)
     (skill_dir / "SKILL.md").write_text(
@@ -87,8 +76,8 @@ async def test_slash_suggestions_complete_skills_and_label_shadowed_prompts(tmp_
         assert "内置命令" in detail and "重命名模板" in detail
 
 
-async def test_direct_resume_renders_persisted_title_literally(tmp_path: Path) -> None:
-    runtime = _make_runtime(tmp_path)
+async def test_direct_resume_renders_persisted_title_literally(tmp_path: Path, make_runtime: Any) -> None:
+    runtime = make_runtime()
     title = "[/b] [red] [A]"
     stored = runtime.store.create_session(tmp_path, title=title)
     app = PersonalAgentApp(runtime)
@@ -105,8 +94,8 @@ async def test_direct_resume_renders_persisted_title_literally(tmp_path: Path) -
         assert title in str(app.query_one("#top-model", Static).render())
 
 
-async def test_explicit_ask_in_tui_has_no_session_approval(tmp_path: Path) -> None:
-    runtime = _make_runtime(tmp_path)
+async def test_explicit_ask_in_tui_has_no_session_approval(make_runtime: Any) -> None:
+    runtime = make_runtime()
     runtime.permissions.rules = PermissionRules(ask=("Write(note.txt)",))
     app = PersonalAgentApp(runtime)
 
@@ -126,8 +115,8 @@ async def test_explicit_ask_in_tui_has_no_session_approval(tmp_path: Path) -> No
         assert not bar.has_class("visible")
 
 
-async def test_tui_session_approval_resolves_waiting_same_key(tmp_path: Path) -> None:
-    runtime = _make_runtime(tmp_path)
+async def test_tui_session_approval_resolves_waiting_same_key(make_runtime: Any) -> None:
+    runtime = make_runtime()
     runtime.set_permission_mode("strict")
     app = PersonalAgentApp(runtime)
 

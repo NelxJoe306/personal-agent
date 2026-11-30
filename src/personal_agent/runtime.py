@@ -20,7 +20,6 @@ from pi_python import (
     Hooks,
     ImageContent,
     Message,
-    RunLimits,
     SystemMessage,
     TextContent,
     ToolResult,
@@ -49,9 +48,7 @@ from .browser import (
     ensure_binary_dir_on_path,
 )
 from .daemon import (
-    ApprovalStatus,
     DaemonStore,
-    NotificationLevel,
     make_orchestrator_terminal_hook,
 )
 from .mail import (
@@ -109,18 +106,16 @@ from .storage import (
     SessionRecord,
     TaskCheckpointRecord,
 )
-from .documents import MAX_IMAGE_BYTES, _maybe_resize_image, detect_image_mime
+from .documents import (
+    IMAGE_SUFFIX_BY_MIME,
+    MAX_IMAGE_BYTES,
+    _maybe_resize_image,
+    detect_image_mime,
+)
 from .tools import UndoEntry, WorkspaceUndoStack, _resolve_in_workspace, create_coding_tools
 from .web_tools import create_web_tools
 
 ToolRole = Literal["interactive", "coding_worker", "verifier", "router"]
-
-_IMAGE_SUFFIX_BY_MIME: dict[str, str] = {
-    "image/png": ".png",
-    "image/jpeg": ".jpg",
-    "image/webp": ".webp",
-    "image/gif": ".gif",
-}
 
 BUILTIN_TOOL_NAMES: frozenset[str] = frozenset(
     {
@@ -318,6 +313,8 @@ class AgentRuntime:
         self._plan_listeners: list[Callable[[list[PlanItem]], Any]] = []
         self._subagent_listeners: list[SubagentEventCallback] = []
         self._subagent_seq: int = 0
+        self.active_bot_name: str = ""
+        self.active_bot_persona: str = ""
         self.extensions = ExtensionRegistry()
         self.extensions.register(self.harness)
         self.skills_ext = SkillsPromptsExtension(
@@ -573,6 +570,12 @@ class AgentRuntime:
             return f"injected/{model_part}{display_suffix} · thinking:{self._thinking_level}"
         return "未配置 (按 F2 或输入 /setup)"
 
+    def set_active_bot_persona(self, name: str = "", persona: str = "") -> None:
+        self.active_bot_name = name.strip()
+        self.active_bot_persona = persona.strip()
+        if self._agent is not None:
+            self._agent.system_prompt = self.effective_system_prompt()
+
     def effective_system_prompt(self) -> str:
         provider = self.active_provider_name or "unconfigured"
         configured = self.active_model_name or "unconfigured"
@@ -582,13 +585,26 @@ class AgentRuntime:
             if self._resolved_display_name and self._resolved_display_name != resolved
             else resolved
         )
+        tools_with_tiers = self.list_tools_with_tiers()
+        mounted_tool_names = {name for name, _tier, _desc in tools_with_tiers}
         tool_lines = [
             f"- {name} [{tier}]: {desc.splitlines()[0] if desc else ''}"
-            for name, tier, desc in self.list_tools_with_tiers()
+            for name, tier, desc in tools_with_tiers
         ]
         tools_block = "\n".join(tool_lines) if tool_lines else "- (none)"
-        skills_index = self.skills_ext.skills_index_prompt()
+        # Only inject Skills index when read_skill is actually mounted (avoids confusing read-only router role)
+        skills_index = (
+            self.skills_ext.skills_index_prompt() if "read_skill" in mounted_tool_names else ""
+        )
         skills_section = f"\n\n{skills_index}" if skills_index else ""
+        bot_identity_section = ""
+        if self.active_bot_name or self.active_bot_persona:
+            identity_lines = []
+            if self.active_bot_name:
+                identity_lines.append(f"- Bot Name: {self.active_bot_name}")
+            if self.active_bot_persona:
+                identity_lines.append(f"- Role & Persona: {self.active_bot_persona}")
+            bot_identity_section = "\n\nActive Bot Persona:\n" + "\n".join(identity_lines)
         if not self.allow_shell:
             shell_desc = "disabled for this run"
         elif self.sandbox_mode == "docker":
@@ -645,7 +661,7 @@ class AgentRuntime:
                 "  3. Handle simple 1-2 step local edits directly without dispatching a coding worktree."
             )
         return (
-            f"{self.system_prompt}\n\n"
+            f"{self.system_prompt}{bot_identity_section}\n\n"
             f"Runtime Identity (authoritative — when asked which model you are, report Active Model (API) and Configured Model verbatim):\n"
             f"- Workspace: {self.cwd}\n"
             f"- OS / Shell: {os_desc}\n"
@@ -1068,7 +1084,7 @@ class AgentRuntime:
                 raise ValueError(
                     f"File '{rel_posix}' is not a valid PNG, JPEG, WebP, or GIF image."
                 )
-            canonical_suffix = _IMAGE_SUFFIX_BY_MIME[mime]
+            canonical_suffix = IMAGE_SUFFIX_BY_MIME[mime]
             stored = await asyncio.to_thread(
                 runtime.blobs.put_bytes,
                 raw,
@@ -1234,7 +1250,11 @@ class AgentRuntime:
         return saved_name
 
     async def select_profile(
-        self, name: str, *, thinking_level: ThinkingLevel | str | None = None
+        self,
+        name: str,
+        *,
+        model: str | None = None,
+        thinking_level: ThinkingLevel | str | None = None,
     ) -> ModelProfile:
         clean = name.strip()
         if clean not in self.config.profiles:
@@ -1245,7 +1265,16 @@ class AgentRuntime:
             if thinking_level is not None
             else validate_thinking_level(target.thinking_level)
         )
-        updated = replace(target, thinking_level=validated_thinking)
+        clean_model = model.strip() if model is not None else ""
+        if clean_model and clean_model != target.model:
+            updated = replace(
+                target,
+                model=clean_model,
+                resolved_model="",
+                thinking_level=validated_thinking,
+            )
+        else:
+            updated = replace(target, thinking_level=validated_thinking)
         await self.apply_profile(updated, name=clean)
         return updated
 

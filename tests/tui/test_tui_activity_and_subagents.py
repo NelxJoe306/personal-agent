@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -26,16 +25,6 @@ from personal_agent.orchestrator.models import RunRecord, TaskRecord
 from personal_agent.paths import AgentPaths
 from personal_agent.runtime import AgentRuntime
 from personal_agent.tui import PersonalAgentApp
-
-
-def _init_git_repo(repo: Path) -> None:
-    repo.mkdir(parents=True, exist_ok=True)
-    subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
-    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True, capture_output=True)
-    subprocess.run(["git", "config", "user.name", "Test User"], cwd=repo, check=True, capture_output=True)
-    (repo / "README.md").write_text("# demo\n", encoding="utf-8")
-    subprocess.run(["git", "add", "README.md"], cwd=repo, check=True, capture_output=True)
-    subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
 
 
 @pytest.mark.asyncio
@@ -142,11 +131,11 @@ class _FakeStreamingExecutor:
 
 @pytest.mark.asyncio
 async def test_tui_renders_numbered_subagent_cards_with_live_thinking_without_polluting_parent(
-    tmp_path: Path,
+    tmp_path: Path, init_git_repo: Any
 ) -> None:
     """Background subagents render as collapsed Subagent #1, #2 cards with streamed thinking & zero parent leakage."""
     repo = tmp_path / "repo"
-    _init_git_repo(repo)
+    init_git_repo(repo)
     paths = AgentPaths(home=tmp_path / "pa-home")
     runtime = AgentRuntime(cwd=repo, paths=paths, provider=ScriptedProvider([]), model="mock")
 
@@ -360,7 +349,7 @@ async def test_subprocess_executor_handles_oversized_stderr_line_above_64kib(
 
 @pytest.mark.asyncio
 async def test_rework_emits_rework_status_redacts_cli_events_and_flushes_on_expand(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], init_git_repo: Any
 ) -> None:
     """PR #21 fixes #2, #3, #4: rework status != 'running', secret redaction in _emit_print_event, deferred TUI flush."""
     from pi_python import Event
@@ -386,7 +375,7 @@ async def test_rework_emits_rework_status_redacts_cli_events_and_flushes_on_expa
 
     # Fix #2: Failing attempt with rework budget emits status='rework', NOT 'running'
     repo = tmp_path / "repo-rework"
-    _init_git_repo(repo)
+    init_git_repo(repo)
     store = OrchestratorStore(tmp_path / "orch-rework.db")
     store.create_task(
         spec=TaskSpec(

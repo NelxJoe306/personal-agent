@@ -21,7 +21,15 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 
-from ..config import THINKING_LEVELS, validate_thinking_level
+from ..bots import BotStore
+from ..config import (
+    DEFAULT_CONTEXT_WINDOW,
+    PROVIDER_DEFAULTS,
+    THINKING_LEVELS,
+    ModelProfile,
+    update_config,
+    validate_thinking_level,
+)
 from ..daemon import (
     DaemonAlreadyRunningError,
     DeliveryResult,
@@ -32,6 +40,7 @@ from ..daemon import (
     load_daemon_config,
 )
 from ..daemon.router import EventRouter
+from ..documents import IMAGE_SUFFIX_BY_MIME, MAX_IMAGE_BYTES, detect_image_mime
 from ..mail import MailEventIngestor
 from ..orchestrator.models import SubagentEvent
 from ..permissions import PERMISSION_MODES, is_sensitive_workspace_path, redact_audit_text
@@ -180,29 +189,59 @@ class _GlobalEventHub:
 logger = logging.getLogger(__name__)
 
 
+def _serialize_notification(n: NotificationRecord, *, bot_id: str = "") -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "id": n.id,
+        "event_id": n.event_id,
+        "approval_id": n.approval_id,
+        "session_id": n.session_id,
+        "level": n.level.value,
+        "title": n.title,
+        "body": n.body,
+        "artifact_ids": list(n.artifact_ids),
+        "read_at": n.read_at,
+        "created_at": n.created_at,
+    }
+    if bot_id:
+        payload["bot_id"] = bot_id
+    return payload
+
+
+def _serialize_email_summary(m: Any) -> dict[str, Any]:
+    return {
+        "id": m.id,
+        "thread_id": m.thread_id,
+        "account_id": m.account_id,
+        "from": m.from_addr,
+        "subject": m.subject,
+        "snippet": m.snippet,
+        "received_at": m.received_at,
+        "is_outbound": m.is_outbound,
+    }
+
+
 class _ServerEventHubNotifier:
-    """Notifier plugin that broadcasts routed daemon notifications directly to /api/events SSE clients."""
+    """Notifier plugin that broadcasts routed daemon notifications directly to /api/events SSE clients and pushes to the push Bot."""
 
     name = "desktop_sse"
 
-    def __init__(self, hub: _GlobalEventHub) -> None:
+    def __init__(self, hub: _GlobalEventHub, bot_store: BotStore | None = None) -> None:
         self._hub = hub
+        self._bot_store = bot_store
 
     async def send(self, notification: NotificationRecord) -> DeliveryResult:
-        self._hub.publish(
-            "notification",
-            {
-                "id": notification.id,
-                "event_id": notification.event_id,
-                "approval_id": notification.approval_id,
-                "session_id": notification.session_id,
-                "level": notification.level.value,
-                "title": notification.title,
-                "body": notification.body,
-                "artifact_ids": list(notification.artifact_ids),
-                "created_at": notification.created_at,
-            },
-        )
+        push_bot_id = ""
+        if self._bot_store is not None:
+            try:
+                push_bot_id = await asyncio.to_thread(
+                    self._bot_store.append_push_to_bot,
+                    notification.title,
+                    notification.body,
+                    artifact_ids=notification.artifact_ids,
+                )
+            except Exception:
+                logger.debug("Failed appending notification to push Bot", exc_info=True)
+        self._hub.publish("notification", _serialize_notification(notification, bot_id=push_bot_id))
         return DeliveryResult(channel=self.name, ok=True, detail="broadcast to desktop SSE")
 
 
@@ -251,6 +290,7 @@ def create_server_app(
     allowed_origins = normalize_allowed_origins(cfg.allowed_origins)
 
     event_hub = _GlobalEventHub()
+    bot_store = BotStore(runtime.paths.bots_config_path, runtime.store, cwd=runtime.cwd)
     broker = ApprovalBroker(timeout_seconds=cfg.approval_timeout_seconds)
     runtime.set_approval_handler(broker.handle_approval)
 
@@ -440,11 +480,22 @@ def create_server_app(
             name: {
                 "provider": p.provider,
                 "model": p.model,
+                "base_url": p.base_url,
+                "has_api_key": bool(p.effective_api_key()),
                 "resolved_model": p.resolved_model,
                 "thinking_level": p.thinking_level,
                 "context_window": p.context_window,
             }
             for name, p in runtime.config.profiles.items()
+        }
+        providers_meta = {
+            k: {
+                "label": k,
+                "default_model": v["model"],
+                "default_base_url": v["base_url"],
+                "requires_key": bool(v.get("env_var")) and k != "magpie",
+            }
+            for k, v in PROVIDER_DEFAULTS.items()
         }
         return JSONResponse(
             {
@@ -454,8 +505,115 @@ def create_server_app(
                 "thinking_level": runtime._thinking_level,
                 "thinking_levels": list(THINKING_LEVELS),
                 "profiles": profiles,
+                "providers": providers_meta,
             }
         )
+
+    async def api_model_catalog(request: Request) -> JSONResponse:
+        if err := _require_auth(request):
+            return err
+        profile_name = request.query_params.get("profile", "").strip()
+        target_profile = (
+            runtime.config.profiles.get(profile_name)
+            if profile_name
+            else runtime.config.active
+        )
+        if target_profile is None:
+            return _json_error(404, f"Model profile not found: '{profile_name}'", code="not_found")
+        try:
+            models_list = await asyncio.wait_for(
+                runtime.fetch_available_models(target_profile),
+                timeout=15.0,
+            )
+        except Exception as exc:
+            return _json_error(502, f"Failed to fetch model catalog: {exc}", code="upstream_error")
+        return JSONResponse(
+            {
+                "profile": profile_name or runtime.config.active_profile or "",
+                "provider": target_profile.provider,
+                "models": models_list,
+            }
+        )
+
+    async def api_upsert_model_profile(request: Request) -> JSONResponse:
+        if err := _require_auth(request):
+            return err
+        if chat_busy[0]:
+            return _json_error(409, "Cannot modify model profiles while a chat turn is running.", code="busy")
+        try:
+            body = await _read_json_object(request)
+        except ValueError as exc:
+            return _json_error(400, str(exc), code="bad_request")
+        name = str(body.get("name", "")).strip()
+        provider = str(body.get("provider", "")).strip().lower()
+        model_id = str(body.get("model", "")).strip()
+        if not name or not model_id:
+            return _json_error(400, "Profile name and model are required.", code="bad_request")
+        if provider not in PROVIDER_DEFAULTS:
+            return _json_error(
+                400,
+                f"Unsupported provider '{provider}'. Choose one of: {', '.join(PROVIDER_DEFAULTS)}.",
+                code="bad_request",
+            )
+        existing = runtime.config.profiles.get(name)
+        base_url = str(body.get("base_url", "")).strip() or (
+            existing.base_url if existing is not None else PROVIDER_DEFAULTS[provider]["base_url"]
+        )
+        api_key = str(body.get("api_key", "")).strip()
+        if not api_key and existing is not None:
+            api_key = existing.api_key
+        thinking_raw = str(body.get("thinking_level", existing.thinking_level if existing else "medium")).strip()
+        try:
+            thinking = validate_thinking_level(thinking_raw)
+            ctx_raw = body.get("context_window", existing.context_window if existing else DEFAULT_CONTEXT_WINDOW)
+            ctx_window = max(4096, min(int(ctx_raw), 10_000_000))
+        except (TypeError, ValueError) as exc:
+            return _json_error(400, str(exc), code="bad_request")
+
+        prof = ModelProfile(
+            provider=provider,  # type: ignore[arg-type]
+            model=model_id,
+            base_url=base_url,
+            api_key=api_key,
+            thinking_level=thinking,
+            context_window=ctx_window,
+        )
+        try:
+            saved_name = await runtime.apply_profile(prof, name=name)
+        except Exception as exc:
+            return _json_error(400, str(exc), code="bad_request")
+        return JSONResponse(
+            {
+                "name": saved_name,
+                "provider": prof.provider,
+                "model": runtime.active_model_name,
+                "resolved_model": runtime.resolved_model_name,
+                "thinking_level": runtime._thinking_level,
+                "context_window": prof.context_window,
+                "has_api_key": bool(prof.effective_api_key()),
+            },
+            status_code=201,
+        )
+
+    async def api_delete_model_profile(request: Request) -> JSONResponse:
+        if err := _require_auth(request):
+            return err
+        if chat_busy[0]:
+            return _json_error(409, "Cannot delete a model profile while a chat turn is running.", code="busy")
+        name = request.path_params["profile_name"]
+        if name not in runtime.config.profiles:
+            return _json_error(404, f"Profile not found: {name}", code="not_found")
+        if len(runtime.config.profiles) <= 1:
+            return _json_error(400, "Cannot delete the last remaining model profile.", code="bad_request")
+        if runtime.config.active_profile == name:
+            return _json_error(400, "Switch to another profile before deleting the active one.", code="bad_request")
+
+        def _remove(cfg: Any) -> bool:
+            cfg.profiles.pop(name, None)
+            return True
+
+        runtime.config = update_config(runtime.paths, _remove, initial=runtime.config)
+        return JSONResponse({"deleted": name})
 
     async def api_select_model(request: Request) -> JSONResponse:
         if err := _require_auth(request):
@@ -475,8 +633,11 @@ def create_server_app(
         try:
             thinking_override = validate_thinking_level(str(thinking_raw)) if thinking_raw is not None else None
             await runtime.select_profile(target, model=model_override, thinking_level=thinking_override)
-        except (KeyError, ValueError) as exc:
+        except (KeyError, ValueError, RuntimeError) as exc:
             return _json_error(400, str(exc), code="bad_request")
+        except Exception as exc:
+            logger.warning("Unexpected error switching model profile '%s'", target, exc_info=True)
+            return _json_error(500, f"Failed to switch model profile: {exc}", code="internal_error")
         return JSONResponse(
             {
                 "active_profile": runtime.config.active_profile,
@@ -722,15 +883,25 @@ def create_server_app(
         if not message:
             return _json_error(400, "message cannot be empty.", code="bad_request")
         requested_sid = str(body.get("session_id", "")).strip()
+        requested_bot_id = str(body.get("bot_id", "")).strip()
         if chat_busy[0]:
             return _json_error(409, "Another chat turn is currently running.", code="busy")
         chat_busy[0] = True
 
         async def _stream() -> AsyncIterator[bytes]:
             try:
-                if requested_sid and requested_sid != runtime.session.id:
+                if requested_bot_id:
+                    bot = bot_store.get_bot(requested_bot_id)
+                    if bot is None:
+                        yield _sse_frame("error", {"message": f"Bot not found: {requested_bot_id}"})
+                        return
+                    runtime.set_active_bot_persona(bot.name, bot.persona)
+                    requested_sid_eff = bot.session_id
+                else:
+                    requested_sid_eff = requested_sid
+                if requested_sid_eff and requested_sid_eff != runtime.session.id:
                     try:
-                        await runtime.resume_session(requested_sid)
+                        await runtime.resume_session(requested_sid_eff)
                     except KeyError as exc:
                         yield _sse_frame("error", {"message": str(exc)})
                         return
@@ -822,8 +993,12 @@ def create_server_app(
                         _emit("turn_start", {"session_id": runtime.session.id, "user_message": message})
                         result = await runtime.prompt(message)
                         final_text = ""
+                        collected_errors: list[str] = [str(e) for e in (result.errors or []) if str(e).strip()]
                         for msg in reversed(result.messages):
                             if isinstance(msg, AssistantMessage):
+                                msg_err = getattr(msg, "error", None)
+                                if msg_err and str(msg_err).strip() and str(msg_err).strip() not in collected_errors:
+                                    collected_errors.append(str(msg_err).strip())
                                 text = "".join(b.text for b in msg.content if isinstance(b, TextContent)).strip()
                                 if text:
                                     final_text = text
@@ -848,7 +1023,7 @@ def create_server_app(
                             {
                                 "status": result.status,
                                 "final_text": final_text,
-                                "errors": [str(e) for e in (result.errors or [])],
+                                "errors": collected_errors,
                                 "session_id": runtime.session.id,
                             },
                         )
@@ -897,25 +1072,7 @@ def create_server_app(
         except ValueError as exc:
             return _json_error(400, str(exc), code="bad_request")
         notifs = runtime.daemon_store.list_notifications(unread_only=unread_only, limit=limit)
-        return JSONResponse(
-            {
-                "notifications": [
-                    {
-                        "id": n.id,
-                        "event_id": n.event_id,
-                        "approval_id": n.approval_id,
-                        "session_id": n.session_id,
-                        "level": n.level.value,
-                        "title": n.title,
-                        "body": n.body,
-                        "artifact_ids": list(n.artifact_ids),
-                        "read_at": n.read_at,
-                        "created_at": n.created_at,
-                    }
-                    for n in notifs
-                ]
-            }
-        )
+        return JSONResponse({"notifications": [_serialize_notification(n) for n in notifs]})
 
     async def api_inbox_read(request: Request) -> JSONResponse:
         if err := _require_auth(request):
@@ -1006,9 +1163,235 @@ def create_server_app(
         items = webhook_store.list_deliveries(source=source, limit=limit)
         return JSONResponse({"deliveries": [d.to_dict() for d in items]})
 
+    # --- Bot Identities, User Profile/Avatar & Home Dashboard ---
+
+    async def api_list_bots(request: Request) -> JSONResponse:
+        if err := _require_auth(request):
+            return err
+        user, bots = await asyncio.to_thread(bot_store.list_bots_enriched)
+        return JSONResponse({"user_profile": user.to_dict(), "bots": bots})
+
+    async def api_create_bot(request: Request) -> JSONResponse:
+        if err := _require_auth(request):
+            return err
+        try:
+            body = await _read_json_object(request)
+            bot = await asyncio.to_thread(
+                bot_store.create_bot,
+                name=str(body.get("name", "")),
+                tagline=str(body.get("tagline", "")),
+                avatar_shape=str(body.get("avatar_shape", "blob")),
+                avatar_color=str(body.get("avatar_color", "#3b82f6")),
+                persona=str(body.get("persona", "")),
+                pinned=bool(body.get("pinned", False)),
+                receives_push=bool(body.get("receives_push", False)),
+                preferred_profile=str(body.get("preferred_profile", "")),
+                preferred_model=str(body.get("preferred_model", "")),
+            )
+        except ValueError as exc:
+            return _json_error(400, str(exc), code="bad_request")
+        return JSONResponse({"bot": bot_store.enrich_bot(bot)}, status_code=201)
+
+    async def api_update_bot(request: Request) -> JSONResponse:
+        if err := _require_auth(request):
+            return err
+        bot_id = request.path_params["bot_id"]
+        try:
+            body = await _read_json_object(request)
+            bot = await asyncio.to_thread(bot_store.update_bot, bot_id, body)
+        except KeyError as exc:
+            return _json_error(404, str(exc), code="not_found")
+        except ValueError as exc:
+            return _json_error(400, str(exc), code="bad_request")
+        if bot.session_id == runtime.session.id:
+            runtime.set_active_bot_persona(bot.name, bot.persona)
+        return JSONResponse({"bot": bot_store.enrich_bot(bot)})
+
+    async def api_delete_bot(request: Request) -> JSONResponse:
+        if err := _require_auth(request):
+            return err
+        if chat_busy[0]:
+            return _json_error(409, "Cannot delete a Bot while a chat turn is running.", code="busy")
+        bot_id = request.path_params["bot_id"]
+        existing = await asyncio.to_thread(bot_store.get_bot, bot_id)
+        try:
+            await asyncio.to_thread(bot_store.delete_bot, bot_id)
+        except KeyError as exc:
+            return _json_error(404, str(exc), code="not_found")
+        except ValueError as exc:
+            return _json_error(400, str(exc), code="bad_request")
+        if existing is not None and existing.session_id == runtime.session.id:
+            runtime.set_active_bot_persona("", "")
+        return JSONResponse({"deleted": bot_id})
+
+    async def api_activate_bot(request: Request) -> JSONResponse:
+        if err := _require_auth(request):
+            return err
+        if chat_busy[0]:
+            return _json_error(409, "Cannot switch Bot while a chat turn is running.", code="busy")
+        bot_id = request.path_params["bot_id"]
+        bot = await asyncio.to_thread(bot_store.get_bot, bot_id)
+        if bot is None:
+            return _json_error(404, f"Bot not found: {bot_id}", code="not_found")
+        try:
+            _rec, msgs = await runtime.resume_session(bot.session_id)
+        except KeyError:
+            bot = await asyncio.to_thread(bot_store.reset_bot_session, bot_id)
+            _rec, msgs = await runtime.resume_session(bot.session_id)
+        runtime.set_active_bot_persona(bot.name, bot.persona)
+        # Switch to Bot's preferred model profile if configured and valid
+        if bot.preferred_profile and bot.preferred_profile in runtime.config.profiles:
+            need_profile = runtime.config.active_profile != bot.preferred_profile
+            need_model = bool(bot.preferred_model and runtime.active_model_name != bot.preferred_model)
+            if need_profile or need_model:
+                try:
+                    await runtime.select_profile(
+                        bot.preferred_profile,
+                        model=bot.preferred_model or None,
+                    )
+                except Exception:
+                    logger.debug("Bot preferred model switch skipped", exc_info=True)
+        return JSONResponse(
+            {
+                "bot": bot_store.enrich_bot(bot),
+                "messages": [_serialize_message(m) for m in msgs[-200:]],
+            }
+        )
+
+    async def api_reset_bot(request: Request) -> JSONResponse:
+        if err := _require_auth(request):
+            return err
+        if chat_busy[0]:
+            return _json_error(409, "Cannot reset Bot while a chat turn is running.", code="busy")
+        bot_id = request.path_params["bot_id"]
+        try:
+            bot = await asyncio.to_thread(bot_store.reset_bot_session, bot_id)
+        except KeyError as exc:
+            return _json_error(404, str(exc), code="not_found")
+        await runtime.resume_session(bot.session_id)
+        runtime.set_active_bot_persona(bot.name, bot.persona)
+        return JSONResponse({"bot": bot_store.enrich_bot(bot)})
+
+    async def api_get_profile(request: Request) -> JSONResponse:
+        if err := _require_auth(request):
+            return err
+        user, _ = await asyncio.to_thread(bot_store.load)
+        return JSONResponse({"user_profile": user.to_dict()})
+
+    async def api_update_profile(request: Request) -> JSONResponse:
+        if err := _require_auth(request):
+            return err
+        try:
+            body = await _read_json_object(request)
+            user = await asyncio.to_thread(
+                bot_store.update_user_profile,
+                name=str(body["name"]) if "name" in body else None,
+                avatar_artifact_id=str(body["avatar_artifact_id"]) if "avatar_artifact_id" in body else None,
+                avatar_color=str(body["avatar_color"]) if "avatar_color" in body else None,
+            )
+        except ValueError as exc:
+            return _json_error(400, str(exc), code="bad_request")
+        return JSONResponse({"user_profile": user.to_dict()})
+
+    async def api_upload_avatar(request: Request) -> JSONResponse:
+        if err := _require_auth(request):
+            return err
+        buf = bytearray()
+        async for chunk in request.stream():
+            buf.extend(chunk)
+            if len(buf) > MAX_UPLOAD_BODY_BYTES:
+                return _json_error(413, "Avatar upload exceeds maximum allowed size.", code="payload_too_large")
+        try:
+            body = json.loads(bytes(buf).decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            return _json_error(400, f"Invalid JSON body: {exc}", code="bad_request")
+        if not isinstance(body, dict):
+            return _json_error(400, "JSON body must be an object.", code="bad_request")
+        b64_data = str(body.get("content_base64", "")).strip()
+        if not b64_data:
+            return _json_error(400, "content_base64 is required.", code="bad_request")
+        try:
+            raw_bytes = base64.b64decode(b64_data, validate=True)
+        except (binascii.Error, ValueError):
+            return _json_error(400, "Invalid base64 image data.", code="bad_request")
+        if len(raw_bytes) > MAX_IMAGE_BYTES:
+            return _json_error(413, f"Avatar image exceeds {MAX_IMAGE_BYTES} bytes.", code="payload_too_large")
+        mime = detect_image_mime(raw_bytes)
+        if mime is None:
+            return _json_error(400, "Avatar must be a valid PNG, JPEG, WebP, or GIF image.", code="bad_request")
+        stored = await asyncio.to_thread(
+            runtime.blobs.put_bytes,
+            raw_bytes,
+            namespace="avatars",
+            suffix=IMAGE_SUFFIX_BY_MIME[mime],
+        )
+        target = str(body.get("target", "user")).strip() or "user"
+        if target == "user":
+            user = await asyncio.to_thread(bot_store.update_user_profile, avatar_artifact_id=stored.artifact_id)
+            return JSONResponse({"artifact_id": stored.artifact_id, "user_profile": user.to_dict()}, status_code=201)
+        try:
+            bot = await asyncio.to_thread(bot_store.update_bot, target, {"avatar_artifact_id": stored.artifact_id})
+        except KeyError as exc:
+            return _json_error(404, str(exc), code="not_found")
+        return JSONResponse({"artifact_id": stored.artifact_id, "bot": bot_store.enrich_bot(bot)}, status_code=201)
+
+    async def api_home_dashboard(request: Request) -> JSONResponse:
+        if err := _require_auth(request):
+            return err
+        user, _ = await asyncio.to_thread(bot_store.load)
+        recent_emails_raw = await asyncio.to_thread(runtime.mail_store.search_messages, "", limit=5)
+        notifs = await asyncio.to_thread(runtime.daemon_store.list_notifications, limit=10)
+        counts = await asyncio.to_thread(runtime.daemon_store.summary_counts)
+        return JSONResponse(
+            {
+                "workspace": str(runtime.cwd),
+                "user_profile": user.to_dict(),
+                "mail_configured": bool(runtime.mail_config.accounts),
+                "recent_emails": [_serialize_email_summary(m) for m in recent_emails_raw],
+                "notifications": [_serialize_notification(n) for n in notifs],
+                "unread_notifications": int(counts.get("unread_notifications", 0)),
+                "pending_approvals": len(broker.list_pending()),
+                "browser": runtime.probe_browser_status().to_dict(),
+            }
+        )
+
+    async def api_mail_sync_now(request: Request) -> JSONResponse:
+        if err := _require_auth(request):
+            return err
+        adapters = runtime.get_mail_adapters()
+        synced_total = 0
+        errors: list[str] = []
+        for aid, ad in adapters.items():
+            if getattr(getattr(ad, "account", None), "adapter", "") != "imap_smtp":
+                continue
+            try:
+                new_msgs = await asyncio.wait_for(ad.sync_and_enqueue(runtime.mail_store, None), timeout=15.0)
+                synced_total += len(new_msgs)
+            except Exception as exc:
+                errors.append(f"{aid}: {type(exc).__name__}: {exc}")
+        recent = await asyncio.to_thread(runtime.mail_store.search_messages, "", limit=5)
+        return JSONResponse(
+            {
+                "synced_count": synced_total,
+                "errors": errors,
+                "recent_emails": [_serialize_email_summary(m) for m in recent],
+            }
+        )
+
     routes = [
         Route("/health", health, methods=["GET"]),
         Route("/api/status", api_status, methods=["GET"]),
+        Route("/api/home", api_home_dashboard, methods=["GET"]),
+        Route("/api/mail/sync", api_mail_sync_now, methods=["POST"]),
+        Route("/api/bots", api_list_bots, methods=["GET"]),
+        Route("/api/bots", api_create_bot, methods=["POST"]),
+        Route("/api/bots/{bot_id}", api_update_bot, methods=["PATCH"]),
+        Route("/api/bots/{bot_id}", api_delete_bot, methods=["DELETE"]),
+        Route("/api/bots/{bot_id}/activate", api_activate_bot, methods=["POST"]),
+        Route("/api/bots/{bot_id}/reset", api_reset_bot, methods=["POST"]),
+        Route("/api/profile", api_get_profile, methods=["GET"]),
+        Route("/api/profile", api_update_profile, methods=["PATCH"]),
+        Route("/api/profile/avatar", api_upload_avatar, methods=["POST"]),
         Route("/api/sessions", api_list_sessions, methods=["GET"]),
         Route("/api/sessions", api_create_session, methods=["POST"]),
         Route("/api/sessions/{session_id}/messages", api_session_messages, methods=["GET"]),
@@ -1016,7 +1399,10 @@ def create_server_app(
         Route("/api/sessions/{session_id}", api_rename_session, methods=["PATCH"]),
         Route("/api/sessions/{session_id}/clear", api_clear_session, methods=["POST"]),
         Route("/api/models", api_list_models, methods=["GET"]),
+        Route("/api/models/catalog", api_model_catalog, methods=["GET"]),
         Route("/api/models/select", api_select_model, methods=["POST"]),
+        Route("/api/models/profiles", api_upsert_model_profile, methods=["POST"]),
+        Route("/api/models/profiles/{profile_name}", api_delete_model_profile, methods=["DELETE"]),
         Route("/api/mode", api_set_mode, methods=["POST"]),
         Route("/api/files", api_list_files, methods=["GET"]),
         Route("/api/files/attach", api_attach_file, methods=["POST"]),
@@ -1057,19 +1443,19 @@ def create_server_app(
                         for n in reversed(latest):
                             if n.id not in seen_ids:
                                 seen_ids.add(n.id)
+                                push_bot_id = ""
+                                try:
+                                    push_bot_id = await asyncio.to_thread(
+                                        bot_store.append_push_to_bot,
+                                        n.title,
+                                        n.body,
+                                        artifact_ids=n.artifact_ids,
+                                    )
+                                except Exception:
+                                    logger.debug("Notification tailer failed appending to push Bot", exc_info=True)
                                 event_hub.publish(
                                     "notification",
-                                    {
-                                        "id": n.id,
-                                        "event_id": n.event_id,
-                                        "approval_id": n.approval_id,
-                                        "session_id": n.session_id,
-                                        "level": n.level.value,
-                                        "title": n.title,
-                                        "body": n.body,
-                                        "artifact_ids": list(n.artifact_ids),
-                                        "created_at": n.created_at,
-                                    },
+                                    _serialize_notification(n, bot_id=push_bot_id),
                                 )
                     except Exception:
                         logger.debug("Notification tailer poll error", exc_info=True)
@@ -1109,7 +1495,7 @@ def create_server_app(
                         store=runtime.daemon_store,
                         router_handler=router_handler,
                         ingestors=mail_ingestors,
-                        notifiers=[*base_notifiers, _ServerEventHubNotifier(event_hub)],
+                        notifiers=[*base_notifiers, _ServerEventHubNotifier(event_hub, bot_store)],
                     )
                     await daemon_runner.run_forever(stop_ev)
                 except DaemonAlreadyRunningError:
@@ -1149,7 +1535,7 @@ def create_server_app(
         CORSMiddleware,
         allow_origins=list(allowed_origins),
         allow_credentials=False,
-        allow_methods=["GET", "POST", "PATCH", "OPTIONS"],
+        allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
         allow_headers=["Authorization", "Content-Type"],
         expose_headers=["Content-Disposition"],
     )
@@ -1158,6 +1544,7 @@ def create_server_app(
     app.state.approval_broker = broker
     app.state.webhook_store = webhook_store
     app.state.event_hub = event_hub
+    app.state.bot_store = bot_store
     return app
 
 

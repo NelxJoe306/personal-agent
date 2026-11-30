@@ -112,6 +112,9 @@ def _environment_api_key(provider: ProviderKind, base_url: str) -> str:
     return os.environ.get(PROVIDER_DEFAULTS[provider]["env_var"], "").strip()
 
 
+DEFAULT_CONTEXT_WINDOW = 1_000_000
+
+
 @dataclass(slots=True)
 class ModelProfile:
     provider: ProviderKind = "magpie"
@@ -119,7 +122,7 @@ class ModelProfile:
     base_url: str = "http://127.0.0.1:3425/v1"
     api_key: str = ""
     thinking_level: ThinkingLevel = "off"
-    context_window: int = 128_000
+    context_window: int = DEFAULT_CONTEXT_WINDOW
     max_tokens: int = 8_192
     resolved_model: str = ""
     fallback_profiles: list[str] = field(default_factory=list)
@@ -281,7 +284,7 @@ def _parse_profile(raw: dict[str, Any], *, secret_key: str = "") -> ModelProfile
         base_url=str(raw.get("base_url", "")).strip(),
         api_key=secret_key or inline_key,
         thinking_level=thinking,  # type: ignore[arg-type]
-        context_window=int(raw.get("context_window", 128_000)),
+        context_window=int(raw.get("context_window", DEFAULT_CONTEXT_WINDOW)),
         max_tokens=int(raw.get("max_tokens", 8_192)),
         resolved_model=str(raw.get("resolved_model", "")).strip(),
         fallback_profiles=fallbacks,
@@ -539,6 +542,7 @@ def build_provider_and_model(profile: ModelProfile) -> tuple[Any, Any]:
             context_window=max(4096, profile.context_window),
             max_tokens=max(256, profile.max_tokens),
             reasoning=validate_thinking_level(profile.thinking_level) != "off",
+            input=("text", "image"),
         )
         return provider, model
 

@@ -13,7 +13,6 @@ from pi_python import (
     ModelEvent,
     ModelRequest,
     ScriptedProvider,
-    TextContent,
     UserMessage,
 )
 
