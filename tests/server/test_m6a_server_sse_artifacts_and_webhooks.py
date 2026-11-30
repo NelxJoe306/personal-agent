@@ -583,11 +583,18 @@ async def test_share_image_tool_registers_screenshot_and_file_upload_supports_re
         art_id = art_ids[0]
         assert art_id.startswith("art_")
 
-        # Artifact endpoint serves the screenshot as image/png
+        # Artifact endpoint serves the screenshot as image/png with safe Content-Disposition
         img_resp = await client.get(f"/api/artifacts/{art_id}", headers=auth)
         assert img_resp.status_code == 200
         assert img_resp.headers["content-type"].startswith("image/png")
+        assert "filename=" in img_resp.headers.get("content-disposition", "")
         assert img_resp.content == png_bytes
+
+        # Reading a workspace image via `read` also auto-registers screenshot artifact_id for Desktop inline display
+        read_tool = next(t for t in rt._tools if t.name == "read")
+        read_res = await read_tool.execute({"path": "capture.png"}, None)
+        read_text = read_res.content[0].text
+        assert f"artifact_id={art_id}" in read_text
 
         # POST /api/files/upload: drag-and-drop / clipboard paste upload + /revoke
         up_resp = await client.post(

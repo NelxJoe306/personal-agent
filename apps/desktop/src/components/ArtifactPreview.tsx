@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   ChevronLeft,
   ChevronRight,
@@ -52,13 +52,47 @@ export function ArtifactGallery({ conn, artifactIds }: ArtifactGalleryProps) {
   const [lightboxId, setLightboxId] = useState<string | null>(null);
   const [actualSize, setActualSize] = useState(false);
 
+  const fetchedRef = useRef<Set<string>>(new Set());
+  const urlsRef = useRef<Map<string, string>>(new Map());
+  const mountedRef = useRef<boolean>(true);
+  const connKey = `${conn.url}|${conn.token}`;
+  const prevConnKeyRef = useRef<string>(connKey);
+
+  // Revoke all blob URLs strictly on unmount
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      for (const u of urlsRef.current.values()) {
+        URL.revokeObjectURL(u);
+      }
+      urlsRef.current.clear();
+      fetchedRef.current.clear();
+    };
+  }, []);
+
+  // Reset cache only if connection identity changes
+  useEffect(() => {
+    if (prevConnKeyRef.current !== connKey) {
+      prevConnKeyRef.current = connKey;
+      for (const u of urlsRef.current.values()) {
+        URL.revokeObjectURL(u);
+      }
+      urlsRef.current.clear();
+      fetchedRef.current.clear();
+      setItems({});
+    }
+  }, [connKey]);
+
   const idsKey = artifactIds.join(",");
 
   useEffect(() => {
-    let active = true;
-    const createdUrls: string[] = [];
-
     for (const artId of artifactIds) {
+      if (fetchedRef.current.has(artId)) {
+        continue;
+      }
+      fetchedRef.current.add(artId);
+
       setItems((prev) =>
         prev[artId]
           ? prev
@@ -76,9 +110,11 @@ export function ArtifactGallery({ conn, artifactIds }: ArtifactGalleryProps) {
 
       fetchArtifactBlob(conn, artId)
         .then(({ blob, contentType, filename }) => {
-          if (!active) return;
+          if (!mountedRef.current) return;
           const url = URL.createObjectURL(blob);
-          createdUrls.push(url);
+          const oldUrl = urlsRef.current.get(artId);
+          if (oldUrl) URL.revokeObjectURL(oldUrl);
+          urlsRef.current.set(artId, url);
           setItems((prev) => ({
             ...prev,
             [artId]: {
@@ -91,7 +127,7 @@ export function ArtifactGallery({ conn, artifactIds }: ArtifactGalleryProps) {
           }));
         })
         .catch((err) => {
-          if (!active) return;
+          if (!mountedRef.current) return;
           const status = err instanceof ApiError && err.status === 410 ? "revoked" : "missing";
           setItems((prev) => ({
             ...prev,
@@ -105,15 +141,8 @@ export function ArtifactGallery({ conn, artifactIds }: ArtifactGalleryProps) {
           }));
         });
     }
-
-    return () => {
-      active = false;
-      for (const u of createdUrls) {
-        URL.revokeObjectURL(u);
-      }
-    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [conn, idsKey]);
+  }, [connKey, idsKey]);
 
   const ordered = artifactIds.map((id) => items[id]).filter(Boolean);
   const readyImages = ordered.filter(

@@ -378,6 +378,7 @@ def create_coding_tools(
                 pages=pages,
                 as_images=as_images,
                 blobs=blobs,
+                register_screenshot_artifact=True,
             )
             if rich is not None:
                 return rich

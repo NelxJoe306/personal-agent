@@ -595,12 +595,14 @@ def create_server_app(
             return _json_error(410, str(exc), code="revoked")
         except FileNotFoundError as exc:
             return _json_error(404, str(exc), code="not_found")
+        safe_filename = re.sub(r'[^A-Za-z0-9._-]', "_", Path(art.filename).name) or f"{art.artifact_id}"
         return Response(
             content=art.data,
             media_type=art.media_type,
             headers={
                 "X-Content-Type-Options": "nosniff",
                 "Content-Security-Policy": "default-src 'none'; sandbox",
+                "Content-Disposition": f'inline; filename="{safe_filename}"',
                 "Cache-Control": "private, no-store",
                 "ETag": f'"{art.sha256}"',
             },
@@ -1011,6 +1013,7 @@ def create_server_app(
         allow_credentials=False,
         allow_methods=["GET", "POST", "PATCH", "OPTIONS"],
         allow_headers=["Authorization", "Content-Type"],
+        expose_headers=["Content-Disposition"],
     )
     app.state.token = token
     app.state.runtime = runtime
