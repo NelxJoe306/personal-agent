@@ -128,7 +128,20 @@ def _maybe_resize_image(raw: bytes, mime: str) -> tuple[bytes, str]:
         return raw, mime
 
 
-def build_image_tool_result(raw: bytes, *, label: str) -> ToolResult:
+_IMAGE_SUFFIX_BY_MIME: dict[str, str] = {
+    "image/png": ".png",
+    "image/jpeg": ".jpg",
+    "image/webp": ".webp",
+    "image/gif": ".gif",
+}
+
+
+def build_image_tool_result(
+    raw: bytes,
+    *,
+    label: str,
+    blobs: LocalBlobStore | None = None,
+) -> ToolResult:
     if len(raw) > MAX_IMAGE_BYTES:
         raise ValueError(
             f"Image '{label}' is too large ({len(raw)} bytes; max {MAX_IMAGE_BYTES} bytes)."
@@ -136,12 +149,16 @@ def build_image_tool_result(raw: bytes, *, label: str) -> ToolResult:
     mime = detect_image_mime(raw)
     if mime is None:
         raise ValueError(f"File '{label}' does not have valid PNG/JPEG/WEBP/GIF image headers.")
+    artifact_suffix = ""
+    if blobs is not None:
+        stored = blobs.put_bytes(raw, namespace="screenshots", suffix=_IMAGE_SUFFIX_BY_MIME[mime])
+        artifact_suffix = f", artifact_id={stored.artifact_id}"
     optimized, out_mime = _maybe_resize_image(raw, mime)
     b64 = base64.b64encode(optimized).decode("ascii")
     size_kb = max(1, round(len(optimized) / 1024))
     return ToolResult(
         content=[
-            TextContent(f"# Image: {label} ({out_mime}, {size_kb} KB)"),
+            TextContent(f"# Image: {label} ({out_mime}, {size_kb} KB{artifact_suffix})"),
             ImageContent(data=b64, mime_type=out_mime),
         ]
     )
@@ -401,6 +418,7 @@ def read_rich_document(
     pages: str = "",
     as_images: bool = False,
     blobs: LocalBlobStore | None = None,
+    register_screenshot_artifact: bool = False,
 ) -> ToolResult | str | None:
     """Handle images (ImageContent), Office docs (.docx/.pptx/.xlsx -> Markdown), and PDFs (text or page images).
 
@@ -413,7 +431,11 @@ def read_rich_document(
     check_rich_document_size(len(raw), filename=filename, label=label)
 
     if ext in IMAGE_EXTENSIONS:
-        return build_image_tool_result(raw, label=label)
+        return build_image_tool_result(
+            raw,
+            label=label,
+            blobs=blobs if register_screenshot_artifact else None,
+        )
 
     if ext in PDF_EXTENSIONS:
         if as_images:

@@ -528,3 +528,184 @@ async def test_pr32_review_fixes_cross_workspace_revoke_ipv6_url_busy_lock_valid
         await asyncio.wait_for(srv_task, timeout=5.0)
         sock.close()
 
+
+@pytest.mark.asyncio
+async def test_share_image_tool_registers_screenshot_and_file_upload_supports_revoke(
+    tmp_path: Path,
+    agent_paths: AgentPaths,
+    make_runtime: Any,
+) -> None:
+    import base64
+    from pi_python import ToolCall
+
+    ws = tmp_path / "ws_media"
+    ws.mkdir()
+
+    # Valid minimal 1x1 PNG
+    png_bytes = base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a8b8AAAAASUVORK5CYII="
+    )
+    (ws / "capture.png").write_bytes(png_bytes)
+    (ws / "fake.png").write_text("not really a png", encoding="utf-8")
+    outside_png = tmp_path / "outside.png"
+    outside_png.write_bytes(png_bytes)
+
+    provider = ScriptedProvider(
+        [
+            AssistantMessage(
+                content=[ToolCall(id="call_img_1", name="share_image", arguments={"path": "capture.png", "caption": "GitHub check"})],
+                stop_reason="tool_use",
+            ),
+            AssistantMessage.text("截图已附上，请查看下方预览。"),
+        ]
+    )
+    rt = make_runtime(cwd=ws, paths=agent_paths, provider=provider, model="mock")
+    share_tool = next(t for t in rt._tools if t.name == "share_image")
+
+    # Security checks on share_image
+    with pytest.raises(ValueError, match="not a valid PNG"):
+        await share_tool.execute({"path": "fake.png"}, None)
+    with pytest.raises(ValueError, match="escapes workspace"):
+        await share_tool.execute({"path": "../outside.png"}, None)
+
+    token = "media-token-123"
+    app = create_server_app(rt, config=ServerConfig(token=token))
+    auth = {"Authorization": f"Bearer {token}"}
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8765") as client:
+        resp = await client.post("/api/chat/stream", headers=auth, json={"message": "截个图发我"})
+        assert resp.status_code == 200
+        frames = _parse_sse_events(resp.text)
+        tool_ends = [data for ev, data in frames if ev == "tool_end" and data.get("tool_name") == "share_image"]
+        assert len(tool_ends) == 1, f"unexpected frames: {frames}"
+        art_ids = tool_ends[0].get("artifact_ids") or []
+        assert len(art_ids) == 1
+        art_id = art_ids[0]
+        assert art_id.startswith("art_")
+
+        # Artifact endpoint serves the screenshot as image/png with safe Content-Disposition
+        img_resp = await client.get(f"/api/artifacts/{art_id}", headers=auth)
+        assert img_resp.status_code == 200
+        assert img_resp.headers["content-type"].startswith("image/png")
+        assert "filename=" in img_resp.headers.get("content-disposition", "")
+        assert img_resp.content == png_bytes
+
+        # Reading a workspace image via `read` also auto-registers screenshot artifact_id for Desktop inline display
+        read_tool = next(t for t in rt._tools if t.name == "read")
+        read_res = await read_tool.execute({"path": "capture.png"}, None)
+        read_text = read_res.content[0].text
+        assert f"artifact_id={art_id}" in read_text
+
+        # POST /api/files/upload: drag-and-drop / clipboard paste upload + /revoke
+        up_resp = await client.post(
+            "/api/files/upload",
+            headers=auth,
+            json={
+                "filename": "clipboard-shot.png",
+                "content_base64": base64.b64encode(png_bytes).decode("ascii"),
+                "mime": "image/png",
+            },
+        )
+        assert up_resp.status_code == 201
+        up_data = up_resp.json()
+        assert up_data["filename"] == "clipboard-shot.png"
+        up_art = up_data["artifact_id"]
+        assert (await client.get(f"/api/artifacts/{up_art}", headers=auth)).content == png_bytes
+
+        # Sensitive secret filenames must be hard-denied (403)
+        bad_env = await client.post(
+            "/api/files/upload",
+            headers=auth,
+            json={"filename": ".env", "content_base64": base64.b64encode(b"SECRET=1").decode("ascii")},
+        )
+        assert bad_env.status_code == 403
+
+        # Revoking uploaded file immediately returns 410 Gone
+        rev = await client.post(f"/api/files/{up_data['id']}/revoke", headers=auth)
+        assert rev.status_code == 200
+        assert (await client.get(f"/api/artifacts/{up_art}", headers=auth)).status_code == 410
+
+
+@pytest.mark.asyncio
+async def test_server_embedded_daemon_ingests_imap_mail_and_pushes_sse_notification(
+    tmp_path: Path,
+    agent_paths: AgentPaths,
+    make_runtime: Any,
+) -> None:
+    from email.message import EmailMessage
+    from personal_agent.mail.adapters import build_email_received_event
+    from personal_agent.mail.models import RawInboundMessage
+
+    acc = MailAccountConfig(
+        id="srv_idle_mail",
+        adapter="imap_smtp",
+        email_address="bot@mybox.example",
+        imap_host="imap.example.com",
+        smtp_host="smtp.example.com",
+        password="secret",
+        idle_enabled=False,
+        poll_interval_seconds=1.0,
+        requires_router_llm=False,
+    )
+    eml = EmailMessage()
+    eml["Message-ID"] = "<auto-1@example.com>"
+    eml["From"] = "Boss <boss@example.com>"
+    eml["To"] = "bot@mybox.example"
+    eml["Subject"] = "Auto Push Test"
+    eml["Date"] = "Mon, 30 Nov 2026 09:40:00 +0000"
+    eml.set_content("Please notify desktop immediately!")
+    raw_bytes = eml.as_bytes()
+
+    class _FakeMailAdapter:
+        def __init__(self, account: MailAccountConfig) -> None:
+            self.account = account
+            self.account_id = account.id
+
+        async def sync_and_enqueue(self, store: Any, enqueue: Any = None) -> list[Any]:
+            rec, created = store.ingest_raw_email(
+                RawInboundMessage(
+                    account_id=self.account.id,
+                    provider_msg_id="<auto-1@example.com>",
+                    raw_eml=raw_bytes,
+                    provider_uid=1,
+                    uid_validity=901,
+                    folder="INBOX",
+                )
+            )
+            if enqueue is not None:
+                enqueue(build_email_received_event(rec, requires_router_llm=False))
+            return [rec] if created else []
+
+        async def watch_and_enqueue(self, stop_event: asyncio.Event, store: Any, enqueue: Any) -> None:
+            await self.sync_and_enqueue(store, enqueue)
+            await stop_event.wait()
+
+    adapter = _FakeMailAdapter(acc)
+    rt = make_runtime(
+        cwd=tmp_path,
+        paths=agent_paths,
+        mail_config=MailConfig(accounts=(acc,)),
+        mail_adapters={"srv_idle_mail": adapter},
+    )
+    app = create_server_app(
+        rt,
+        config=ServerConfig(token="daemon-tok", embedded_daemon=True),
+    )
+
+    received: list[tuple[str, dict[str, Any]]] = []
+    q = app.state.event_hub.subscribe()
+    try:
+        async with app.router.lifespan_context(app):
+            # Embedded daemon ingests IMAP mail -> routes via EventRouter -> pushes notification to SSE hub
+            ev_name, payload = await asyncio.wait_for(q.get(), timeout=5.0)
+            received.append((ev_name, payload))
+    finally:
+        app.state.event_hub.unsubscribe(q)
+
+    assert len(received) == 1
+    assert received[0][0] == "notification"
+    assert "Auto Push Test" in received[0][1]["title"]
+    # Also persisted into mail.db and daemon.db notifications inbox
+    assert len(rt.mail_store.search_messages("Auto Push")) == 1
+    assert any("Auto Push Test" in n.title for n in rt.daemon_store.list_notifications(limit=10))
+

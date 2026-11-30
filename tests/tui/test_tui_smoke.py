@@ -30,7 +30,14 @@ async def test_tui_mounts_runs_tool_persists_and_opens_modals(tmp_path: Path) ->
         composer = app.query_one("#composer", Input)
         composer.value = "请写入 note.txt"
         await pilot.press("enter")
-        await pilot.pause(0.3)
+        for _ in range(60):
+            await pilot.pause(0.05)
+            if (
+                (tmp_path / "note.txt").is_file()
+                and len(runtime.store.load_messages(runtime.session.id)) >= 2
+                and len(list(app.query(Markdown))) >= 1
+            ):
+                break
 
         assert (tmp_path / "note.txt").read_text(encoding="utf-8") == "hello from tui"
         assert len(list(app.query(Markdown))) >= 1

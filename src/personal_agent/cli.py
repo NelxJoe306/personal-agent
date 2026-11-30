@@ -311,6 +311,7 @@ def main(
                 host=bind_host,
                 port=port,
                 token=(token or "").strip() or generate_server_token(),
+                embedded_daemon=True,
             ),
             emit_handshake=True,
         )

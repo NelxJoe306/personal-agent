@@ -321,6 +321,32 @@ class ContextHarness:
             mime=mime or "application/octet-stream",
         )
 
+    def attach_bytes(
+        self,
+        filename: str,
+        data: bytes,
+        *,
+        session_id: str,
+        task_id: str = "",
+        mime: str | None = None,
+    ) -> FileBindingRecord:
+        clean_name = Path(filename).name.strip()
+        if not clean_name or clean_name in {".", ".."}:
+            raise ValueError("Invalid attachment filename.")
+        suffix = Path(clean_name).suffix.lower()
+        stored = self.blobs.put_bytes(data, namespace="files", suffix=suffix)
+        guessed, _ = mimetypes.guess_type(clean_name)
+        return self.store.bind_file(
+            artifact_id=stored.artifact_id,
+            session_id=session_id,
+            task_id=task_id,
+            filename=clean_name,
+            sha256=stored.sha256,
+            object_key=stored.object_key,
+            size_bytes=stored.size_bytes,
+            mime=mime or guessed or "application/octet-stream",
+        )
+
     def revoke_files(
         self,
         ref: str,

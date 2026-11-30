@@ -1,7 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import json
+import logging
+import re
 import socket
 import time
 from collections.abc import AsyncIterator, Callable
@@ -18,7 +22,17 @@ from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 
 from ..config import THINKING_LEVELS, validate_thinking_level
+from ..daemon import (
+    DaemonAlreadyRunningError,
+    DeliveryResult,
+    NotificationRecord,
+    PersistentRouterSessionHandler,
+    PersonalAgentDaemon,
+    build_notifiers_from_config,
+    load_daemon_config,
+)
 from ..daemon.router import EventRouter
+from ..mail import MailEventIngestor
 from ..orchestrator.models import SubagentEvent
 from ..permissions import PERMISSION_MODES, is_sensitive_workspace_path, redact_audit_text
 from ..runtime import AgentRuntime
@@ -45,6 +59,8 @@ SSE_HEADERS: dict[str, str] = {
 }
 
 MAX_WEBHOOK_BODY_BYTES = 1 * 1024 * 1024  # 1 MiB hard cap on inbound signed webhook payloads
+MAX_UPLOAD_BODY_BYTES = 14 * 1024 * 1024  # ~10 MiB raw file after base64 overhead
+_ARTIFACT_ID_INLINE_RE = re.compile(r"\bart_[0-9a-f]{16}\b")
 
 
 def format_loopback_url(host: str, port: int) -> str:
@@ -161,6 +177,35 @@ class _GlobalEventHub:
                 pass
 
 
+logger = logging.getLogger(__name__)
+
+
+class _ServerEventHubNotifier:
+    """Notifier plugin that broadcasts routed daemon notifications directly to /api/events SSE clients."""
+
+    name = "desktop_sse"
+
+    def __init__(self, hub: _GlobalEventHub) -> None:
+        self._hub = hub
+
+    async def send(self, notification: NotificationRecord) -> DeliveryResult:
+        self._hub.publish(
+            "notification",
+            {
+                "id": notification.id,
+                "event_id": notification.event_id,
+                "approval_id": notification.approval_id,
+                "session_id": notification.session_id,
+                "level": notification.level.value,
+                "title": notification.title,
+                "body": notification.body,
+                "artifact_ids": list(notification.artifact_ids),
+                "created_at": notification.created_at,
+            },
+        )
+        return DeliveryResult(channel=self.name, ok=True, detail="broadcast to desktop SSE")
+
+
 @dataclass(slots=True)
 class ServerConfig:
     host: str = "127.0.0.1"
@@ -171,6 +216,7 @@ class ServerConfig:
     webhook_sources: dict[str, WebhookSourceConfig] = field(default_factory=dict)
     webhooks_db_path: Path | None = None
     event_router: EventRouter | None = None
+    embedded_daemon: bool = False
     clock: Callable[[], float] = time.time
 
 
@@ -511,6 +557,63 @@ def create_server_app(
             status_code=201,
         )
 
+    async def api_upload_file(request: Request) -> JSONResponse:
+        if err := _require_auth(request):
+            return err
+        buf = bytearray()
+        async for chunk in request.stream():
+            buf.extend(chunk)
+            if len(buf) > MAX_UPLOAD_BODY_BYTES:
+                return _json_error(
+                    413,
+                    f"Upload payload exceeds maximum allowed size ({MAX_UPLOAD_BODY_BYTES} bytes).",
+                    code="payload_too_large",
+                )
+        try:
+            payload = json.loads(bytes(buf).decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            return _json_error(400, f"Invalid JSON upload body: {exc}", code="bad_request")
+        if not isinstance(payload, dict):
+            return _json_error(400, "JSON body must be an object.", code="bad_request")
+
+        raw_name = str(payload.get("filename", "")).strip()
+        clean_name = Path(raw_name.replace("\\", "/")).name.strip()
+        if not clean_name or clean_name in {".", ".."} or "\x00" in clean_name:
+            return _json_error(400, "A valid filename is required.", code="bad_request")
+        if is_sensitive_workspace_path(clean_name):
+            return _json_error(403, f"Hard-denied sensitive secret filename: {clean_name}", code="forbidden")
+
+        b64_data = str(payload.get("content_base64", "")).strip()
+        if not b64_data:
+            return _json_error(400, "content_base64 is required.", code="bad_request")
+        try:
+            raw_bytes = base64.b64decode(b64_data, validate=True)
+        except (binascii.Error, ValueError):
+            return _json_error(400, "Invalid base64 file content.", code="bad_request")
+        if len(raw_bytes) > runtime.blobs.max_bytes:
+            return _json_error(
+                413,
+                f"Uploaded file '{clean_name}' ({len(raw_bytes)} bytes) exceeds max allowed ({runtime.blobs.max_bytes} bytes).",
+                code="payload_too_large",
+            )
+        mime_hint = str(payload.get("mime", "")).strip() or None
+        try:
+            binding = runtime.attach_bytes(clean_name, raw_bytes, mime=mime_hint)
+        except ValueError as exc:
+            return _json_error(400, str(exc), code="bad_request")
+        return JSONResponse(
+            {
+                "id": binding.id,
+                "filename": binding.filename,
+                "version": binding.version,
+                "artifact_id": binding.artifact_id,
+                "size_bytes": binding.size_bytes,
+                "sha256": binding.sha256,
+                "status": binding.status,
+            },
+            status_code=201,
+        )
+
     async def api_revoke_file(request: Request) -> JSONResponse:
         if err := _require_auth(request):
             return err
@@ -533,12 +636,14 @@ def create_server_app(
             return _json_error(410, str(exc), code="revoked")
         except FileNotFoundError as exc:
             return _json_error(404, str(exc), code="not_found")
+        safe_filename = re.sub(r'[^A-Za-z0-9._-]', "_", Path(art.filename).name) or f"{art.artifact_id}"
         return Response(
             content=art.data,
             media_type=art.media_type,
             headers={
                 "X-Content-Type-Options": "nosniff",
                 "Content-Security-Policy": "default-src 'none'; sandbox",
+                "Content-Disposition": f'inline; filename="{safe_filename}"',
                 "Cache-Control": "private, no-store",
                 "ETag": f'"{art.sha256}"',
             },
@@ -632,6 +737,7 @@ def create_server_app(
 
                 queue: asyncio.Queue[tuple[str, dict[str, Any]] | None] = asyncio.Queue()
                 tool_calls_count = 0
+                tool_names_by_call: dict[str, str] = {}
                 started_at = time.monotonic()
 
                 def _emit(name: str, payload: dict[str, Any]) -> None:
@@ -650,6 +756,8 @@ def create_server_app(
                         tool_calls_count += 1
                         name = str(event.data.get("tool_name") or event.data.get("name") or "tool")
                         call_id = str(getattr(event, "call_id", "") or event.data.get("call_id") or "")
+                        if call_id:
+                            tool_names_by_call[call_id] = name
                         args = event.data.get("arguments") if "arguments" in event.data else event.data.get("args")
                         _emit(
                             "tool_start",
@@ -660,8 +768,13 @@ def create_server_app(
                             },
                         )
                     elif event.type == "tool_execution_end":
-                        name = str(event.data.get("tool_name") or event.data.get("name") or "tool")
                         call_id = str(getattr(event, "call_id", "") or event.data.get("call_id") or "")
+                        name = str(
+                            event.data.get("tool_name")
+                            or event.data.get("name")
+                            or tool_names_by_call.pop(call_id, "")
+                            or "tool"
+                        )
                         result = event.data.get("result") or {}
                         blocks = result.get("content") or []
                         full_out = "\n".join(
@@ -670,6 +783,7 @@ def create_server_app(
                         is_err = bool(
                             event.data.get("is_error") or (isinstance(result, dict) and result.get("is_error"))
                         )
+                        artifact_ids = list(dict.fromkeys(_ARTIFACT_ID_INLINE_RE.findall(full_out)))
                         _emit(
                             "tool_end",
                             {
@@ -677,6 +791,7 @@ def create_server_app(
                                 "tool_name": name,
                                 "is_error": is_err,
                                 "preview": redact_audit_text(" ".join(full_out.split()))[:160],
+                                "artifact_ids": artifact_ids,
                             },
                         )
 
@@ -905,6 +1020,7 @@ def create_server_app(
         Route("/api/mode", api_set_mode, methods=["POST"]),
         Route("/api/files", api_list_files, methods=["GET"]),
         Route("/api/files/attach", api_attach_file, methods=["POST"]),
+        Route("/api/files/upload", api_upload_file, methods=["POST"]),
         Route("/api/files/{binding_id}/revoke", api_revoke_file, methods=["POST"]),
         Route("/api/artifacts/{artifact_id}", api_get_artifact, methods=["GET"]),
         Route("/api/extensions", api_extensions, methods=["GET"]),
@@ -922,11 +1038,108 @@ def create_server_app(
 
     @asynccontextmanager
     async def _lifespan(_app: Starlette) -> AsyncIterator[None]:
+        daemon_stop: asyncio.Event | None = None
+        daemon_task: asyncio.Task[None] | None = None
+
+        if cfg.embedded_daemon:
+            daemon_stop = asyncio.Event()
+
+            async def _tail_notifications(stop_ev: asyncio.Event) -> None:
+                seen_ids = {n.id for n in runtime.daemon_store.list_notifications(limit=100)}
+                while not stop_ev.is_set():
+                    try:
+                        await asyncio.wait_for(stop_ev.wait(), timeout=2.0)
+                        break
+                    except TimeoutError:
+                        pass
+                    try:
+                        latest = await asyncio.to_thread(runtime.daemon_store.list_notifications, limit=30)
+                        for n in reversed(latest):
+                            if n.id not in seen_ids:
+                                seen_ids.add(n.id)
+                                event_hub.publish(
+                                    "notification",
+                                    {
+                                        "id": n.id,
+                                        "event_id": n.event_id,
+                                        "approval_id": n.approval_id,
+                                        "session_id": n.session_id,
+                                        "level": n.level.value,
+                                        "title": n.title,
+                                        "body": n.body,
+                                        "artifact_ids": list(n.artifact_ids),
+                                        "created_at": n.created_at,
+                                    },
+                                )
+                    except Exception:
+                        logger.debug("Notification tailer poll error", exc_info=True)
+
+            async def _run_embedded_daemon(stop_ev: asyncio.Event) -> None:
+                try:
+                    daemon_cfg = load_daemon_config(runtime.paths.daemon_config_path)
+                    adapters = runtime.get_mail_adapters()
+                    mail_ingestors = [
+                        MailEventIngestor(ad, runtime.mail_store)
+                        for ad in adapters.values()
+                        if ad.account.adapter == "imap_smtp"
+                    ]
+                    router_handler = PersistentRouterSessionHandler(
+                        daemon_store=runtime.daemon_store,
+                        session_title=daemon_cfg.router_session_title,
+                        runtime_factory=lambda sid: AgentRuntime(
+                            cwd=runtime.cwd,
+                            paths=runtime.paths,
+                            session_id=sid,
+                            allow_shell=False,
+                            permission_mode="default",
+                            tool_role="router",
+                            auto_start_orchestrator=False,
+                            mail_store=runtime.mail_store,
+                            mail_config=runtime.mail_config,
+                            mail_adapters=adapters,
+                        ),
+                    )
+                    base_notifiers = build_notifiers_from_config(
+                        desktop_toast=False,
+                        webhooks=daemon_cfg.webhooks,
+                    )
+                    daemon_runner = PersonalAgentDaemon(
+                        paths=runtime.paths,
+                        config=daemon_cfg,
+                        store=runtime.daemon_store,
+                        router_handler=router_handler,
+                        ingestors=mail_ingestors,
+                        notifiers=[*base_notifiers, _ServerEventHubNotifier(event_hub)],
+                    )
+                    await daemon_runner.run_forever(stop_ev)
+                except DaemonAlreadyRunningError:
+                    logger.info(
+                        "Standalone personal-agent --daemon already holds lock; relaying notifications to desktop SSE."
+                    )
+                    await _tail_notifications(stop_ev)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.warning("Embedded daemon exited unexpectedly", exc_info=True)
+
+            daemon_task = asyncio.create_task(_run_embedded_daemon(daemon_stop), name="server:embedded-daemon")
+
         if on_startup is not None:
             on_startup()
         try:
             yield
         finally:
+            if daemon_stop is not None:
+                daemon_stop.set()
+            if daemon_task is not None:
+                if not daemon_task.done():
+                    try:
+                        await asyncio.wait_for(asyncio.shield(daemon_task), timeout=3.0)
+                    except TimeoutError:
+                        daemon_task.cancel()
+                        await asyncio.gather(daemon_task, return_exceptions=True)
+                    except Exception:
+                        pass
             broker.deny_all()
             if close_runtime_on_shutdown:
                 await runtime.aclose()
@@ -938,6 +1151,7 @@ def create_server_app(
         allow_credentials=False,
         allow_methods=["GET", "POST", "PATCH", "OPTIONS"],
         allow_headers=["Authorization", "Content-Type"],
+        expose_headers=["Content-Disposition"],
     )
     app.state.token = token
     app.state.runtime = runtime

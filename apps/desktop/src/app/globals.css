@@ -1,0 +1,195 @@
+@import "tailwindcss";
+
+:root {
+  --bg-canvas: #0e1621;
+  --bg-surface: #17212b;
+  --bg-bubble-user: #2b5278;
+  --bg-bubble-bot: #182533;
+  --bg-quote: rgba(226, 135, 67, 0.12);
+  --accent-quote: #e28743;
+  --accent-code: #6ab2f2;
+  --accent-link: #64b5f6;
+  --text-primary: #f1f5f9;
+  --text-secondary: #8ea1b5;
+  --text-muted: #6c7f92;
+  --border-subtle: #22303c;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei",
+    "Noto Sans SC", sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+/* Subtle Telegram dark chat canvas depth */
+.pa-chat-canvas {
+  background-color: var(--bg-canvas);
+  background-image:
+    radial-gradient(circle at 20% 0%, rgba(43, 82, 120, 0.14), transparent 45%),
+    radial-gradient(circle at 85% 95%, rgba(82, 136, 193, 0.08), transparent 40%);
+}
+
+@keyframes paFadeIn {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.pa-turn-enter {
+  animation: paFadeIn 160ms ease-out;
+}
+
+/* Custom slim dark scrollbars matching Telegram Desktop */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(142, 161, 181, 0.22);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(142, 161, 181, 0.42);
+}
+
+/* Markdown styling inside assistant bubble matching reference screenshot */
+.pa-markdown {
+  font-size: 14.5px;
+  line-height: 1.62;
+  color: var(--text-primary);
+  word-break: break-word;
+}
+
+.pa-markdown p {
+  margin: 0 0 0.6em;
+}
+
+.pa-markdown p:last-child {
+  margin-bottom: 0;
+}
+
+.pa-markdown h1,
+.pa-markdown h2,
+.pa-markdown h3,
+.pa-markdown h4 {
+  color: #ffffff;
+  font-weight: 600;
+  margin: 0.75em 0 0.4em;
+  line-height: 1.35;
+}
+
+.pa-markdown h1 {
+  font-size: 1.15em;
+}
+
+.pa-markdown h2 {
+  font-size: 1.07em;
+}
+
+.pa-markdown h3 {
+  font-size: 1.02em;
+}
+
+.pa-markdown strong {
+  color: #ffffff;
+  font-weight: 600;
+}
+
+.pa-markdown a {
+  color: var(--accent-link);
+  text-decoration: none;
+}
+
+.pa-markdown a:hover {
+  text-decoration: underline;
+}
+
+.pa-markdown :not(pre) > code {
+  color: var(--accent-code);
+  background: rgba(106, 178, 242, 0.11);
+  padding: 0.1em 0.36em;
+  border-radius: 4px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.89em;
+}
+
+.pa-markdown pre {
+  margin: 0;
+  padding: 0.75rem 0.9rem;
+  background: transparent;
+  overflow-x: auto;
+}
+
+.pa-markdown pre code {
+  background: transparent;
+  padding: 0;
+  color: #dbe7f3;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12.5px;
+  line-height: 1.55;
+}
+
+.pa-markdown ul,
+.pa-markdown ol {
+  margin: 0.35em 0 0.6em;
+  padding-left: 1.35em;
+}
+
+.pa-markdown li {
+  margin: 0.22em 0;
+}
+
+.pa-markdown hr {
+  border: 0;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  margin: 0.75em 0;
+}
+
+.pa-markdown table {
+  border-collapse: collapse;
+  width: 100%;
+  font-size: 13px;
+}
+
+.pa-markdown th,
+.pa-markdown td {
+  border: 1px solid var(--border-subtle);
+  padding: 0.38rem 0.65rem;
+  text-align: left;
+}
+
+.pa-markdown th {
+  background: rgba(255, 255, 255, 0.045);
+  color: #ffffff;
+  font-weight: 600;
+}
+
+.pa-markdown blockquote {
+  margin: 0.55em 0;
+  padding: 0.3rem 0.75rem;
+  border-left: 3px solid var(--accent-quote);
+  background: var(--bg-quote);
+  border-radius: 0 6px 6px 0;
+  color: #d6e1ec;
+}

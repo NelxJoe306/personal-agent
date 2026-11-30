@@ -58,3 +58,28 @@ jobs:
       - name: Run tests
         working-directory: personal-agent
         run: uv run --no-sync pytest -n auto --maxprocesses=4 -q
+
+  desktop:
+    name: Desktop UI (Next.js Static Export + Electron)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout personal-agent
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install desktop dependencies
+        working-directory: apps/desktop
+        env:
+          ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
+        run: npm ci
+
+      - name: Typecheck, test, syntax-check Electron, and build static export
+        working-directory: apps/desktop
+        run: |
+          npm run typecheck
+          npm run test
+          node --check electron/main.cjs
+          node --check electron/preload.cjs
+          node --check electron/helpers.cjs
+          npm run build
+          test -f out/index.html

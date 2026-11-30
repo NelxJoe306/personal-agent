@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import re
+import time
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
@@ -145,6 +146,35 @@ def create_mail_tools(
     def _cfg() -> MailConfig:
         return mail_config_getter() if mail_config_getter is not None else default_cfg
 
+    sync_lock = asyncio.Lock()
+    last_sync_at: dict[str, float] = {}
+    sync_cooldown_seconds = 15.0
+
+    async def _maybe_sync_live_mail(account_id: str = "", *, force: bool = False) -> str:
+        """Best-effort incremental IMAP sync before read-only mail queries (fail-soft with cooldown)."""
+        if adapters_getter is None:
+            return ""
+        adapters = adapters_getter()
+        if not adapters:
+            return ""
+        warnings: list[str] = []
+        async with sync_lock:
+            now = time.monotonic()
+            for aid, adapter in adapters.items():
+                if account_id and aid != account_id:
+                    continue
+                if getattr(getattr(adapter, "account", None), "adapter", "") != "imap_smtp":
+                    continue
+                if not force and (now - last_sync_at.get(aid, 0.0)) < sync_cooldown_seconds:
+                    continue
+                try:
+                    await asyncio.wait_for(adapter.sync_and_enqueue(mail_store, None), timeout=12.0)
+                    last_sync_at[aid] = time.monotonic()
+                except Exception as exc:
+                    logger.warning("On-demand mail sync failed for '%s': %s", aid, exc)
+                    warnings.append(f"{aid}: {type(exc).__name__}")
+        return "; ".join(warnings)
+
     async def _send_after_approval(
         draft: OutboundEmailDraft,
         *,
@@ -217,10 +247,14 @@ def create_mail_tools(
         return json.dumps(result_obj, ensure_ascii=False, indent=2)
 
     @tool
-    async def search_emails(query: str, account_id: str = "", limit: int = 10) -> str:
-        """Search synced emails using FTS5 over sanitized plain text (read-only L0; returns untrusted email data)."""
+    async def search_emails(query: str = "", account_id: str = "", limit: int = 10, refresh: bool = True) -> str:
+        """Search emails using FTS5 over sanitized plain text (empty query returns latest emails; automatically syncs new mail from IMAP when refresh=True; read-only L0)."""
         if permission_gate is not None:
             await permission_gate.authorize("search_emails", "read-only", {"query": query[:120], "account_id": account_id})
+
+        sync_warning = ""
+        if refresh:
+            sync_warning = await _maybe_sync_live_mail(account_id=account_id)
 
         def _query() -> list[dict[str, Any]]:
             msgs = mail_store.search_messages(query, account_id=account_id, limit=max(1, min(limit, 30)))
@@ -254,8 +288,13 @@ def create_mail_tools(
 
         rows = await asyncio.to_thread(_query)
         if not rows:
+            if sync_warning:
+                return f"No matching emails found (live IMAP sync failed: {sync_warning})."
             return "No matching emails found."
-        return wrap_untrusted_email_data(rows, max_chars=_cfg().max_body_inject_chars)
+        wrapped = wrap_untrusted_email_data(rows, max_chars=_cfg().max_body_inject_chars)
+        if sync_warning:
+            return f"[Note: live IMAP sync failed ({sync_warning}); showing cached emails]\n{wrapped}"
+        return wrapped
 
     @tool
     async def get_email(message_id: str, include_thread: bool = False) -> str:
@@ -318,10 +357,14 @@ def create_mail_tools(
         return wrap_untrusted_email_data(detail, max_chars=_cfg().max_body_inject_chars + 2000)
 
     @tool
-    async def list_threads(account_id: str = "", status: str = "open", limit: int = 15) -> str:
-        """List recent email threads with participants and latest message timestamps (read-only L0)."""
+    async def list_threads(account_id: str = "", status: str = "open", limit: int = 15, refresh: bool = True) -> str:
+        """List recent email threads with participants and latest message timestamps (automatically syncs new mail from IMAP when refresh=True; read-only L0)."""
         if permission_gate is not None:
             await permission_gate.authorize("list_threads", "read-only", {"account_id": account_id, "status": status})
+
+        sync_warning = ""
+        if refresh:
+            sync_warning = await _maybe_sync_live_mail(account_id=account_id)
 
         def _list() -> list[dict[str, Any]]:
             threads = mail_store.list_threads(account_id=account_id, status=status, limit=max(1, min(limit, 50)))
@@ -340,8 +383,13 @@ def create_mail_tools(
 
         rows = await asyncio.to_thread(_list)
         if not rows:
+            if sync_warning:
+                return f"No email threads found (live IMAP sync failed: {sync_warning})."
             return "No email threads found."
-        return wrap_untrusted_email_data(rows, max_chars=_cfg().max_body_inject_chars)
+        wrapped = wrap_untrusted_email_data(rows, max_chars=_cfg().max_body_inject_chars)
+        if sync_warning:
+            return f"[Note: live IMAP sync failed ({sync_warning}); showing cached threads]\n{wrapped}"
+        return wrapped
 
     setattr(search_emails, "permission_tier", "read-only")
     setattr(get_email, "permission_tier", "read-only")
