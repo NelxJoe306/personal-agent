@@ -128,7 +128,7 @@ def _maybe_resize_image(raw: bytes, mime: str) -> tuple[bytes, str]:
         return raw, mime
 
 
-_IMAGE_SUFFIX_BY_MIME: dict[str, str] = {
+IMAGE_SUFFIX_BY_MIME: dict[str, str] = {
     "image/png": ".png",
     "image/jpeg": ".jpg",
     "image/webp": ".webp",
@@ -151,7 +151,7 @@ def build_image_tool_result(
         raise ValueError(f"File '{label}' does not have valid PNG/JPEG/WEBP/GIF image headers.")
     artifact_suffix = ""
     if blobs is not None:
-        stored = blobs.put_bytes(raw, namespace="screenshots", suffix=_IMAGE_SUFFIX_BY_MIME[mime])
+        stored = blobs.put_bytes(raw, namespace="screenshots", suffix=IMAGE_SUFFIX_BY_MIME[mime])
         artifact_suffix = f", artifact_id={stored.artifact_id}"
     optimized, out_mime = _maybe_resize_image(raw, mime)
     b64 = base64.b64encode(optimized).decode("ascii")

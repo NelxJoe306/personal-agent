@@ -95,17 +95,6 @@ export interface HomeDashboardData {
   browser: BrowserStatus;
 }
 
-export interface SessionSummary {
-  id: string;
-  title: string;
-  cwd: string;
-  provider: string;
-  model: string;
-  resolved_model: string;
-  created_at: string;
-  updated_at: string;
-}
-
 export interface StoredMessage {
   role: "user" | "assistant" | "tool_result" | string;
   text: string;
@@ -165,26 +154,6 @@ export interface ApprovalPayload {
   submitting?: boolean;
 }
 
-export interface ToolStep {
-  call_id: string;
-  tool_name: string;
-  short_arg: string;
-  done: boolean;
-  is_error: boolean;
-  preview: string;
-}
-
-export interface SubagentState {
-  index: number;
-  task_id: string;
-  title: string;
-  attempt: number;
-  status: string;
-  thinking: string;
-  steps: string[];
-  is_error: boolean;
-}
-
 export interface TurnTelemetry {
   duration_ms: number;
   model_calls: number;
@@ -205,9 +174,6 @@ export interface ChatTurn {
   assistantTimestamp: number;
   isPush?: boolean;
   liveStatus?: string;
-  thinking: string;
-  tools: ToolStep[];
-  subagents: SubagentState[];
   approvals: ApprovalPayload[];
   artifactIds: string[];
   telemetry?: TurnTelemetry;

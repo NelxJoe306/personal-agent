@@ -7,7 +7,6 @@ import httpx
 import pytest
 
 from personal_agent.config import (
-    AppConfig,
     ModelProfile,
     build_provider_and_model,
     detect_magpie_base_url,

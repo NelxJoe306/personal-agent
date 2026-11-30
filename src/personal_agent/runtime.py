@@ -20,7 +20,6 @@ from pi_python import (
     Hooks,
     ImageContent,
     Message,
-    RunLimits,
     SystemMessage,
     TextContent,
     ToolResult,
@@ -49,9 +48,7 @@ from .browser import (
     ensure_binary_dir_on_path,
 )
 from .daemon import (
-    ApprovalStatus,
     DaemonStore,
-    NotificationLevel,
     make_orchestrator_terminal_hook,
 )
 from .mail import (
@@ -109,18 +106,16 @@ from .storage import (
     SessionRecord,
     TaskCheckpointRecord,
 )
-from .documents import MAX_IMAGE_BYTES, _maybe_resize_image, detect_image_mime
+from .documents import (
+    IMAGE_SUFFIX_BY_MIME,
+    MAX_IMAGE_BYTES,
+    _maybe_resize_image,
+    detect_image_mime,
+)
 from .tools import UndoEntry, WorkspaceUndoStack, _resolve_in_workspace, create_coding_tools
 from .web_tools import create_web_tools
 
 ToolRole = Literal["interactive", "coding_worker", "verifier", "router"]
-
-_IMAGE_SUFFIX_BY_MIME: dict[str, str] = {
-    "image/png": ".png",
-    "image/jpeg": ".jpg",
-    "image/webp": ".webp",
-    "image/gif": ".gif",
-}
 
 BUILTIN_TOOL_NAMES: frozenset[str] = frozenset(
     {
@@ -1089,7 +1084,7 @@ class AgentRuntime:
                 raise ValueError(
                     f"File '{rel_posix}' is not a valid PNG, JPEG, WebP, or GIF image."
                 )
-            canonical_suffix = _IMAGE_SUFFIX_BY_MIME[mime]
+            canonical_suffix = IMAGE_SUFFIX_BY_MIME[mime]
             stored = await asyncio.to_thread(
                 runtime.blobs.put_bytes,
                 raw,

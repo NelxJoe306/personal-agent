@@ -27,7 +27,6 @@ from personal_agent.daemon import (
     PersonalAgentDaemon,
     RouteAction,
     RouterRule,
-    TaskResumeApprovalExecutor,
     WebhookNotifier,
     WebhookTargetConfig,
     is_in_dnd_window,

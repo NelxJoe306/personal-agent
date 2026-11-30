@@ -40,7 +40,7 @@ from ..daemon import (
     load_daemon_config,
 )
 from ..daemon.router import EventRouter
-from ..documents import MAX_IMAGE_BYTES, detect_image_mime
+from ..documents import IMAGE_SUFFIX_BY_MIME, MAX_IMAGE_BYTES, detect_image_mime
 from ..mail import MailEventIngestor
 from ..orchestrator.models import SubagentEvent
 from ..permissions import PERMISSION_MODES, is_sensitive_workspace_path, redact_audit_text
@@ -189,12 +189,35 @@ class _GlobalEventHub:
 logger = logging.getLogger(__name__)
 
 
-_AVATAR_SUFFIX_BY_MIME: dict[str, str] = {
-    "image/png": ".png",
-    "image/jpeg": ".jpg",
-    "image/webp": ".webp",
-    "image/gif": ".gif",
-}
+def _serialize_notification(n: NotificationRecord, *, bot_id: str = "") -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "id": n.id,
+        "event_id": n.event_id,
+        "approval_id": n.approval_id,
+        "session_id": n.session_id,
+        "level": n.level.value,
+        "title": n.title,
+        "body": n.body,
+        "artifact_ids": list(n.artifact_ids),
+        "read_at": n.read_at,
+        "created_at": n.created_at,
+    }
+    if bot_id:
+        payload["bot_id"] = bot_id
+    return payload
+
+
+def _serialize_email_summary(m: Any) -> dict[str, Any]:
+    return {
+        "id": m.id,
+        "thread_id": m.thread_id,
+        "account_id": m.account_id,
+        "from": m.from_addr,
+        "subject": m.subject,
+        "snippet": m.snippet,
+        "received_at": m.received_at,
+        "is_outbound": m.is_outbound,
+    }
 
 
 class _ServerEventHubNotifier:
@@ -218,21 +241,7 @@ class _ServerEventHubNotifier:
                 )
             except Exception:
                 logger.debug("Failed appending notification to push Bot", exc_info=True)
-        self._hub.publish(
-            "notification",
-            {
-                "id": notification.id,
-                "event_id": notification.event_id,
-                "approval_id": notification.approval_id,
-                "session_id": notification.session_id,
-                "bot_id": push_bot_id,
-                "level": notification.level.value,
-                "title": notification.title,
-                "body": notification.body,
-                "artifact_ids": list(notification.artifact_ids),
-                "created_at": notification.created_at,
-            },
-        )
+        self._hub.publish("notification", _serialize_notification(notification, bot_id=push_bot_id))
         return DeliveryResult(channel=self.name, ok=True, detail="broadcast to desktop SSE")
 
 
@@ -1056,25 +1065,7 @@ def create_server_app(
         except ValueError as exc:
             return _json_error(400, str(exc), code="bad_request")
         notifs = runtime.daemon_store.list_notifications(unread_only=unread_only, limit=limit)
-        return JSONResponse(
-            {
-                "notifications": [
-                    {
-                        "id": n.id,
-                        "event_id": n.event_id,
-                        "approval_id": n.approval_id,
-                        "session_id": n.session_id,
-                        "level": n.level.value,
-                        "title": n.title,
-                        "body": n.body,
-                        "artifact_ids": list(n.artifact_ids),
-                        "read_at": n.read_at,
-                        "created_at": n.created_at,
-                    }
-                    for n in notifs
-                ]
-            }
-        )
+        return JSONResponse({"notifications": [_serialize_notification(n) for n in notifs]})
 
     async def api_inbox_read(request: Request) -> JSONResponse:
         if err := _require_auth(request):
@@ -1325,7 +1316,7 @@ def create_server_app(
             runtime.blobs.put_bytes,
             raw_bytes,
             namespace="avatars",
-            suffix=_AVATAR_SUFFIX_BY_MIME[mime],
+            suffix=IMAGE_SUFFIX_BY_MIME[mime],
         )
         target = str(body.get("target", "user")).strip() or "user"
         if target == "user":
@@ -1342,19 +1333,6 @@ def create_server_app(
             return err
         user, _ = await asyncio.to_thread(bot_store.load)
         recent_emails_raw = await asyncio.to_thread(runtime.mail_store.search_messages, "", limit=5)
-        recent_emails = [
-            {
-                "id": m.id,
-                "thread_id": m.thread_id,
-                "account_id": m.account_id,
-                "from": m.from_addr,
-                "subject": m.subject,
-                "snippet": m.snippet,
-                "received_at": m.received_at,
-                "is_outbound": m.is_outbound,
-            }
-            for m in recent_emails_raw
-        ]
         notifs = await asyncio.to_thread(runtime.daemon_store.list_notifications, limit=10)
         counts = await asyncio.to_thread(runtime.daemon_store.summary_counts)
         return JSONResponse(
@@ -1362,19 +1340,8 @@ def create_server_app(
                 "workspace": str(runtime.cwd),
                 "user_profile": user.to_dict(),
                 "mail_configured": bool(runtime.mail_config.accounts),
-                "recent_emails": recent_emails,
-                "notifications": [
-                    {
-                        "id": n.id,
-                        "title": n.title,
-                        "body": n.body,
-                        "level": n.level.value,
-                        "read_at": n.read_at,
-                        "created_at": n.created_at,
-                        "artifact_ids": list(n.artifact_ids),
-                    }
-                    for n in notifs
-                ],
+                "recent_emails": [_serialize_email_summary(m) for m in recent_emails_raw],
+                "notifications": [_serialize_notification(n) for n in notifs],
                 "unread_notifications": int(counts.get("unread_notifications", 0)),
                 "pending_approvals": len(broker.list_pending()),
                 "browser": runtime.probe_browser_status().to_dict(),
@@ -1400,19 +1367,7 @@ def create_server_app(
             {
                 "synced_count": synced_total,
                 "errors": errors,
-                "recent_emails": [
-                    {
-                        "id": m.id,
-                        "thread_id": m.thread_id,
-                        "account_id": m.account_id,
-                        "from": m.from_addr,
-                        "subject": m.subject,
-                        "snippet": m.snippet,
-                        "received_at": m.received_at,
-                        "is_outbound": m.is_outbound,
-                    }
-                    for m in recent
-                ],
+                "recent_emails": [_serialize_email_summary(m) for m in recent],
             }
         )
 
@@ -1493,18 +1448,7 @@ def create_server_app(
                                     logger.debug("Notification tailer failed appending to push Bot", exc_info=True)
                                 event_hub.publish(
                                     "notification",
-                                    {
-                                        "id": n.id,
-                                        "event_id": n.event_id,
-                                        "approval_id": n.approval_id,
-                                        "session_id": n.session_id,
-                                        "bot_id": push_bot_id,
-                                        "level": n.level.value,
-                                        "title": n.title,
-                                        "body": n.body,
-                                        "artifact_ids": list(n.artifact_ids),
-                                        "created_at": n.created_at,
-                                    },
+                                    _serialize_notification(n, bot_id=push_bot_id),
                                 )
                     except Exception:
                         logger.debug("Notification tailer poll error", exc_info=True)

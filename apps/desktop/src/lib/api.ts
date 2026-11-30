@@ -5,10 +5,8 @@ import type {
   ConnectionInfo,
   HomeDashboardData,
   HomeEmailSummary,
-  InboxNotification,
   ModelsResponse,
   ServerStatus,
-  SessionSummary,
   StoredMessage,
   UserProfile,
 } from "./types";
@@ -157,46 +155,6 @@ export async function uploadAvatar(
   });
 }
 
-// --- Sessions (kept for compatibility) ---
-
-export async function listSessions(
-  conn: ConnectionInfo,
-  limit = 40
-): Promise<{ active_session_id: string; sessions: SessionSummary[] }> {
-  return requestJson(conn, `/api/sessions?limit=${limit}&include_empty=true`);
-}
-
-export async function createSession(conn: ConnectionInfo, title = ""): Promise<{ id: string; title: string }> {
-  return requestJson(conn, "/api/sessions", {
-    method: "POST",
-    body: JSON.stringify({ title }),
-  });
-}
-
-export async function getSessionMessages(
-  conn: ConnectionInfo,
-  sessionId: string,
-  offset = 0,
-  limit = 200
-): Promise<{ session_id: string; total: number; messages: StoredMessage[] }> {
-  return requestJson(conn, `/api/sessions/${encodeURIComponent(sessionId)}/messages?offset=${offset}&limit=${limit}`);
-}
-
-export async function resumeSession(conn: ConnectionInfo, sessionId: string): Promise<void> {
-  await requestJson(conn, `/api/sessions/${encodeURIComponent(sessionId)}/resume`, { method: "POST" });
-}
-
-export async function renameSession(
-  conn: ConnectionInfo,
-  sessionId: string,
-  title: string
-): Promise<{ id: string; title: string }> {
-  return requestJson(conn, `/api/sessions/${encodeURIComponent(sessionId)}`, {
-    method: "PATCH",
-    body: JSON.stringify({ title }),
-  });
-}
-
 // --- Models & Mode ---
 
 export async function listModels(conn: ConnectionInfo): Promise<ModelsResponse> {
@@ -307,10 +265,6 @@ export async function fetchArtifactBlob(
 }
 
 // --- Inbox & Approvals ---
-
-export async function listInbox(conn: ConnectionInfo, limit = 30): Promise<{ notifications: InboxNotification[] }> {
-  return requestJson(conn, `/api/inbox?limit=${limit}`);
-}
 
 export async function markInboxRead(conn: ConnectionInfo, notificationId?: string): Promise<void> {
   await requestJson(conn, "/api/inbox/read", {

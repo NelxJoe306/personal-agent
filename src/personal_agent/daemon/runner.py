@@ -7,7 +7,6 @@ import os
 import secrets
 import signal
 from collections.abc import Callable
-from pathlib import Path
 from typing import Any
 
 from pi_python import AssistantMessage, TextContent

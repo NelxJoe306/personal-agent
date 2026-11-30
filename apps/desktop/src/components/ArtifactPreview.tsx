@@ -411,13 +411,3 @@ export function ArtifactGallery({ conn, artifactIds }: ArtifactGalleryProps) {
     </div>
   );
 }
-
-export function ArtifactPreview({
-  conn,
-  artifactId,
-}: {
-  conn: ConnectionInfo;
-  artifactId: string;
-}) {
-  return <ArtifactGallery conn={conn} artifactIds={[artifactId]} />;
-}

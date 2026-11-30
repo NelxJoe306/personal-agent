@@ -45,6 +45,7 @@ import {
   uploadAvatar,
   uploadFile,
 } from "@/lib/api";
+import { fileToBase64 } from "@/lib/files";
 import { extractArtifactIds, isLoopbackHttpUrl } from "@/lib/sse";
 import type {
   ApprovalPayload,
@@ -67,19 +68,6 @@ import { SettingsModal } from "./SettingsModal";
 const STORAGE_KEY = "pa_desktop_connection_v1";
 const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
 const QUOTE_PREFIX_RE = /^\[引用\]\n((?:> .*\n)+)\n([\s\S]*)$/;
-
-function readFileAsBase64(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => {
-      const result = typeof reader.result === "string" ? reader.result : "";
-      const commaIdx = result.indexOf(",");
-      resolve(commaIdx >= 0 ? result.slice(commaIdx + 1) : result);
-    };
-    reader.onerror = () => reject(new Error(`读取文件 ${file.name} 失败`));
-    reader.readAsDataURL(file);
-  });
-}
 
 function friendlyToolStatus(toolName: string, shortArg = ""): string {
   const n = toolName.toLowerCase();
@@ -134,9 +122,6 @@ function storedMessagesToTurns(messages: StoredMessage[]): ChatTurn[] {
         userTimestamp: m.timestamp || Date.now(),
         assistantText: "",
         assistantTimestamp: m.timestamp || Date.now(),
-        thinking: "",
-        tools: [],
-        subagents: [],
         approvals: [],
         artifactIds: [],
         status: "completed",
@@ -152,9 +137,6 @@ function storedMessagesToTurns(messages: StoredMessage[]): ChatTurn[] {
           assistantText: m.text || "",
           assistantTimestamp: m.timestamp || Date.now(),
           isPush: true,
-          thinking: "",
-          tools: [],
-          subagents: [],
           approvals: [],
           artifactIds: extractArtifactIds(m.text || ""),
           status: "completed",
@@ -568,9 +550,6 @@ export function ChatWorkspace() {
       assistantText: "",
       assistantTimestamp: nowMs,
       liveStatus: "思考中...",
-      thinking: "",
-      tools: [],
-      subagents: [],
       approvals: [],
       artifactIds: [],
       status: "streaming",
@@ -801,7 +780,7 @@ export function ChatWorkspace() {
         if (file.size > MAX_UPLOAD_BYTES) {
           throw new Error(`文件 "${file.name}" 超过 10 MiB 大小限制。`);
         }
-        const b64 = await readFileAsBase64(file);
+        const b64 = await fileToBase64(file);
         const safeName =
           file.name && file.name !== "image.png"
             ? file.name

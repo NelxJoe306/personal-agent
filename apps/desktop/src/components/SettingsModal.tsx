@@ -16,6 +16,7 @@ import {
   fetchModelCatalog,
   upsertModelProfile,
 } from "@/lib/api";
+import { fileToBase64 } from "@/lib/files";
 import type {
   ConnectionInfo,
   ModelsResponse,
@@ -23,19 +24,6 @@ import type {
   UserProfile,
 } from "@/lib/types";
 import { BOT_AVATAR_COLORS, UserAvatar } from "./BotAvatar";
-
-function fileToBase64(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const r = new FileReader();
-    r.onload = () => {
-      const s = typeof r.result === "string" ? r.result : "";
-      const idx = s.indexOf(",");
-      resolve(idx >= 0 ? s.slice(idx + 1) : s);
-    };
-    r.onerror = () => reject(new Error("读取图片失败"));
-    r.readAsDataURL(file);
-  });
-}
 
 interface SettingsModalProps {
   open: boolean;

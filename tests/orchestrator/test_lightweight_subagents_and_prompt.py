@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -23,16 +22,6 @@ from personal_agent.orchestrator.models import RunRecord, TaskRecord
 from personal_agent.paths import AgentPaths
 from personal_agent.runtime import AgentRuntime
 from personal_agent.tui import PersonalAgentApp
-
-
-def _init_git_repo(repo: Path) -> None:
-    repo.mkdir(parents=True, exist_ok=True)
-    subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
-    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True, capture_output=True)
-    subprocess.run(["git", "config", "user.name", "Test User"], cwd=repo, check=True, capture_output=True)
-    (repo / "README.md").write_text("# demo\n", encoding="utf-8")
-    subprocess.run(["git", "add", "README.md"], cwd=repo, check=True, capture_output=True)
-    subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
 
 
 def test_system_prompt_includes_os_subagent_ui_channel_and_role_isolation(tmp_path: Path) -> None:
@@ -178,10 +167,12 @@ async def test_run_subagents_executes_concurrently_streams_tui_cards_and_isolate
 
 
 @pytest.mark.asyncio
-async def test_orchestrator_worker_runs_multiple_worktree_tasks_concurrently(tmp_path: Path) -> None:
+async def test_orchestrator_worker_runs_multiple_worktree_tasks_concurrently(
+    tmp_path: Path, init_git_repo: Any
+) -> None:
     """OrchestratorWorker.run_forever() executes up to max_concurrency tasks simultaneously."""
     repo = tmp_path / "repo"
-    _init_git_repo(repo)
+    init_git_repo(repo)
     store = OrchestratorStore(tmp_path / "orch.db")
 
     for i in (1, 2):
