@@ -36,8 +36,8 @@ from ..daemon import (
     DaemonAlreadyRunningError,
     DeliveryResult,
     NotificationRecord,
-    PersistentRouterSessionHandler,
     PersonalAgentDaemon,
+    StatelessTriageRouterHandler,
     build_notifiers_from_config,
     load_daemon_config,
 )
@@ -420,6 +420,7 @@ def create_server_app(
         event_sink: Callable[[Event], None] | None = None
         pending_steers: list[str] = field(default_factory=list)
         needs_config_sync: bool = False
+        needs_tools_sync: bool = False
         send_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
         def dispatch(self, event: Event) -> None:
@@ -462,6 +463,7 @@ def create_server_app(
                     session_id=bot.session_id,
                     allow_shell=runtime.allow_shell,
                     permission_mode=runtime.permissions.mode,
+                    shared_mcp_ext=runtime.mcp_ext,
                     sandbox_mode=runtime.sandbox_mode,
                     docker_image=runtime._docker_image,
                     orchestrator_store=runtime.orchestrator_store,
@@ -534,6 +536,17 @@ def create_server_app(
                 else:
                     bot = await asyncio.to_thread(bot_store.get_bot, slot.bot_id)
                     await self.sync_slot_config(slot, bot)
+
+        def refresh_all_tools(self) -> None:
+            for slot in list(self.slots.values()):
+                if slot.runtime is runtime:
+                    continue
+                if slot.busy:
+                    slot.needs_tools_sync = True
+                else:
+                    slot.runtime.skills_ext.reload()
+                    slot.runtime._rebuild_agent_tools()
+                    slot.needs_tools_sync = False
 
         async def drop_slot(self, bot_id: str) -> None:
             slot = self.slots.pop(bot_id, None)
@@ -1163,7 +1176,7 @@ def create_server_app(
                     {
                         "name": s.name,
                         "state": s.state,
-                        "tools": list(s.tools),
+                        "tools": list(s.tool_names),
                         "detail": s.detail,
                     }
                     for s in runtime.mcp_ext.statuses
@@ -1180,6 +1193,7 @@ def create_server_app(
         if err := _require_auth(request):
             return err
         summary = await runtime.reload_extensions()
+        bot_pool.refresh_all_tools()
         return JSONResponse(summary)
 
     async def api_list_approvals(request: Request) -> JSONResponse:
@@ -1432,7 +1446,14 @@ def create_server_app(
                             latest_bot = await asyncio.to_thread(bot_store.get_bot, bot.id)
                             await bot_pool.sync_slot_config(slot, latest_bot)
                         except Exception:
-                            pass
+                            logger.debug("Deferred Bot slot config sync failed for %s", bot.id, exc_info=True)
+                    if slot.needs_tools_sync and slot.runtime is not runtime:
+                        try:
+                            slot.runtime.skills_ext.reload()
+                            slot.runtime._rebuild_agent_tools()
+                            slot.needs_tools_sync = False
+                        except Exception:
+                            logger.warning("Deferred Bot slot tools sync failed for %s", bot.id, exc_info=True)
 
             slot.task = asyncio.create_task(_run_bot_turn(), name=f"server:bot-turn:{bot.id}")
             return JSONResponse(
@@ -2057,21 +2078,15 @@ def create_server_app(
                         for ad in adapters.values()
                         if ad.account.adapter == "imap_smtp"
                     ]
-                    router_handler = PersistentRouterSessionHandler(
-                        daemon_store=runtime.daemon_store,
-                        session_title=daemon_cfg.router_session_title,
-                        runtime_factory=lambda sid: AgentRuntime(
-                            cwd=runtime.cwd,
-                            paths=runtime.paths,
-                            session_id=sid,
-                            allow_shell=False,
-                            permission_mode="default",
-                            tool_role="router",
-                            auto_start_orchestrator=False,
-                            mail_store=runtime.mail_store,
-                            mail_config=runtime.mail_config,
-                            mail_adapters=adapters,
-                        ),
+                    def _resolve_push_session_id() -> str:
+                        push_bot = bot_store.get_push_bot()
+                        if push_bot is not None and push_bot.session_id:
+                            return push_bot.session_id
+                        return runtime.session.id
+
+                    router_handler = StatelessTriageRouterHandler(
+                        get_provider_and_model=runtime.active_provider_and_model,
+                        get_target_session_id=_resolve_push_session_id,
                     )
                     base_notifiers = build_notifiers_from_config(
                         desktop_toast=False,

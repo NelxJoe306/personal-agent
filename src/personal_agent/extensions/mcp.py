@@ -450,9 +450,12 @@ class MCPManagerExtension:
         self._reserved_tool_names = frozenset(reserved_tool_names)
         self._owner_task: asyncio.Task[None] | None = None
         self._cmd_queue: asyncio.Queue[tuple[str, asyncio.Future[Any]]] | None = None
+        self._init_lock: asyncio.Lock | None = None
+        self._initialized: bool = False
         self.configs: list[MCPServerConfig] = []
         self.statuses: list[MCPServerStatus] = []
         self.tools: list[Tool] = []
+        self._raw_tools: list[tuple[str, Tool]] = []
         self.diagnostics: list[str] = []
 
     def _ensure_owner(self) -> asyncio.Queue[tuple[str, asyncio.Future[Any]]]:
@@ -473,19 +476,21 @@ class MCPManagerExtension:
                 if cmd == "reload":
                     try:
                         if stack is not None:
+                            self.tools = []
+                            self._raw_tools = []
                             await stack.aclose()
                             stack = None
-                        self.tools = []
                         configs, diagnostics = load_mcp_configs(self.config_path)
-                        self.configs = configs
-                        self.diagnostics = list(diagnostics)
-                        self.statuses = []
+                        new_diagnostics = list(diagnostics)
+                        new_statuses: list[MCPServerStatus] = []
+                        new_tools: list[Tool] = []
+                        new_raw_tools: list[tuple[str, Tool]] = []
                         if configs:
                             stack = AsyncExitStack()
                             seen_tool_names: set[str] = set()
                             for cfg in configs:
                                 if not cfg.enabled:
-                                    self.statuses.append(
+                                    new_statuses.append(
                                         MCPServerStatus(
                                             cfg.name, cfg.transport, "disabled", detail="disabled in mcp.json"
                                         )
@@ -493,10 +498,10 @@ class MCPManagerExtension:
                                     continue
                                 try:
                                     effective_cfg, isolation_notes = enforce_browser_mcp_isolation(cfg)
-                                    self.diagnostics.extend(isolation_notes)
+                                    new_diagnostics.extend(isolation_notes)
                                     if effective_cfg is None:
                                         detail = isolation_notes[0] if isolation_notes else "blocked by browser isolation policy"
-                                        self.statuses.append(
+                                        new_statuses.append(
                                             MCPServerStatus(cfg.name, cfg.transport, "error", detail=detail)
                                         )
                                         continue
@@ -504,24 +509,25 @@ class MCPManagerExtension:
                                     exposed: list[str] = []
                                     for raw_tool in raw_tools:
                                         if raw_tool.name in self._reserved_tool_names:
-                                            self.diagnostics.append(
+                                            new_diagnostics.append(
                                                 f"MCP server '{cfg.name}': reserved tool name '{raw_tool.name}' skipped"
                                             )
                                             continue
                                         if raw_tool.name in seen_tool_names:
-                                            self.diagnostics.append(
+                                            new_diagnostics.append(
                                                 f"MCP server '{cfg.name}': duplicate tool name '{raw_tool.name}' skipped"
                                             )
                                             continue
                                         seen_tool_names.add(raw_tool.name)
+                                        new_raw_tools.append((cfg.name, raw_tool))
                                         wrapped = _wrap_mcp_tool(
                                             raw_tool,
                                             server_name=cfg.name,
                                             permission_gate=self.permission_gate,
                                         )
-                                        self.tools.append(wrapped)
+                                        new_tools.append(wrapped)
                                         exposed.append(wrapped.name)
-                                    self.statuses.append(
+                                    new_statuses.append(
                                         MCPServerStatus(
                                             cfg.name,
                                             cfg.transport,
@@ -533,10 +539,17 @@ class MCPManagerExtension:
                                 except Exception as exc:
                                     msg = f"{type(exc).__name__}: {exc}"
                                     logger.warning("Failed to connect MCP server '%s': %s", cfg.name, msg)
-                                    self.diagnostics.append(f"MCP '{cfg.name}': {msg}")
-                                    self.statuses.append(
+                                    new_diagnostics.append(f"MCP '{cfg.name}': {msg}")
+                                    new_statuses.append(
                                         MCPServerStatus(cfg.name, cfg.transport, "error", detail=msg)
                                     )
+                        # Publish rebuilt lists atomically so concurrent Bot slots never observe a partial snapshot
+                        self.configs = configs
+                        self.diagnostics = new_diagnostics
+                        self.statuses = new_statuses
+                        self._raw_tools = new_raw_tools
+                        self.tools = new_tools
+                        self._initialized = True
                         if not fut.done():
                             fut.set_result(list(self.statuses))
                     except Exception as exc:
@@ -548,6 +561,8 @@ class MCPManagerExtension:
                             await stack.aclose()
                             stack = None
                         self.tools = []
+                        self._raw_tools = []
+                        self._initialized = False
                         if not fut.done():
                             fut.set_result(None)
                     except Exception as exc:
@@ -561,6 +576,28 @@ class MCPManagerExtension:
                 except Exception:
                     pass
             self.tools = []
+            self._raw_tools = []
+            self._initialized = False
+
+    def tools_for_gate(self, permission_gate: Any | None) -> list[Tool]:
+        """Return MCP tools wrapped with a caller-specific PermissionGate over the shared connection pool."""
+        if permission_gate is self.permission_gate:
+            return list(self.tools)
+        return [
+            _wrap_mcp_tool(raw_tool, server_name=server_name, permission_gate=permission_gate)
+            for server_name, raw_tool in self._raw_tools
+        ]
+
+    async def ensure_initialized(self) -> None:
+        """Connect configured MCP servers once if not yet initialized (safe for concurrent Bot slots)."""
+        if self._initialized:
+            return
+        if self._init_lock is None:
+            self._init_lock = asyncio.Lock()
+        async with self._init_lock:
+            if self._initialized:
+                return
+            await self.reload()
 
     async def reload(self) -> list[MCPServerStatus]:
         """Serialize reload onto the single owner task so enter/exit always share the same cancel scope."""
@@ -572,7 +609,7 @@ class MCPManagerExtension:
     # --- RuntimeExtension protocol ---
 
     async def setup(self, _context: Any) -> None:
-        await self.reload()
+        await self.ensure_initialized()
 
     def health_check(self) -> ExtensionHealth:
         connected = sum(1 for s in self.statuses if s.state == "connected")
@@ -601,3 +638,5 @@ class MCPManagerExtension:
         self._owner_task = None
         self._cmd_queue = None
         self.tools = []
+        self._raw_tools = []
+        self._initialized = False

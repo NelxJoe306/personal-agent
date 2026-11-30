@@ -46,12 +46,13 @@ async def test_bots_crud_avatar_home_and_model_profiles(
         transport=httpx.ASGITransport(app=app),
         base_url="http://127.0.0.1:8765",
     ) as client:
-        # 1. Default 4 Bots seeded with durable sessions & pinned chief
+        # 1. Default 3 Bots seeded with durable sessions & pinned push-receiving chief
         bots_resp = await client.get("/api/bots", headers=auth)
         assert bots_resp.status_code == 200
         bots_data = bots_resp.json()
-        assert len(bots_data["bots"]) == 4
+        assert len(bots_data["bots"]) == 3
         assert bots_data["bots"][0]["pinned"] is True
+        assert bots_data["bots"][0]["receives_push"] is True
         assert bots_data["user_profile"]["name"] == "你"
 
         # 2. Create custom Bot, update it, activate it, chat with bot_id, reset it, delete it

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import tempfile
@@ -26,6 +27,7 @@ VALID_AVATAR_SHAPES: tuple[AvatarShape, ...] = (
     "clover",
 )
 _AVATAR_ARTIFACT_RE = re.compile(r"^art_[0-9a-f]{16}$")
+logger = logging.getLogger(__name__)
 
 
 def validate_avatar_artifact_id(value: str) -> str:
@@ -144,27 +146,17 @@ def default_bots() -> list[BotProfile]:
         BotProfile(
             id="bot_chief",
             name="总管家",
-            tagline="全能主力 · 统筹记忆、日常事务与浏览器截图",
+            tagline="全能主力 · 统筹记忆、日常事务与消息推送",
             avatar_shape="cloud",
             avatar_color="#111827",
             persona=(
                 "你是用户的置顶主力「总管家」。语气自然、利落、像可信赖的长期搭档。"
                 "你与所有其他 Bot 共享长期记忆系统（MEMORY.md、语义事实与跨会话检索），"
+                "同时也是新邮件摘要、定时简报、系统告警与后台巡检消息的统一接收主 Bot。"
                 "擅长统筹日常任务、使用 ego-browser 打开网页并调用 share_image 直接发截图、"
                 "跟进邮箱与安排后台工作。"
             ),
             pinned=True,
-        ),
-        BotProfile(
-            id="bot_digest",
-            name="信息推送",
-            tagline="邮箱新信、后台巡检与系统提醒聚合",
-            avatar_shape="clover",
-            avatar_color="#10b981",
-            persona=(
-                "你是「信息推送」Bot，负责汇总新邮件、定时任务简报、系统告警与后台巡检结果。"
-                "表达精炼、重点突出，优先给出结论、关键链接/截图和待办建议。"
-            ),
             receives_push=True,
         ),
         BotProfile(
@@ -192,6 +184,9 @@ def default_bots() -> list[BotProfile]:
     ]
 
 
+BOTS_SCHEMA_VERSION = 2
+
+
 class BotStore:
     """Thread-safe persistent registry of distinct Bot identities & user profile, each bound to a durable session."""
 
@@ -201,25 +196,26 @@ class BotStore:
         self.cwd = (cwd or getattr(session_store, "workspace", None) or Path.cwd()).resolve()
         self._lock = threading.RLock()
 
-    def _read_raw(self) -> tuple[UserProfile, list[BotProfile]]:
+    def _read_raw(self) -> tuple[int, UserProfile, list[BotProfile]]:
         if self.config_path.is_file():
             try:
                 data = json.loads(self.config_path.read_text(encoding="utf-8"))
                 if isinstance(data, dict):
+                    version = int(data.get("version") or 1)
                     user = UserProfile.from_dict(data.get("user_profile"))
                     raw_bots = data.get("bots") or []
                     bots = [BotProfile.from_dict(b) for b in raw_bots if isinstance(b, dict)]
                     if bots:
-                        return user, bots
+                        return version, user, bots
             except Exception:
                 pass
-        return UserProfile(), default_bots()
+        return BOTS_SCHEMA_VERSION, UserProfile(), default_bots()
 
     def _save(self, user: UserProfile, bots: list[BotProfile]) -> None:
         _atomic_write_json(
             self.config_path,
             {
-                "version": 1,
+                "version": BOTS_SCHEMA_VERSION,
                 "user_profile": user.to_dict(),
                 "bots": [b.to_dict() for b in bots],
             },
@@ -233,14 +229,45 @@ class BotStore:
         bot.session_id = rec.id
         return True
 
+    def _migrate_v1_merge_digest_into_chief(self, bots: list[BotProfile]) -> tuple[list[BotProfile], bool]:
+        """One-time v1 -> v2 migration: fold legacy separate `bot_digest` into pinned main Bot (`bot_chief`)."""
+        chief = next((b for b in bots if b.id == "bot_chief"), None) or next((b for b in bots if b.pinned), None)
+        digest = next((b for b in bots if b.id == "bot_digest"), None)
+        if chief is None:
+            return bots, True
+        if digest is not None and digest.id != chief.id:
+            self._ensure_bot_session(chief)
+            if digest.session_id and digest.session_id != chief.session_id:
+                try:
+                    old_msgs = self.session_store.load_messages(digest.session_id)
+                    if old_msgs:
+                        self.session_store.append_messages(chief.session_id, old_msgs)
+                except Exception:
+                    logger.warning(
+                        "Failed migrating push history from bot_digest (%s) into %s; preserving bot_digest",
+                        digest.session_id,
+                        chief.session_id,
+                        exc_info=True,
+                    )
+                    return bots, False
+        migrated = [b for b in bots if b.id != "bot_digest" or b.id == chief.id]
+        for bot in migrated:
+            bot.receives_push = bot.id == chief.id
+        return migrated, True
+
     def load(self) -> tuple[UserProfile, list[BotProfile]]:
         with self._lock:
-            user, bots = self._read_raw()
+            version, user, bots = self._read_raw()
             dirty = not self.config_path.is_file()
+            migration_ok = True
+            if version < BOTS_SCHEMA_VERSION:
+                bots, migration_ok = self._migrate_v1_merge_digest_into_chief(bots)
+                if migration_ok:
+                    dirty = True
             for bot in bots:
                 if self._ensure_bot_session(bot):
                     dirty = True
-            if dirty:
+            if dirty and migration_ok:
                 self._save(user, bots)
             # Keep pinned bots first while preserving order
             ordered = sorted(bots, key=lambda b: (0 if b.pinned else 1))
