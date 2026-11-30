@@ -39,6 +39,7 @@ from .sandbox import (
     validate_docker_workspace_mount,
     validate_sandbox_mode,
 )
+from .server import ServerConfig, generate_server_token, run_server, validate_loopback_host
 from .storage.blobs import LocalBlobStore
 from .tui import PersonalAgentApp
 
@@ -187,6 +188,22 @@ def main(
         bool,
         typer.Option("--daemon-status", help="Print resident daemon lock, queue, inbox, and approval status and exit."),
     ] = False,
+    serve: Annotated[
+        bool,
+        typer.Option("--serve", help="Run the headless 127.0.0.1 HTTP + SSE API server (for M6 desktop/Web clients)."),
+    ] = False,
+    host: Annotated[
+        str,
+        typer.Option("--host", help="Bind host for --serve (loopback only: 127.0.0.1 / localhost / ::1)."),
+    ] = "127.0.0.1",
+    port: Annotated[
+        int,
+        typer.Option("--port", help="TCP port for --serve (default 8765)."),
+    ] = 8765,
+    token: Annotated[
+        str | None,
+        typer.Option("--token", help="Optional Bearer token for --serve (generates random 32-byte token if omitted)."),
+    ] = None,
 ) -> None:
     try:
         sandbox_mode = validate_sandbox_mode(sandbox)
@@ -264,6 +281,39 @@ def main(
         except DaemonAlreadyRunningError as exc:
             typer.echo(f"错误：{exc}", err=True)
             raise typer.Exit(code=1)
+        raise typer.Exit(code=0)
+    if serve:
+        try:
+            bind_host = validate_loopback_host(host)
+            persisted_mode = load_config(paths).permission_mode
+            srv_mode: PermissionMode = (
+                explicit_mode
+                or (validate_permission_mode(persisted_mode) if persisted_mode else "turbo")
+            )
+            srv_runtime = AgentRuntime(
+                cwd=workspace,
+                paths=paths,
+                session_id=resume,
+                require_existing_session=resume is not None,
+                allow_shell=True,
+                permission_mode=srv_mode,
+                sandbox_mode=sandbox_mode,
+                docker_image=docker_image,
+                tool_role=tool_role,
+                auto_start_orchestrator=True,
+            )
+        except (KeyError, ValueError, PermissionError, FileNotFoundError) as exc:
+            typer.echo(f"错误：{exc}", err=True)
+            raise typer.Exit(code=1)
+        run_server(
+            srv_runtime,
+            config=ServerConfig(
+                host=bind_host,
+                port=port,
+                token=(token or "").strip() or generate_server_token(),
+            ),
+            emit_handshake=True,
+        )
         raise typer.Exit(code=0)
     if prompt is not None:
         if sandbox_mode == "docker" and not allow_shell:
