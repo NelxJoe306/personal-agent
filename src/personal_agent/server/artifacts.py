@@ -12,8 +12,11 @@ if TYPE_CHECKING:
 
 _ARTIFACT_ID_RE = re.compile(r"^art_[0-9a-f]{16}$")
 
-# Strictly allowlisted namespaces for direct artifact lookup (never serve internal `undo/` snapshots).
-_SERVABLE_NAMESPACES: tuple[str, ...] = ("screenshots", "web", "files")
+# Strictly allowlisted namespaces for direct artifact lookup:
+# - `files` is intentionally EXCLUDED so attached files can ONLY be served via workspace-scoped active
+#   `file_bindings` (step 1), preventing cross-workspace /revoke bypass.
+# - `undo` is excluded so internal rollback snapshots are never exposed.
+_SERVABLE_NAMESPACES: tuple[str, ...] = ("screenshots", "web")
 
 _SAFE_MIME_BY_SUFFIX: dict[str, str] = {
     ".png": "image/png",

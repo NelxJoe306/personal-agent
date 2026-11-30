@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import socket
 import time
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
@@ -42,6 +43,33 @@ SSE_HEADERS: dict[str, str] = {
     "Connection": "keep-alive",
     "X-Accel-Buffering": "no",
 }
+
+MAX_WEBHOOK_BODY_BYTES = 1 * 1024 * 1024  # 1 MiB hard cap on inbound signed webhook payloads
+
+
+def format_loopback_url(host: str, port: int) -> str:
+    clean = host.strip()
+    if ":" in clean and not clean.startswith("["):
+        return f"http://[{clean}]:{port}"
+    return f"http://{clean}:{port}"
+
+
+def _parse_int_param(
+    request: Request,
+    name: str,
+    default: int,
+    *,
+    min_val: int,
+    max_val: int,
+) -> int:
+    raw = request.query_params.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        parsed = int(raw.strip())
+    except ValueError as exc:
+        raise ValueError(f"Query parameter '{name}' must be an integer (got '{raw}').") from exc
+    return max(min_val, min(parsed, max_val))
 
 
 def _sse_frame(event_name: str, payload: dict[str, Any]) -> bytes:
@@ -168,6 +196,7 @@ def create_server_app(
     *,
     config: ServerConfig | None = None,
     close_runtime_on_shutdown: bool = False,
+    on_startup: Callable[[], None] | None = None,
 ) -> Starlette:
     """Create the M6-A headless Starlette HTTP + SSE application wrapping an AgentRuntime."""
     cfg = config or ServerConfig()
@@ -200,7 +229,8 @@ def create_server_app(
         on_delivery_event=lambda rec: event_hub.publish("webhook_delivery", rec),
     )
 
-    chat_lock = asyncio.Lock()
+    # Synchronous busy flag eliminates TOCTOU race between HTTP handler entry and StreamingResponse iteration
+    chat_busy: list[bool] = [False]
 
     def _require_auth(request: Request) -> JSONResponse | None:
         if not verify_bearer_header(request.headers.get("authorization"), token):
@@ -247,7 +277,10 @@ def create_server_app(
     async def api_list_sessions(request: Request) -> JSONResponse:
         if err := _require_auth(request):
             return err
-        limit = max(1, min(int(request.query_params.get("limit", "30")), 200))
+        try:
+            limit = _parse_int_param(request, "limit", 30, min_val=1, max_val=200)
+        except ValueError as exc:
+            return _json_error(400, str(exc), code="bad_request")
         include_empty = request.query_params.get("include_empty", "").lower() in {"1", "true", "yes"}
         sessions = runtime.list_sessions(limit=limit, include_empty=include_empty)
         return JSONResponse(
@@ -272,6 +305,8 @@ def create_server_app(
     async def api_create_session(request: Request) -> JSONResponse:
         if err := _require_auth(request):
             return err
+        if chat_busy[0]:
+            return _json_error(409, "Cannot create or switch session while a chat turn is running.", code="busy")
         try:
             body = await _read_json_object(request)
         except ValueError as exc:
@@ -289,8 +324,11 @@ def create_server_app(
         session_id = request.path_params["session_id"]
         if runtime.store.get_session(session_id) is None and session_id != runtime.session.id:
             return _json_error(404, f"Session not found: {session_id}", code="not_found")
-        offset = max(0, int(request.query_params.get("offset", "0")))
-        limit = max(1, min(int(request.query_params.get("limit", "50")), 500))
+        try:
+            offset = _parse_int_param(request, "offset", 0, min_val=0, max_val=1_000_000)
+            limit = _parse_int_param(request, "limit", 50, min_val=1, max_val=500)
+        except ValueError as exc:
+            return _json_error(400, str(exc), code="bad_request")
         msgs = runtime.store.load_messages(session_id)
         sliced = msgs[offset : offset + limit]
         return JSONResponse(
@@ -306,6 +344,8 @@ def create_server_app(
     async def api_resume_session(request: Request) -> JSONResponse:
         if err := _require_auth(request):
             return err
+        if chat_busy[0]:
+            return _json_error(409, "Cannot resume another session while a chat turn is running.", code="busy")
         session_id = request.path_params["session_id"]
         try:
             rec, msgs = await runtime.resume_session(session_id)
@@ -342,6 +382,8 @@ def create_server_app(
     async def api_clear_session(request: Request) -> JSONResponse:
         if err := _require_auth(request):
             return err
+        if chat_busy[0]:
+            return _json_error(409, "Cannot clear session while a chat turn is running.", code="busy")
         rec = await runtime.new_session()
         return JSONResponse({"status": "cleared", "new_session_id": rec.id})
 
@@ -372,6 +414,8 @@ def create_server_app(
     async def api_select_model(request: Request) -> JSONResponse:
         if err := _require_auth(request):
             return err
+        if chat_busy[0]:
+            return _json_error(409, "Cannot switch model while a chat turn is running.", code="busy")
         try:
             body = await _read_json_object(request)
         except ValueError as exc:
@@ -379,11 +423,11 @@ def create_server_app(
         profile_name = str(body.get("profile", "")).strip()
         model_override = str(body.get("model", "")).strip() or None
         thinking_raw = body.get("thinking_level")
-        thinking_override = validate_thinking_level(str(thinking_raw)) if thinking_raw is not None else None
         target = profile_name or (runtime.config.active_profile or "")
         if not target:
             return _json_error(400, "No profile specified and no active profile configured.", code="bad_request")
         try:
+            thinking_override = validate_thinking_level(str(thinking_raw)) if thinking_raw is not None else None
             await runtime.select_profile(target, model=model_override, thinking_level=thinking_override)
         except (KeyError, ValueError) as exc:
             return _json_error(400, str(exc), code="bad_request")
@@ -573,11 +617,12 @@ def create_server_app(
         if not message:
             return _json_error(400, "message cannot be empty.", code="bad_request")
         requested_sid = str(body.get("session_id", "")).strip()
-        if chat_lock.locked():
+        if chat_busy[0]:
             return _json_error(409, "Another chat turn is currently running.", code="busy")
+        chat_busy[0] = True
 
         async def _stream() -> AsyncIterator[bytes]:
-            async with chat_lock:
+            try:
                 if requested_sid and requested_sid != runtime.session.id:
                     try:
                         await runtime.resume_session(requested_sid)
@@ -719,14 +764,23 @@ def create_server_app(
                             await asyncio.wait_for(task, timeout=2.0)
                         except (TimeoutError, asyncio.CancelledError):
                             task.cancel()
+            finally:
+                chat_busy[0] = False
 
-        return StreamingResponse(_stream(), media_type="text/event-stream", headers=SSE_HEADERS)
+        try:
+            return StreamingResponse(_stream(), media_type="text/event-stream", headers=SSE_HEADERS)
+        except Exception:
+            chat_busy[0] = False
+            raise
 
     async def api_inbox(request: Request) -> JSONResponse:
         if err := _require_auth(request):
             return err
         unread_only = request.query_params.get("unread_only", "").lower() in {"1", "true", "yes"}
-        limit = max(1, min(int(request.query_params.get("limit", "30")), 200))
+        try:
+            limit = _parse_int_param(request, "limit", 30, min_val=1, max_val=200)
+        except ValueError as exc:
+            return _json_error(400, str(exc), code="bad_request")
         notifs = runtime.daemon_store.list_notifications(unread_only=unread_only, limit=limit)
         return JSONResponse(
             {
@@ -795,7 +849,16 @@ def create_server_app(
 
     async def api_webhook_ingest(request: Request) -> JSONResponse:
         source = request.path_params["source"]
-        raw_body = await request.body()
+        buf = bytearray()
+        async for chunk in request.stream():
+            buf.extend(chunk)
+            if len(buf) > MAX_WEBHOOK_BODY_BYTES:
+                return _json_error(
+                    413,
+                    f"Webhook payload exceeds maximum allowed size ({MAX_WEBHOOK_BODY_BYTES} bytes).",
+                    code="payload_too_large",
+                )
+        raw_body = bytes(buf)
         try:
             record, is_dup = await webhook_processor.handle(
                 source=source,
@@ -821,7 +884,10 @@ def create_server_app(
         if err := _require_auth(request):
             return err
         source = request.query_params.get("source")
-        limit = max(1, min(int(request.query_params.get("limit", "50")), 200))
+        try:
+            limit = _parse_int_param(request, "limit", 50, min_val=1, max_val=200)
+        except ValueError as exc:
+            return _json_error(400, str(exc), code="bad_request")
         items = webhook_store.list_deliveries(source=source, limit=limit)
         return JSONResponse({"deliveries": [d.to_dict() for d in items]})
 
@@ -856,6 +922,8 @@ def create_server_app(
 
     @asynccontextmanager
     async def _lifespan(_app: Starlette) -> AsyncIterator[None]:
+        if on_startup is not None:
+            on_startup()
         try:
             yield
         finally:
@@ -885,18 +953,42 @@ def run_server(
     config: ServerConfig | None = None,
     emit_handshake: bool = True,
 ) -> None:
-    """Start the local 127.0.0.1 Uvicorn ASGI server and optionally print a JSON handshake for Electron IPC."""
+    """Bind the local loopback socket, start Uvicorn, and emit JSON handshake only after bind + ASGI startup."""
     import uvicorn
 
     cfg = config or ServerConfig()
     host = validate_loopback_host(cfg.host)
-    app = create_server_app(runtime, config=cfg, close_runtime_on_shutdown=True)
-    if emit_handshake:
-        handshake = {
-            "ready": True,
-            "url": f"http://{host}:{cfg.port}",
-            "token": app.state.token,
-            "workspace": str(runtime.cwd),
-        }
-        print(json.dumps(handshake, ensure_ascii=False), flush=True)
-    uvicorn.run(app, host=host, port=cfg.port, log_level="warning")
+    bind_host = "127.0.0.1" if host == "localhost" else host
+    family = socket.AF_INET6 if ":" in bind_host else socket.AF_INET
+    sock = socket.socket(family, socket.SOCK_STREAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    try:
+        sock.bind((bind_host, cfg.port))
+        sock.listen(64)
+        actual_port = int(sock.getsockname()[1])
+        url = format_loopback_url(host, actual_port)
+        token_holder: list[str] = []
+
+        def _emit_ready() -> None:
+            if emit_handshake:
+                handshake = {
+                    "ready": True,
+                    "url": url,
+                    "token": token_holder[0],
+                    "workspace": str(runtime.cwd),
+                }
+                print(json.dumps(handshake, ensure_ascii=False), flush=True)
+
+        app = create_server_app(
+            runtime,
+            config=cfg,
+            close_runtime_on_shutdown=True,
+            on_startup=_emit_ready,
+        )
+        token_holder.append(app.state.token)
+        uv_server = uvicorn.Server(
+            uvicorn.Config(app, host=bind_host, port=actual_port, log_level="warning")
+        )
+        uv_server.run(sockets=[sock])
+    finally:
+        sock.close()

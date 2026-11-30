@@ -422,21 +422,24 @@ class WebhookProcessor:
                 }
             ]
             if self.router is not None:
-                decision = await self.router.route_event(ev)
-                receipts.append(
-                    {
-                        "channel": "event_router",
-                        "ok": True,
-                        "detail": f"action={decision.action.value}",
-                        "at": _utc_now_iso(),
-                    }
-                )
-                notifs = self.daemon_store.list_notifications(limit=10)
-                matched = next((n for n in notifs if n.event_id == ev.id), None)
-                if matched is not None:
-                    for item in matched.channels:
-                        if isinstance(item, dict):
-                            receipts.append(dict(item))
+                # Atomically claim this exact event ID before routing so a concurrent --daemon cannot double-route it.
+                claimed = self.daemon_store.claim_event_by_id(ev.id, f"webhook-{src_key}")
+                if claimed is not None:
+                    decision = await self.router.route_event(claimed)
+                    receipts.append(
+                        {
+                            "channel": "event_router",
+                            "ok": True,
+                            "detail": f"action={decision.action.value}",
+                            "at": _utc_now_iso(),
+                        }
+                    )
+                    notifs = self.daemon_store.list_notifications(limit=10)
+                    matched = next((n for n in notifs if n.event_id == ev.id), None)
+                    if matched is not None:
+                        for item in matched.channels:
+                            if isinstance(item, dict):
+                                receipts.append(dict(item))
 
             rec = self.delivery_store.transition(rec.id, PublishStatus.DELIVERED, receipts=receipts)
             if self._on_delivery_event is not None:

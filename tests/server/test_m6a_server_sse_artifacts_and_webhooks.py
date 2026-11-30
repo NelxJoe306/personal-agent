@@ -412,3 +412,119 @@ async def test_signed_webhook_hmac_replay_dedupe_and_delivery_receipts(
         mark = await client.post("/api/inbox/read", headers=auth, json={"notification_id": nid})
         assert mark.status_code == 200 and mark.json()["marked"] == 1
         assert (await client.get("/api/inbox?unread_only=true", headers=auth)).json()["notifications"] == []
+
+
+async def test_pr32_review_fixes_cross_workspace_revoke_ipv6_url_busy_lock_validation_and_size_cap(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    make_runtime: Any,
+    agent_paths: Any,
+) -> None:
+    from personal_agent.config import ModelProfile
+    from personal_agent.server import app as server_app_mod
+    from personal_agent.server import format_loopback_url
+
+    # P1 #2: IPv6 loopback URL formatting wraps ::1 in brackets
+    assert format_loopback_url("::1", 8765) == "http://[::1]:8765"
+    assert format_loopback_url("127.0.0.1", 0) == "http://127.0.0.1:0"
+
+    # P1 #1: Cross-workspace artifact request MUST NOT bypass /revoke via blobs/files/
+    ws_a = tmp_path / "ws_a"
+    ws_b = tmp_path / "ws_b"
+    ws_a.mkdir()
+    ws_b.mkdir()
+    (ws_a / "secret_design.md").write_text("CONFIDENTIAL_WS_A", encoding="utf-8")
+
+    rt_a = make_runtime(cwd=ws_a, paths=agent_paths)
+    rt_b = make_runtime(cwd=ws_b, paths=agent_paths)
+    binding = rt_a.attach_file("secret_design.md")
+    rt_a.revoke_file(binding.id)
+
+    token = "rev-token-p1"
+    app_b = create_server_app(
+        rt_b,
+        config=ServerConfig(
+            token=token,
+            webhook_sources={"cms": WebhookSourceConfig(name="cms", secret="s3cr3t")},
+        ),
+    )
+    rt_b.config.upsert_profile("p1", ModelProfile(provider="openai", model="gpt-4o", api_key="sk-test"), activate=True)
+    auth = {"Authorization": f"Bearer {token}"}
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app_b), base_url="http://127.0.0.1:8765") as client:
+        # Workspace B MUST NOT read Workspace A's revoked (or even active) file from blobs/files/
+        assert (await client.get(f"/api/artifacts/{binding.artifact_id}", headers=auth)).status_code == 404
+
+        # P1 #4: Invalid thinking_level on /api/models/select returns 400 (NOT 500)
+        bad_think = await client.post(
+            "/api/models/select",
+            headers=auth,
+            json={"profile": "p1", "thinking_level": "ultra-invalid"},
+        )
+        assert bad_think.status_code == 400
+
+        # P2 #1: Non-integer query parameters return 400 (NOT 500)
+        assert (await client.get("/api/sessions?limit=abc", headers=auth)).status_code == 400
+        assert (await client.get(f"/api/sessions/{rt_b.session.id}/messages?offset=nope", headers=auth)).status_code == 400
+        assert (await client.get("/api/inbox?limit=bad", headers=auth)).status_code == 400
+        assert (await client.get("/api/webhooks/deliveries?limit=bad", headers=auth)).status_code == 400
+
+        # P2 #2: Oversized webhook payload returns 413 Payload Too Large
+        monkeypatch.setattr(server_app_mod, "MAX_WEBHOOK_BODY_BYTES", 64)
+        oversized = await client.post("/api/webhooks/cms", content=b"x" * 128)
+        assert oversized.status_code == 413
+        assert oversized.json()["error"]["code"] == "payload_too_large"
+
+    # P1 #3: Concurrent /api/chat/stream & session/model mutations return 409 Conflict while a chat turn is running
+    turn_started = asyncio.Event()
+    release_turn = asyncio.Event()
+
+    class _BlockingProvider:
+        async def stream(self, _request: Any, _cancel: Any) -> Any:
+            turn_started.set()
+            await release_turn.wait()
+            from pi_python import ScriptedProvider
+
+            async for ev in ScriptedProvider([AssistantMessage.text("done")]).stream(_request, _cancel):
+                yield ev
+
+    rt_busy = make_runtime(cwd=ws_b, paths=agent_paths, provider=_BlockingProvider(), model="mock")
+    app_busy = create_server_app(rt_busy, config=ServerConfig(token=token))
+
+    import socket
+    import uvicorn
+
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    sock.listen(16)
+    uv_srv = uvicorn.Server(uvicorn.Config(app_busy, host="127.0.0.1", port=port, log_level="error"))
+    srv_task = asyncio.create_task(uv_srv.serve(sockets=[sock]))
+    try:
+        for _ in range(50):
+            if uv_srv.started:
+                break
+            await asyncio.sleep(0.02)
+        async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}", trust_env=False) as client:
+            async def _run_first() -> int:
+                async with client.stream("POST", "/api/chat/stream", headers=auth, json={"message": "hold"}, timeout=10.0) as r:
+                    async for _ in r.aiter_lines():
+                        pass
+                    return r.status_code
+
+            first_task = asyncio.create_task(_run_first())
+            await asyncio.wait_for(turn_started.wait(), timeout=5.0)
+
+            # While first turn is active: concurrent chat, session switch, clear, and model select MUST return 409!
+            assert (await client.post("/api/chat/stream", headers=auth, json={"message": "second"})).status_code == 409
+            assert (await client.post("/api/sessions", headers=auth, json={"title": "new"})).status_code == 409
+            assert (await client.post(f"/api/sessions/{rt_busy.session.id}/clear", headers=auth)).status_code == 409
+            assert (await client.post("/api/models/select", headers=auth, json={"profile": "p1"})).status_code == 409
+
+            release_turn.set()
+            assert await asyncio.wait_for(first_task, timeout=5.0) == 200
+    finally:
+        uv_srv.should_exit = True
+        await asyncio.wait_for(srv_task, timeout=5.0)
+        sock.close()
+

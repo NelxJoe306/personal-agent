@@ -487,6 +487,47 @@ class DaemonStore:
                 conn.execute("ROLLBACK;")
                 raise
 
+    def claim_event_by_id(
+        self,
+        event_id: str,
+        worker_id: str,
+        *,
+        lease_seconds: int = 120,
+        now: datetime | None = None,
+    ) -> EventRecord | None:
+        """Atomically claim a specific pending event by ID so concurrent daemon/webhook workers never double-route it."""
+        now_dt = _now_utc(now)
+        now_iso = _fmt_ts(now_dt)
+        lease_iso = _fmt_ts(now_dt + timedelta(seconds=max(10, lease_seconds)))
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE;")
+            try:
+                cur = conn.execute(
+                    """
+                    UPDATE event_queue
+                    SET status = ?, attempt_count = attempt_count + 1,
+                        lease_owner = ?, lease_expires_at = ?, updated_at = ?
+                    WHERE id = ? AND status = ?;
+                    """,
+                    (
+                        EventStatus.PROCESSING.value,
+                        worker_id,
+                        lease_iso,
+                        now_iso,
+                        event_id,
+                        EventStatus.PENDING.value,
+                    ),
+                )
+                if cur.rowcount != 1:
+                    conn.execute("COMMIT;")
+                    return None
+                updated = conn.execute("SELECT * FROM event_queue WHERE id = ?;", (event_id,)).fetchone()
+                conn.execute("COMMIT;")
+                return self._row_to_event(updated) if updated is not None else None
+            except Exception:
+                conn.execute("ROLLBACK;")
+                raise
+
     def mark_event_done(
         self,
         event_id: str,
