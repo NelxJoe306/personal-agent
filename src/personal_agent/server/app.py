@@ -181,9 +181,7 @@ def create_server_app(
                 "thinking_level": target_rt._thinking_level,
                 "permission_mode": runtime.permissions.mode,
                 "sandbox_mode": runtime.sandbox_mode,
-                "allow_shell": runtime.allow_shell,
-                "busy": bot_pool.is_primary_busy(),
-                "context_window": target_rt.harness.context_window,
+                "is_ready": target_rt.is_ready,
                 "session": {
                     "id": stats.session_id,
                     "title": stats.title,
