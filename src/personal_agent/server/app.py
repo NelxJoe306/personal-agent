@@ -1,0 +1,902 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from pi_python import AssistantMessage, Event, ImageContent, TextContent, ToolResultMessage, UserMessage
+from starlette.applications import Starlette
+from starlette.middleware.cors import CORSMiddleware
+from starlette.requests import Request
+from starlette.responses import JSONResponse, Response, StreamingResponse
+from starlette.routing import Route
+
+from ..config import THINKING_LEVELS, validate_thinking_level
+from ..daemon.router import EventRouter
+from ..orchestrator.models import SubagentEvent
+from ..permissions import PERMISSION_MODES, is_sensitive_workspace_path, redact_audit_text
+from ..runtime import AgentRuntime
+from .approvals import ApprovalBroker
+from .artifacts import ArtifactRevokedError, resolve_artifact
+from .auth import (
+    DEFAULT_ALLOWED_ORIGINS,
+    generate_server_token,
+    normalize_allowed_origins,
+    validate_loopback_host,
+    verify_bearer_header,
+)
+from .webhooks import (
+    WebhookAuthError,
+    WebhookDeliveryStore,
+    WebhookProcessor,
+    WebhookSourceConfig,
+)
+
+SSE_HEADERS: dict[str, str] = {
+    "Cache-Control": "no-cache, no-transform",
+    "Connection": "keep-alive",
+    "X-Accel-Buffering": "no",
+}
+
+
+def _sse_frame(event_name: str, payload: dict[str, Any]) -> bytes:
+    data = json.dumps(payload, ensure_ascii=False)
+    return f"event: {event_name}\ndata: {data}\n\n".encode("utf-8")
+
+
+def _serialize_message(msg: Any) -> dict[str, Any]:
+    if isinstance(msg, UserMessage):
+        content = msg.content
+        if isinstance(content, str):
+            text = content
+            images: list[dict[str, str]] = []
+        else:
+            text_parts: list[str] = []
+            images = []
+            for block in content:
+                if isinstance(block, TextContent):
+                    text_parts.append(block.text)
+                elif isinstance(block, ImageContent):
+                    images.append({"media_type": block.media_type})
+            text = "\n".join(text_parts)
+        return {"role": "user", "text": text, "images": images, "timestamp": getattr(msg, "timestamp", 0)}
+    if isinstance(msg, AssistantMessage):
+        text = "".join(b.text for b in msg.content if isinstance(b, TextContent))
+        thinking = "".join(
+            getattr(b, "thinking", "") for b in msg.content if getattr(b, "type", "") == "thinking"
+        )
+        tool_calls = [
+            {"id": getattr(b, "id", ""), "name": getattr(b, "name", ""), "arguments": getattr(b, "arguments", {})}
+            for b in msg.content
+            if getattr(b, "type", "") == "tool_call"
+        ]
+        return {
+            "role": "assistant",
+            "text": text,
+            "thinking": thinking,
+            "tool_calls": tool_calls,
+            "timestamp": getattr(msg, "timestamp", 0),
+        }
+    if isinstance(msg, ToolResultMessage):
+        text = "\n".join(b.text for b in msg.content if isinstance(b, TextContent))
+        return {
+            "role": "tool_result",
+            "tool_name": getattr(msg, "tool_name", ""),
+            "tool_call_id": getattr(msg, "tool_call_id", ""),
+            "is_error": bool(getattr(msg, "is_error", False)),
+            "text": text,
+            "timestamp": getattr(msg, "timestamp", 0),
+        }
+    return {"role": getattr(msg, "role", "unknown"), "text": str(getattr(msg, "content", ""))}
+
+
+def _short_arg_preview(args: Any) -> str:
+    if not isinstance(args, dict):
+        return ""
+    for key in ("path", "command", "pattern", "query", "url", "action", "subject", "to", "name", "task_id"):
+        val = args.get(key)
+        if isinstance(val, str) and val.strip():
+            return redact_audit_text(" ".join(val.split()))[:80]
+    return ""
+
+
+class _GlobalEventHub:
+    """In-memory pub/sub fan-out for /api/events global SSE subscribers (tray notifications, webhooks, inbox)."""
+
+    def __init__(self, *, max_queue: int = 128) -> None:
+        self._subscribers: set[asyncio.Queue[tuple[str, dict[str, Any]]]] = set()
+        self._max_queue = max_queue
+
+    def subscribe(self) -> asyncio.Queue[tuple[str, dict[str, Any]]]:
+        q: asyncio.Queue[tuple[str, dict[str, Any]]] = asyncio.Queue(maxsize=self._max_queue)
+        self._subscribers.add(q)
+        return q
+
+    def unsubscribe(self, q: asyncio.Queue[tuple[str, dict[str, Any]]]) -> None:
+        self._subscribers.discard(q)
+
+    def publish(self, event_name: str, payload: dict[str, Any]) -> None:
+        for q in list(self._subscribers):
+            if q.full():
+                try:
+                    q.get_nowait()
+                except asyncio.QueueEmpty:
+                    pass
+            try:
+                q.put_nowait((event_name, payload))
+            except asyncio.QueueFull:
+                pass
+
+
+@dataclass(slots=True)
+class ServerConfig:
+    host: str = "127.0.0.1"
+    port: int = 8765
+    token: str = field(default_factory=generate_server_token)
+    allowed_origins: tuple[str, ...] = DEFAULT_ALLOWED_ORIGINS
+    approval_timeout_seconds: float = 300.0
+    webhook_sources: dict[str, WebhookSourceConfig] = field(default_factory=dict)
+    webhooks_db_path: Path | None = None
+    event_router: EventRouter | None = None
+    clock: Callable[[], float] = time.time
+
+
+def _json_error(status_code: int, message: str, *, code: str = "error") -> JSONResponse:
+    return JSONResponse({"error": {"code": code, "message": message}}, status_code=status_code)
+
+
+async def _read_json_object(request: Request) -> dict[str, Any]:
+    raw = await request.body()
+    if not raw.strip():
+        return {}
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except Exception as exc:
+        raise ValueError(f"Invalid JSON body: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ValueError("Request body must be a JSON object.")
+    return data
+
+
+def create_server_app(
+    runtime: AgentRuntime,
+    *,
+    config: ServerConfig | None = None,
+    close_runtime_on_shutdown: bool = False,
+) -> Starlette:
+    """Create the M6-A headless Starlette HTTP + SSE application wrapping an AgentRuntime."""
+    cfg = config or ServerConfig()
+    validate_loopback_host(cfg.host)
+    token = cfg.token.strip() or generate_server_token()
+    allowed_origins = normalize_allowed_origins(cfg.allowed_origins)
+
+    event_hub = _GlobalEventHub()
+    broker = ApprovalBroker(timeout_seconds=cfg.approval_timeout_seconds)
+    runtime.set_approval_handler(broker.handle_approval)
+
+    # Single persistent dispatcher avoids leaking per-turn subscriptions on runtime._agent
+    active_event_sink: list[Callable[[Event], None] | None] = [None]
+
+    def _dispatch_agent_event(event: Event) -> None:
+        sink = active_event_sink[0]
+        if sink is not None:
+            sink(event)
+
+    runtime.subscribe(_dispatch_agent_event)
+
+    webhooks_db = cfg.webhooks_db_path or (runtime.paths.home / "webhooks.db")
+    webhook_store = WebhookDeliveryStore(webhooks_db)
+    webhook_processor = WebhookProcessor(
+        sources=cfg.webhook_sources,
+        delivery_store=webhook_store,
+        daemon_store=runtime.daemon_store,
+        router=cfg.event_router,
+        clock=cfg.clock,
+        on_delivery_event=lambda rec: event_hub.publish("webhook_delivery", rec),
+    )
+
+    chat_lock = asyncio.Lock()
+
+    def _require_auth(request: Request) -> JSONResponse | None:
+        if not verify_bearer_header(request.headers.get("authorization"), token):
+            return _json_error(401, "Missing or invalid Bearer token.", code="unauthorized")
+        return None
+
+    async def health(_request: Request) -> JSONResponse:
+        return JSONResponse({"ok": True})
+
+    async def api_status(request: Request) -> JSONResponse:
+        if err := _require_auth(request):
+            return err
+        stats = runtime.get_stats()
+        browser = runtime.probe_browser_status().to_dict()
+        try:
+            daemon_counts = runtime.daemon_store.summary_counts()
+        except Exception:
+            daemon_counts = {"unread_notifications": 0, "pending_approvals": 0}
+        return JSONResponse(
+            {
+                "workspace": str(runtime.cwd),
+                "home": str(runtime.paths.home),
+                "provider": runtime.active_provider_name,
+                "model": runtime.active_model_name,
+                "resolved_model": runtime.resolved_model_name,
+                "thinking_level": runtime._thinking_level,
+                "permission_mode": runtime.permissions.mode,
+                "sandbox_mode": runtime.sandbox_mode,
+                "is_ready": runtime.is_ready,
+                "session": {
+                    "id": stats.session_id,
+                    "title": stats.title,
+                    "message_count": stats.message_count,
+                    "estimated_tokens": stats.estimated_tokens,
+                    "model_calls": stats.model_calls,
+                    "total_duration_ms": stats.total_duration_ms,
+                },
+                "browser": browser,
+                "unread_notifications": int(daemon_counts.get("unread_notifications", 0)),
+                "pending_approvals": len(broker.list_pending()),
+            }
+        )
+
+    async def api_list_sessions(request: Request) -> JSONResponse:
+        if err := _require_auth(request):
+            return err
+        limit = max(1, min(int(request.query_params.get("limit", "30")), 200))
+        include_empty = request.query_params.get("include_empty", "").lower() in {"1", "true", "yes"}
+        sessions = runtime.list_sessions(limit=limit, include_empty=include_empty)
+        return JSONResponse(
+            {
+                "active_session_id": runtime.session.id,
+                "sessions": [
+                    {
+                        "id": s.id,
+                        "title": s.title,
+                        "cwd": s.cwd,
+                        "provider": s.provider,
+                        "model": s.model,
+                        "resolved_model": s.resolved_model,
+                        "created_at": s.created_at,
+                        "updated_at": s.updated_at,
+                    }
+                    for s in sessions
+                ],
+            }
+        )
+
+    async def api_create_session(request: Request) -> JSONResponse:
+        if err := _require_auth(request):
+            return err
+        try:
+            body = await _read_json_object(request)
+        except ValueError as exc:
+            return _json_error(400, str(exc), code="bad_request")
+        title = str(body.get("title", "")).strip()
+        rec = await runtime.new_session(title=title)
+        return JSONResponse(
+            {"id": rec.id, "title": rec.title, "cwd": rec.cwd, "created_at": rec.created_at},
+            status_code=201,
+        )
+
+    async def api_session_messages(request: Request) -> JSONResponse:
+        if err := _require_auth(request):
+            return err
+        session_id = request.path_params["session_id"]
+        if runtime.store.get_session(session_id) is None and session_id != runtime.session.id:
+            return _json_error(404, f"Session not found: {session_id}", code="not_found")
+        offset = max(0, int(request.query_params.get("offset", "0")))
+        limit = max(1, min(int(request.query_params.get("limit", "50")), 500))
+        msgs = runtime.store.load_messages(session_id)
+        sliced = msgs[offset : offset + limit]
+        return JSONResponse(
+            {
+                "session_id": session_id,
+                "total": len(msgs),
+                "offset": offset,
+                "limit": limit,
+                "messages": [_serialize_message(m) for m in sliced],
+            }
+        )
+
+    async def api_resume_session(request: Request) -> JSONResponse:
+        if err := _require_auth(request):
+            return err
+        session_id = request.path_params["session_id"]
+        try:
+            rec, msgs = await runtime.resume_session(session_id)
+        except KeyError as exc:
+            return _json_error(404, str(exc), code="not_found")
+        return JSONResponse(
+            {
+                "session": {"id": rec.id, "title": rec.title, "cwd": rec.cwd},
+                "message_count": len(msgs),
+            }
+        )
+
+    async def api_rename_session(request: Request) -> JSONResponse:
+        if err := _require_auth(request):
+            return err
+        session_id = request.path_params["session_id"]
+        try:
+            body = await _read_json_object(request)
+        except ValueError as exc:
+            return _json_error(400, str(exc), code="bad_request")
+        title = str(body.get("title", "")).strip()
+        if not title:
+            return _json_error(400, "title cannot be empty.", code="bad_request")
+        if session_id != runtime.session.id:
+            if runtime.store.get_session(session_id) is None:
+                return _json_error(404, f"Session not found: {session_id}", code="not_found")
+            runtime.store.rename_session(session_id, title)
+            updated = runtime.store.get_session(session_id)
+            assert updated is not None
+            return JSONResponse({"id": updated.id, "title": updated.title})
+        rec = runtime.rename_session(title)
+        return JSONResponse({"id": rec.id, "title": rec.title})
+
+    async def api_clear_session(request: Request) -> JSONResponse:
+        if err := _require_auth(request):
+            return err
+        rec = await runtime.new_session()
+        return JSONResponse({"status": "cleared", "new_session_id": rec.id})
+
+    async def api_list_models(request: Request) -> JSONResponse:
+        if err := _require_auth(request):
+            return err
+        profiles = {
+            name: {
+                "provider": p.provider,
+                "model": p.model,
+                "resolved_model": p.resolved_model,
+                "thinking_level": p.thinking_level,
+                "context_window": p.context_window,
+            }
+            for name, p in runtime.config.profiles.items()
+        }
+        return JSONResponse(
+            {
+                "active_profile": runtime.config.active_profile,
+                "active_model": runtime.active_model_name,
+                "resolved_model": runtime.resolved_model_name,
+                "thinking_level": runtime._thinking_level,
+                "thinking_levels": list(THINKING_LEVELS),
+                "profiles": profiles,
+            }
+        )
+
+    async def api_select_model(request: Request) -> JSONResponse:
+        if err := _require_auth(request):
+            return err
+        try:
+            body = await _read_json_object(request)
+        except ValueError as exc:
+            return _json_error(400, str(exc), code="bad_request")
+        profile_name = str(body.get("profile", "")).strip()
+        model_override = str(body.get("model", "")).strip() or None
+        thinking_raw = body.get("thinking_level")
+        thinking_override = validate_thinking_level(str(thinking_raw)) if thinking_raw is not None else None
+        target = profile_name or (runtime.config.active_profile or "")
+        if not target:
+            return _json_error(400, "No profile specified and no active profile configured.", code="bad_request")
+        try:
+            await runtime.select_profile(target, model=model_override, thinking_level=thinking_override)
+        except (KeyError, ValueError) as exc:
+            return _json_error(400, str(exc), code="bad_request")
+        return JSONResponse(
+            {
+                "active_profile": runtime.config.active_profile,
+                "model": runtime.active_model_name,
+                "resolved_model": runtime.resolved_model_name,
+                "thinking_level": runtime._thinking_level,
+            }
+        )
+
+    async def api_set_mode(request: Request) -> JSONResponse:
+        if err := _require_auth(request):
+            return err
+        try:
+            body = await _read_json_object(request)
+        except ValueError as exc:
+            return _json_error(400, str(exc), code="bad_request")
+        mode = str(body.get("mode", "")).strip()
+        persist = bool(body.get("persist", True))
+        try:
+            new_mode = runtime.set_permission_mode(mode, persist=persist)
+        except ValueError as exc:
+            return _json_error(400, str(exc), code="bad_request")
+        return JSONResponse({"permission_mode": new_mode, "available_modes": list(PERMISSION_MODES)})
+
+    async def api_list_files(request: Request) -> JSONResponse:
+        if err := _require_auth(request):
+            return err
+        active_only = request.query_params.get("active_only", "true").lower() not in {"0", "false", "no"}
+        files = runtime.list_attached_files(active_only=active_only)
+        return JSONResponse(
+            {
+                "files": [
+                    {
+                        "id": f.id,
+                        "filename": f.filename,
+                        "version": f.version,
+                        "artifact_id": f.artifact_id,
+                        "size_bytes": f.size_bytes,
+                        "sha256": f.sha256,
+                        "status": f.status,
+                    }
+                    for f in files
+                ]
+            }
+        )
+
+    async def api_attach_file(request: Request) -> JSONResponse:
+        if err := _require_auth(request):
+            return err
+        try:
+            body = await _read_json_object(request)
+        except ValueError as exc:
+            return _json_error(400, str(exc), code="bad_request")
+        rel_path = str(body.get("path", "")).strip()
+        if not rel_path:
+            return _json_error(400, "path is required.", code="bad_request")
+        # Confine attachable files strictly inside workspace and block L3 sensitive secret files
+        candidate = (runtime.cwd / rel_path).resolve() if not Path(rel_path).is_absolute() else Path(rel_path).resolve()
+        try:
+            rel_posix = candidate.relative_to(runtime.cwd).as_posix()
+        except ValueError:
+            return _json_error(403, f"Path escapes workspace root ({runtime.cwd}).", code="forbidden")
+        if is_sensitive_workspace_path(rel_posix):
+            return _json_error(403, f"Hard-denied sensitive secret path: {rel_posix}", code="forbidden")
+        try:
+            binding = runtime.attach_file(candidate)
+        except (FileNotFoundError, ValueError, PermissionError) as exc:
+            return _json_error(400, str(exc), code="bad_request")
+        return JSONResponse(
+            {
+                "id": binding.id,
+                "filename": binding.filename,
+                "version": binding.version,
+                "artifact_id": binding.artifact_id,
+                "size_bytes": binding.size_bytes,
+                "status": binding.status,
+            },
+            status_code=201,
+        )
+
+    async def api_revoke_file(request: Request) -> JSONResponse:
+        if err := _require_auth(request):
+            return err
+        ref = request.path_params["binding_id"]
+        try:
+            revoked = runtime.revoke_files(ref)
+        except (KeyError, FileNotFoundError, ValueError) as exc:
+            return _json_error(404, str(exc), code="not_found")
+        return JSONResponse({"revoked": [r.id for r in revoked], "count": len(revoked)})
+
+    async def api_get_artifact(request: Request) -> Response:
+        if err := _require_auth(request):
+            return err
+        artifact_id = request.path_params["artifact_id"]
+        try:
+            art = resolve_artifact(runtime, artifact_id)
+        except ValueError as exc:
+            return _json_error(400, str(exc), code="invalid_artifact_id")
+        except ArtifactRevokedError as exc:
+            return _json_error(410, str(exc), code="revoked")
+        except FileNotFoundError as exc:
+            return _json_error(404, str(exc), code="not_found")
+        return Response(
+            content=art.data,
+            media_type=art.media_type,
+            headers={
+                "X-Content-Type-Options": "nosniff",
+                "Content-Security-Policy": "default-src 'none'; sandbox",
+                "Cache-Control": "private, no-store",
+                "ETag": f'"{art.sha256}"',
+            },
+        )
+
+    async def api_extensions(request: Request) -> JSONResponse:
+        if err := _require_auth(request):
+            return err
+        return JSONResponse(
+            {
+                "skills": [
+                    {"name": s.name, "plugin": s.plugin, "description": s.description, "path": str(s.path)}
+                    for s in runtime.skills_ext.skills
+                ],
+                "prompts": [
+                    {"name": p.name, "plugin": p.plugin, "description": p.description}
+                    for p in runtime.skills_ext.prompts
+                ],
+                "mcp_servers": [
+                    {
+                        "name": s.name,
+                        "state": s.state,
+                        "tools": list(s.tools),
+                        "detail": s.detail,
+                    }
+                    for s in runtime.mcp_ext.statuses
+                ],
+                "browser": runtime.probe_browser_status().to_dict(),
+                "tools": [
+                    {"name": n, "tier": t, "description": d.splitlines()[0] if d else ""}
+                    for n, t, d in runtime.list_tools_with_tiers()
+                ],
+            }
+        )
+
+    async def api_reload_extensions(request: Request) -> JSONResponse:
+        if err := _require_auth(request):
+            return err
+        summary = await runtime.reload_extensions()
+        return JSONResponse(summary)
+
+    async def api_list_approvals(request: Request) -> JSONResponse:
+        if err := _require_auth(request):
+            return err
+        return JSONResponse({"approvals": broker.list_pending()})
+
+    async def api_resolve_approval(request: Request) -> JSONResponse:
+        if err := _require_auth(request):
+            return err
+        approval_id = request.path_params["approval_id"]
+        try:
+            body = await _read_json_object(request)
+            decision = str(body.get("decision", "")).strip()
+            result = broker.resolve(approval_id, decision)
+        except KeyError as exc:
+            return _json_error(404, str(exc), code="not_found")
+        except ValueError as exc:
+            return _json_error(400, str(exc), code="bad_request")
+        return JSONResponse(result)
+
+    async def api_chat_abort(request: Request) -> JSONResponse:
+        if err := _require_auth(request):
+            return err
+        denied = broker.deny_all()
+        runtime.abort()
+        return JSONResponse({"aborted": True, "denied_approvals": denied})
+
+    async def api_chat_stream(request: Request) -> Response:
+        if err := _require_auth(request):
+            return err
+        try:
+            body = await _read_json_object(request)
+        except ValueError as exc:
+            return _json_error(400, str(exc), code="bad_request")
+        message = str(body.get("message", "")).strip()
+        if not message:
+            return _json_error(400, "message cannot be empty.", code="bad_request")
+        requested_sid = str(body.get("session_id", "")).strip()
+        if chat_lock.locked():
+            return _json_error(409, "Another chat turn is currently running.", code="busy")
+
+        async def _stream() -> AsyncIterator[bytes]:
+            async with chat_lock:
+                if requested_sid and requested_sid != runtime.session.id:
+                    try:
+                        await runtime.resume_session(requested_sid)
+                    except KeyError as exc:
+                        yield _sse_frame("error", {"message": str(exc)})
+                        return
+
+                queue: asyncio.Queue[tuple[str, dict[str, Any]] | None] = asyncio.Queue()
+                tool_calls_count = 0
+                started_at = time.monotonic()
+
+                def _emit(name: str, payload: dict[str, Any]) -> None:
+                    queue.put_nowait((name, payload))
+
+                def _on_agent_event(event: Event) -> None:
+                    nonlocal tool_calls_count
+                    if event.type == "message_update":
+                        delta_type = event.data.get("delta_type")
+                        delta = event.data.get("delta", "")
+                        if delta_type == "thinking_delta" and delta:
+                            _emit("thinking_delta", {"delta": str(delta)})
+                        elif delta_type == "text_delta" and delta:
+                            _emit("text_delta", {"delta": str(delta)})
+                    elif event.type == "tool_execution_start":
+                        tool_calls_count += 1
+                        name = str(event.data.get("tool_name") or event.data.get("name") or "tool")
+                        call_id = str(getattr(event, "call_id", "") or event.data.get("call_id") or "")
+                        args = event.data.get("arguments") if "arguments" in event.data else event.data.get("args")
+                        _emit(
+                            "tool_start",
+                            {
+                                "call_id": call_id,
+                                "tool_name": name,
+                                "short_arg": _short_arg_preview(args),
+                            },
+                        )
+                    elif event.type == "tool_execution_end":
+                        name = str(event.data.get("tool_name") or event.data.get("name") or "tool")
+                        call_id = str(getattr(event, "call_id", "") or event.data.get("call_id") or "")
+                        result = event.data.get("result") or {}
+                        blocks = result.get("content") or []
+                        full_out = "\n".join(
+                            str(b.get("text", "[image]")) for b in blocks if isinstance(b, dict)
+                        ).strip()
+                        is_err = bool(
+                            event.data.get("is_error") or (isinstance(result, dict) and result.get("is_error"))
+                        )
+                        _emit(
+                            "tool_end",
+                            {
+                                "call_id": call_id,
+                                "tool_name": name,
+                                "is_error": is_err,
+                                "preview": redact_audit_text(" ".join(full_out.split()))[:160],
+                            },
+                        )
+
+                def _on_subagent(ev: SubagentEvent) -> None:
+                    _emit(
+                        "subagent_event",
+                        {
+                            "subagent_index": ev.subagent_index,
+                            "task_id": ev.task_id,
+                            "run_id": ev.run_id,
+                            "title": ev.title,
+                            "attempt": ev.attempt,
+                            "kind": ev.kind,
+                            "delta": ev.delta,
+                            "tool_name": ev.tool_name,
+                            "short_arg": ev.short_arg,
+                            "status": ev.status,
+                            "is_error": ev.is_error,
+                        },
+                    )
+
+                broker.set_event_callback(_emit)
+                active_event_sink[0] = _on_agent_event
+                unsub_subagent = runtime.subscribe_subagent(_on_subagent)
+
+                async def _runner() -> None:
+                    try:
+                        _emit("turn_start", {"session_id": runtime.session.id, "user_message": message})
+                        result = await runtime.prompt(message)
+                        final_text = ""
+                        for msg in reversed(result.messages):
+                            if isinstance(msg, AssistantMessage):
+                                text = "".join(b.text for b in msg.content if isinstance(b, TextContent)).strip()
+                                if text:
+                                    final_text = text
+                                    break
+                        stats = runtime.get_stats()
+                        elapsed_ms = int((time.monotonic() - started_at) * 1000)
+                        _emit(
+                            "telemetry",
+                            {
+                                "duration_ms": elapsed_ms,
+                                "model_calls": stats.model_calls,
+                                "estimated_tokens": stats.estimated_tokens,
+                                "context_window": runtime.harness.context_window,
+                                "tool_calls": tool_calls_count,
+                                "provider": runtime.active_provider_name,
+                                "model": runtime.resolved_model_name or runtime.active_model_name,
+                                "thinking_level": runtime._thinking_level,
+                            },
+                        )
+                        _emit(
+                            "turn_end",
+                            {
+                                "status": result.status,
+                                "final_text": final_text,
+                                "errors": [str(e) for e in (result.errors or [])],
+                                "session_id": runtime.session.id,
+                            },
+                        )
+                    except Exception as exc:
+                        _emit("error", {"message": str(exc)})
+                    finally:
+                        queue.put_nowait(None)
+
+                task = asyncio.create_task(_runner())
+                try:
+                    while True:
+                        item = await queue.get()
+                        if item is None:
+                            break
+                        yield _sse_frame(item[0], item[1])
+                except asyncio.CancelledError:
+                    broker.deny_all()
+                    runtime.abort()
+                    raise
+                finally:
+                    broker.set_event_callback(None)
+                    active_event_sink[0] = None
+                    unsub_subagent()
+                    if not task.done():
+                        broker.deny_all()
+                        runtime.abort()
+                        try:
+                            await asyncio.wait_for(task, timeout=2.0)
+                        except (TimeoutError, asyncio.CancelledError):
+                            task.cancel()
+
+        return StreamingResponse(_stream(), media_type="text/event-stream", headers=SSE_HEADERS)
+
+    async def api_inbox(request: Request) -> JSONResponse:
+        if err := _require_auth(request):
+            return err
+        unread_only = request.query_params.get("unread_only", "").lower() in {"1", "true", "yes"}
+        limit = max(1, min(int(request.query_params.get("limit", "30")), 200))
+        notifs = runtime.daemon_store.list_notifications(unread_only=unread_only, limit=limit)
+        return JSONResponse(
+            {
+                "notifications": [
+                    {
+                        "id": n.id,
+                        "event_id": n.event_id,
+                        "approval_id": n.approval_id,
+                        "session_id": n.session_id,
+                        "level": n.level.value,
+                        "title": n.title,
+                        "body": n.body,
+                        "artifact_ids": list(n.artifact_ids),
+                        "read_at": n.read_at,
+                        "created_at": n.created_at,
+                    }
+                    for n in notifs
+                ]
+            }
+        )
+
+    async def api_inbox_read(request: Request) -> JSONResponse:
+        if err := _require_auth(request):
+            return err
+        try:
+            body = await _read_json_object(request)
+        except ValueError as exc:
+            return _json_error(400, str(exc), code="bad_request")
+        nid = str(body.get("notification_id", "")).strip()
+        if nid:
+            count = runtime.daemon_store.mark_notifications_read([nid])
+            return JSONResponse({"marked": count, "notification_id": nid})
+        count = runtime.daemon_store.mark_notifications_read()
+        return JSONResponse({"marked": count})
+
+    async def api_global_events(request: Request) -> Response:
+        if err := _require_auth(request):
+            return err
+        once = request.query_params.get("once", "").lower() in {"1", "true", "yes"}
+
+        async def _stream() -> AsyncIterator[bytes]:
+            q = event_hub.subscribe()
+            try:
+                counts = runtime.daemon_store.summary_counts()
+                yield _sse_frame(
+                    "ready",
+                    {
+                        "unread_notifications": int(counts.get("unread_notifications", 0)),
+                        "pending_approvals": len(broker.list_pending()),
+                    },
+                )
+                if once:
+                    return
+                while True:
+                    if await request.is_disconnected():
+                        break
+                    try:
+                        name, payload = await asyncio.wait_for(q.get(), timeout=15.0)
+                        yield _sse_frame(name, payload)
+                    except TimeoutError:
+                        yield b": heartbeat\n\n"
+            finally:
+                event_hub.unsubscribe(q)
+
+        return StreamingResponse(_stream(), media_type="text/event-stream", headers=SSE_HEADERS)
+
+    async def api_webhook_ingest(request: Request) -> JSONResponse:
+        source = request.path_params["source"]
+        raw_body = await request.body()
+        try:
+            record, is_dup = await webhook_processor.handle(
+                source=source,
+                raw_body=raw_body,
+                headers=dict(request.headers),
+            )
+        except KeyError as exc:
+            return _json_error(404, str(exc), code="unknown_webhook_source")
+        except WebhookAuthError as exc:
+            return _json_error(401, str(exc), code="invalid_signature")
+        except ValueError as exc:
+            return _json_error(400, str(exc), code="bad_request")
+        return JSONResponse(
+            {
+                "idempotent": is_dup,
+                "status": "duplicate" if is_dup else record.status.value,
+                "delivery": record.to_dict(),
+            },
+            status_code=200 if is_dup else 202,
+        )
+
+    async def api_webhook_deliveries(request: Request) -> JSONResponse:
+        if err := _require_auth(request):
+            return err
+        source = request.query_params.get("source")
+        limit = max(1, min(int(request.query_params.get("limit", "50")), 200))
+        items = webhook_store.list_deliveries(source=source, limit=limit)
+        return JSONResponse({"deliveries": [d.to_dict() for d in items]})
+
+    routes = [
+        Route("/health", health, methods=["GET"]),
+        Route("/api/status", api_status, methods=["GET"]),
+        Route("/api/sessions", api_list_sessions, methods=["GET"]),
+        Route("/api/sessions", api_create_session, methods=["POST"]),
+        Route("/api/sessions/{session_id}/messages", api_session_messages, methods=["GET"]),
+        Route("/api/sessions/{session_id}/resume", api_resume_session, methods=["POST"]),
+        Route("/api/sessions/{session_id}", api_rename_session, methods=["PATCH"]),
+        Route("/api/sessions/{session_id}/clear", api_clear_session, methods=["POST"]),
+        Route("/api/models", api_list_models, methods=["GET"]),
+        Route("/api/models/select", api_select_model, methods=["POST"]),
+        Route("/api/mode", api_set_mode, methods=["POST"]),
+        Route("/api/files", api_list_files, methods=["GET"]),
+        Route("/api/files/attach", api_attach_file, methods=["POST"]),
+        Route("/api/files/{binding_id}/revoke", api_revoke_file, methods=["POST"]),
+        Route("/api/artifacts/{artifact_id}", api_get_artifact, methods=["GET"]),
+        Route("/api/extensions", api_extensions, methods=["GET"]),
+        Route("/api/extensions/reload", api_reload_extensions, methods=["POST"]),
+        Route("/api/approvals", api_list_approvals, methods=["GET"]),
+        Route("/api/approvals/{approval_id}", api_resolve_approval, methods=["POST"]),
+        Route("/api/chat/stream", api_chat_stream, methods=["POST"]),
+        Route("/api/chat/abort", api_chat_abort, methods=["POST"]),
+        Route("/api/inbox", api_inbox, methods=["GET"]),
+        Route("/api/inbox/read", api_inbox_read, methods=["POST"]),
+        Route("/api/events", api_global_events, methods=["GET"]),
+        Route("/api/webhooks/deliveries", api_webhook_deliveries, methods=["GET"]),
+        Route("/api/webhooks/{source}", api_webhook_ingest, methods=["POST"]),
+    ]
+
+    @asynccontextmanager
+    async def _lifespan(_app: Starlette) -> AsyncIterator[None]:
+        try:
+            yield
+        finally:
+            broker.deny_all()
+            if close_runtime_on_shutdown:
+                await runtime.aclose()
+
+    app = Starlette(routes=routes, lifespan=_lifespan)
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=list(allowed_origins),
+        allow_credentials=False,
+        allow_methods=["GET", "POST", "PATCH", "OPTIONS"],
+        allow_headers=["Authorization", "Content-Type"],
+    )
+    app.state.token = token
+    app.state.runtime = runtime
+    app.state.approval_broker = broker
+    app.state.webhook_store = webhook_store
+    app.state.event_hub = event_hub
+    return app
+
+
+def run_server(
+    runtime: AgentRuntime,
+    *,
+    config: ServerConfig | None = None,
+    emit_handshake: bool = True,
+) -> None:
+    """Start the local 127.0.0.1 Uvicorn ASGI server and optionally print a JSON handshake for Electron IPC."""
+    import uvicorn
+
+    cfg = config or ServerConfig()
+    host = validate_loopback_host(cfg.host)
+    app = create_server_app(runtime, config=cfg, close_runtime_on_shutdown=True)
+    if emit_handshake:
+        handshake = {
+            "ready": True,
+            "url": f"http://{host}:{cfg.port}",
+            "token": app.state.token,
+            "workspace": str(runtime.cwd),
+        }
+        print(json.dumps(handshake, ensure_ascii=False), flush=True)
+    uvicorn.run(app, host=host, port=cfg.port, log_level="warning")

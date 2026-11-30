@@ -1,0 +1,414 @@
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+from pi_python import AssistantMessage, ScriptedProvider, ToolCall
+
+from personal_agent.daemon import DaemonConfig, DeliveryResult, EventRouter
+from personal_agent.mail import ImapSmtpMailAdapter, MailAccountConfig, MailConfig
+from personal_agent.server import (
+    IllegalPublishTransitionError,
+    PublishStatus,
+    ServerConfig,
+    WebhookDeliveryStore,
+    WebhookSourceConfig,
+    assert_publish_transition,
+    create_server_app,
+    sign_webhook_payload,
+    validate_loopback_host,
+)
+
+
+def _parse_sse_events(raw_text: str) -> list[tuple[str, dict[str, Any]]]:
+    events: list[tuple[str, dict[str, Any]]] = []
+    cur_event = "message"
+    data_lines: list[str] = []
+    for line in raw_text.splitlines():
+        if not line:
+            if data_lines:
+                events.append((cur_event, json.loads("\n".join(data_lines))))
+                cur_event = "message"
+                data_lines = []
+            continue
+        if line.startswith(":"):
+            continue
+        if line.startswith("event:"):
+            cur_event = line.split(":", 1)[1].strip()
+        elif line.startswith("data:"):
+            data_lines.append(line.split(":", 1)[1].strip())
+    if data_lines:
+        events.append((cur_event, json.loads("\n".join(data_lines))))
+    return events
+
+
+def test_loopback_host_validation_and_publish_state_machine(tmp_path: Path) -> None:
+    assert validate_loopback_host("127.0.0.1") == "127.0.0.1"
+    assert validate_loopback_host("localhost") == "localhost"
+    assert validate_loopback_host("::1") == "::1"
+    with pytest.raises(ValueError, match="non-loopback"):
+        validate_loopback_host("0.0.0.0")
+    with pytest.raises(ValueError, match="non-loopback"):
+        validate_loopback_host("192.168.1.50")
+
+    # Deterministic publish state machine rejects illegal transitions
+    assert_publish_transition(PublishStatus.RECEIVED, PublishStatus.VALIDATED)
+    assert_publish_transition(PublishStatus.VALIDATED, PublishStatus.DISPATCHING)
+    assert_publish_transition(PublishStatus.DISPATCHING, PublishStatus.DELIVERED)
+    with pytest.raises(IllegalPublishTransitionError):
+        assert_publish_transition(PublishStatus.DELIVERED, PublishStatus.VALIDATED)
+    with pytest.raises(IllegalPublishTransitionError):
+        assert_publish_transition(PublishStatus.RECEIVED, PublishStatus.DELIVERED)
+
+    store = WebhookDeliveryStore(tmp_path / "wh.db")
+    rec, created = store.create_or_get(
+        source="blog",
+        delivery_id="d1",
+        event_type="content.published",
+        title="Post 1",
+        body_sha256="abc",
+    )
+    assert created is True and rec.status == PublishStatus.RECEIVED
+    with pytest.raises(IllegalPublishTransitionError):
+        store.transition(rec.id, PublishStatus.DELIVERED)
+
+
+async def test_server_auth_sessions_models_mode_and_global_events(make_runtime: Any) -> None:
+    rt = make_runtime(permission_mode="default")
+    token = "test-secret-bearer-token-123456"
+    app = create_server_app(rt, config=ServerConfig(token=token))
+    auth = {"Authorization": f"Bearer {token}"}
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8765") as client:
+        # 1. /health is public; /api/* requires valid Bearer token
+        assert (await client.get("/health")).json() == {"ok": True}
+        assert (await client.get("/api/status")).status_code == 401
+        assert (await client.get("/api/status", headers={"Authorization": "Bearer wrong"})).status_code == 401
+
+        # 2. /api/status, /api/models, /api/extensions
+        st = await client.get("/api/status", headers=auth)
+        assert st.status_code == 200
+        assert st.json()["permission_mode"] == "default"
+
+        models_resp = await client.get("/api/models", headers=auth)
+        assert models_resp.status_code == 200
+        assert "thinking_levels" in models_resp.json()
+
+        ext_resp = await client.get("/api/extensions", headers=auth)
+        assert ext_resp.status_code == 200
+        assert "browser" in ext_resp.json()
+
+        # 3. Session create, rename, list, messages, resume, and mode switch
+        created = await client.post("/api/sessions", headers=auth, json={"title": "M6 Session"})
+        assert created.status_code == 201
+        sid = created.json()["id"]
+
+        renamed = await client.patch(f"/api/sessions/{sid}", headers=auth, json={"title": "Renamed M6"})
+        assert renamed.status_code == 200 and renamed.json()["title"] == "Renamed M6"
+
+        listed = await client.get("/api/sessions?include_empty=true", headers=auth)
+        assert any(s["id"] == sid for s in listed.json()["sessions"])
+
+        msgs = await client.get(f"/api/sessions/{sid}/messages?offset=0&limit=10", headers=auth)
+        assert msgs.status_code == 200 and msgs.json()["total"] == 0
+
+        resumed = await client.post(f"/api/sessions/{sid}/resume", headers=auth)
+        assert resumed.status_code == 200 and resumed.json()["session"]["id"] == sid
+
+        mode_resp = await client.post("/api/mode", headers=auth, json={"mode": "turbo", "persist": True})
+        assert mode_resp.status_code == 200 and mode_resp.json()["permission_mode"] == "turbo"
+        assert rt.permissions.mode == "turbo"
+
+        # 4. Global /api/events SSE handshake
+        ev_resp = await client.get("/api/events?once=1", headers=auth)
+        assert ev_resp.status_code == 200
+        assert ev_resp.headers["x-accel-buffering"] == "no"
+        frames = _parse_sse_events(ev_resp.text)
+        assert frames[0][0] == "ready"
+        assert "unread_notifications" in frames[0][1]
+
+
+async def test_server_artifacts_security_and_active_revocation(
+    tmp_path: Path,
+    make_runtime: Any,
+) -> None:
+    rt = make_runtime(cwd=tmp_path)
+    token = "artifact-token-xyz"
+    app = create_server_app(rt, config=ServerConfig(token=token))
+    auth = {"Authorization": f"Bearer {token}"}
+
+    # Prepare workspace files (normal + L3 secret) and a screenshot blob + internal undo blob
+    (tmp_path / "notes.md").write_text("# Design Notes\nHello M6!", encoding="utf-8")
+    (tmp_path / ".env").write_text("SECRET=do-not-attach", encoding="utf-8")
+    png_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+    ss_blob = rt.blobs.put_bytes(png_bytes, namespace="screenshots", suffix=".png")
+    undo_blob = rt.blobs.put_bytes(b"internal undo snapshot", namespace="undo", suffix=".txt")
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8765") as client:
+        # Reject workspace escape & L3 sensitive file on /api/files/attach
+        assert (await client.post("/api/files/attach", headers=auth, json={"path": "../outside.txt"})).status_code == 403
+        assert (await client.post("/api/files/attach", headers=auth, json={"path": ".env"})).status_code == 403
+
+        # Reject invalid artifact_id / traversal
+        assert (await client.get("/api/artifacts/not-valid-id", headers=auth)).status_code == 400
+        # Internal undo namespace MUST NEVER be served via /api/artifacts
+        assert (await client.get(f"/api/artifacts/{undo_blob.artifact_id}", headers=auth)).status_code == 404
+
+        # Screenshot in LocalBlobStore is served with safe headers
+        ss_resp = await client.get(f"/api/artifacts/{ss_blob.artifact_id}", headers=auth)
+        assert ss_resp.status_code == 200
+        assert ss_resp.content == png_bytes
+        assert ss_resp.headers["content-type"] == "image/png"
+        assert ss_resp.headers["x-content-type-options"] == "nosniff"
+        assert "sandbox" in ss_resp.headers["content-security-policy"]
+
+        # Attach workspace file -> serve artifact -> revoke -> HTTP 410 Gone!
+        att_resp = await client.post("/api/files/attach", headers=auth, json={"path": "notes.md"})
+        assert att_resp.status_code == 201
+        binding_id = att_resp.json()["id"]
+        art_id = att_resp.json()["artifact_id"]
+
+        ok_art = await client.get(f"/api/artifacts/{art_id}", headers=auth)
+        assert ok_art.status_code == 200 and b"Hello M6!" in ok_art.content
+
+        rev_resp = await client.post(f"/api/files/{binding_id}/revoke", headers=auth)
+        assert rev_resp.status_code == 200 and binding_id in rev_resp.json()["revoked"]
+
+        gone_art = await client.get(f"/api/artifacts/{art_id}", headers=auth)
+        assert gone_art.status_code == 410
+        assert gone_art.json()["error"]["code"] == "revoked"
+
+
+async def test_server_chat_sse_stream_with_inline_approval_roundtrip(
+    tmp_path: Path,
+    make_runtime: Any,
+) -> None:
+    # Configure a fake mail account so send_email triggers mandatory [Y]/[N] approval with detail_body & session_key=""
+    acc = MailAccountConfig(
+        id="srv_mail",
+        adapter="imap_smtp",
+        email_address="bot@mybox.example",
+        imap_host="imap.example.com",
+        smtp_host="smtp.example.com",
+        password="secret",
+    )
+    sent_log: list[dict[str, Any]] = []
+
+    class _FakeSMTP:
+        def send_message(self, msg: Any, *, from_addr: str, to_addrs: list[str]) -> dict[str, Any]:
+            sent_log.append({"from": from_addr, "to": list(to_addrs), "subject": msg["Subject"]})
+            return {}
+
+        def quit(self) -> None:
+            pass
+
+    adapter = ImapSmtpMailAdapter(acc, smtp_factory=lambda _a: _FakeSMTP())
+    provider = ScriptedProvider(
+        [
+            AssistantMessage(
+                content=[
+                    ToolCall(
+                        id="call_send_1",
+                        name="send_email",
+                        arguments={
+                            "to": "alice@example.org",
+                            "subject": "Release Published",
+                            "body": "Version 1.0 is live!",
+                        },
+                    )
+                ]
+            ),
+            AssistantMessage.text("Email sent successfully to Alice."),
+        ]
+    )
+    rt = make_runtime(
+        cwd=tmp_path,
+        provider=provider,
+        model="mock",
+        permission_mode="turbo",
+        mail_config=MailConfig(accounts=(acc,)),
+        mail_adapters={"srv_mail": adapter},
+    )
+    token = "sse-chat-token"
+    app = create_server_app(rt, config=ServerConfig(token=token))
+    auth = {"Authorization": f"Bearer {token}"}
+
+    received_events: list[tuple[str, dict[str, Any]]] = []
+    approval_resolved_via_http = False
+
+    # Run against a real ephemeral 127.0.0.1 Uvicorn socket to verify true live chunked SSE streaming
+    import socket
+    import uvicorn
+
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    sock.listen(16)
+    uv_config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error")
+    server = uvicorn.Server(uv_config)
+    serve_task = asyncio.create_task(server.serve(sockets=[sock]))
+    try:
+        for _ in range(50):
+            if server.started:
+                break
+            await asyncio.sleep(0.02)
+        assert server.started
+
+        async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}", trust_env=False) as client:
+            async with client.stream(
+                "POST",
+                "/api/chat/stream",
+                headers=auth,
+                json={"message": "Please email Alice that version 1.0 is live."},
+                timeout=15.0,
+            ) as resp:
+                assert resp.status_code == 200
+                assert resp.headers["x-accel-buffering"] == "no"
+                cur_event = "message"
+                async for line in resp.aiter_lines():
+                    if line.startswith("event:"):
+                        cur_event = line.split(":", 1)[1].strip()
+                    elif line.startswith("data:"):
+                        payload = json.loads(line.split(":", 1)[1].strip())
+                        received_events.append((cur_event, payload))
+                        if cur_event == "approval_required":
+                            assert payload["tool_name"] == "send_email"
+                            assert payload["allow_session"] is False  # [A] disabled for mail
+                            assert "Version 1.0 is live!" in payload["detail_body"]
+                            pending = await client.get("/api/approvals", headers=auth)
+                            assert len(pending.json()["approvals"]) == 1
+                            dec_resp = await client.post(
+                                f"/api/approvals/{payload['approval_id']}",
+                                headers=auth,
+                                json={"decision": "allow_session"},
+                            )
+                            assert dec_resp.status_code == 200
+                            assert dec_resp.json()["decision"] == "allow_once"
+                            approval_resolved_via_http = True
+    finally:
+        server.should_exit = True
+        await asyncio.wait_for(serve_task, timeout=5.0)
+        sock.close()
+
+    assert approval_resolved_via_http is True
+    assert len(sent_log) == 1 and sent_log[0]["subject"] == "Release Published"
+    names = [name for name, _ in received_events]
+    assert "turn_start" in names
+    assert "tool_start" in names
+    assert "approval_required" in names
+    assert "approval_resolved" in names
+    assert "tool_end" in names
+    assert "telemetry" in names
+    assert "turn_end" in names
+    turn_end = dict(received_events)["turn_end"]
+    assert turn_end["status"] == "completed"
+    assert "Alice" in turn_end["final_text"]
+
+
+async def test_signed_webhook_hmac_replay_dedupe_and_delivery_receipts(
+    tmp_path: Path,
+    make_runtime: Any,
+) -> None:
+    rt = make_runtime(cwd=tmp_path)
+    delivered_notifs: list[str] = []
+
+    class _FakeNotifier:
+        name = "fake-push"
+
+        async def send(self, notification: Any) -> DeliveryResult:
+            delivered_notifs.append(notification.title)
+            return DeliveryResult(channel=self.name, ok=True, detail="push-id-99")
+
+    router = EventRouter(
+        rt.daemon_store,
+        config=DaemonConfig(rate_limit_seconds=0),
+        notifiers=[_FakeNotifier()],
+    )
+    fixed_now = [1_764_500_000.0]
+    secret = "whsec_super_secret_key_2026"
+    token = "webhook-admin-token"
+    app = create_server_app(
+        rt,
+        config=ServerConfig(
+            token=token,
+            webhook_sources={
+                "cms": WebhookSourceConfig(name="cms", secret=secret, default_event_type="content.published"),
+            },
+            event_router=router,
+            clock=lambda: fixed_now[0],
+        ),
+    )
+    auth = {"Authorization": f"Bearer {token}"}
+
+    payload_bytes = json.dumps(
+        {
+            "event_type": "content.published",
+            "title": "New Blog Post Live: Personal Agent M6",
+            "summary": "Published at https://example.com/posts/m6",
+            "priority": "urgent",
+        }
+    ).encode("utf-8")
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8765") as client:
+        # 1. Unknown source -> 404
+        assert (await client.post("/api/webhooks/unknown", content=payload_bytes)).status_code == 404
+
+        # 2. Missing signature -> 401
+        assert (await client.post("/api/webhooks/cms", content=payload_bytes)).status_code == 401
+
+        # 3. Wrong signature -> 401
+        ts_ok, _ = sign_webhook_payload(secret, payload_bytes, timestamp=int(fixed_now[0]))
+        bad_sig = await client.post(
+            "/api/webhooks/cms",
+            content=payload_bytes,
+            headers={"X-PA-Timestamp": ts_ok, "X-PA-Signature": "sha256=" + ("0" * 64)},
+        )
+        assert bad_sig.status_code == 401
+
+        # 4. Replay attack (timestamp 10 minutes stale) -> 401
+        stale_ts, stale_sig = sign_webhook_payload(secret, payload_bytes, timestamp=int(fixed_now[0] - 600))
+        stale_resp = await client.post(
+            "/api/webhooks/cms",
+            content=payload_bytes,
+            headers={"X-PA-Timestamp": stale_ts, "X-PA-Signature": stale_sig},
+        )
+        assert stale_resp.status_code == 401
+
+        # 5. Valid signed webhook -> 202 Accepted, transitions to DELIVERED with real notifier receipt!
+        ts, sig = sign_webhook_payload(secret, payload_bytes, timestamp=int(fixed_now[0]))
+        valid_headers = {
+            "X-PA-Timestamp": ts,
+            "X-PA-Signature": sig,
+            "X-PA-Delivery-Id": "pub-2026-001",
+        }
+        ok_resp = await client.post("/api/webhooks/cms", content=payload_bytes, headers=valid_headers)
+        assert ok_resp.status_code == 202
+        body = ok_resp.json()
+        assert body["idempotent"] is False
+        assert body["status"] == "delivered"
+        receipt_channels = {r["channel"] for r in body["delivery"]["receipts"]}
+        assert {"event_queue", "event_router", "fake-push"}.issubset(receipt_channels)
+        assert delivered_notifs == ["New Blog Post Live: Personal Agent M6"]
+
+        # 6. Duplicate redelivery -> 200 OK idempotent duplicate, ZERO duplicate push/event!
+        dup_resp = await client.post("/api/webhooks/cms", content=payload_bytes, headers=valid_headers)
+        assert dup_resp.status_code == 200
+        assert dup_resp.json()["idempotent"] is True
+        assert dup_resp.json()["status"] == "duplicate"
+        assert len(delivered_notifs) == 1
+        assert len(rt.daemon_store.list_events()) == 1
+
+        # 7. Audit endpoint & /api/inbox reflect the delivery and support mark-read
+        deliv_list = await client.get("/api/webhooks/deliveries?source=cms", headers=auth)
+        assert deliv_list.status_code == 200 and len(deliv_list.json()["deliveries"]) == 1
+
+        inbox = await client.get("/api/inbox?unread_only=true", headers=auth)
+        assert inbox.status_code == 200 and len(inbox.json()["notifications"]) == 1
+        nid = inbox.json()["notifications"][0]["id"]
+        mark = await client.post("/api/inbox/read", headers=auth, json={"notification_id": nid})
+        assert mark.status_code == 200 and mark.json()["marked"] == 1
+        assert (await client.get("/api/inbox?unread_only=true", headers=auth)).json()["notifications"] == []
