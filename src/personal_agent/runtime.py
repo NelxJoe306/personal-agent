@@ -234,6 +234,7 @@ class AgentRuntime:
         allow_shell: bool = False,
         permission_mode: PermissionMode | None = None,
         mcp_connector: MCPConnector | None = None,
+        shared_mcp_ext: MCPManagerExtension | None = None,
         trust_workspace_skills: bool = False,
         web_transport: Any | None = None,
         web_dns_resolver: Any | None = None,
@@ -330,14 +331,19 @@ class AgentRuntime:
             trust_workspace=trust_workspace_skills,
         )
         builtin_tools = self._assemble_builtin_tools()
-        self.mcp_ext = MCPManagerExtension(
-            config_path=self.paths.mcp_config_path,
-            reserved_tool_names=BUILTIN_TOOL_NAMES | {tool.name for tool in builtin_tools},
-            permission_gate=self.permissions,
-            connector=mcp_connector,
-        )
+        self._owns_mcp_ext: bool = shared_mcp_ext is None
+        if shared_mcp_ext is not None:
+            self.mcp_ext = shared_mcp_ext
+        else:
+            self.mcp_ext = MCPManagerExtension(
+                config_path=self.paths.mcp_config_path,
+                reserved_tool_names=BUILTIN_TOOL_NAMES | {tool.name for tool in builtin_tools},
+                permission_gate=self.permissions,
+                connector=mcp_connector,
+            )
         self.extensions.register(self.skills_ext)
-        self.extensions.register(self.mcp_ext)
+        if self._owns_mcp_ext:
+            self.extensions.register(self.mcp_ext)
         self.extension_lock = ExtensionLockStore(self.paths.extensions_dir)
         self.background_queue: BoundedWorkQueue[dict[str, Any]] = BoundedWorkQueue()
         self._tools = builtin_tools
@@ -384,7 +390,7 @@ class AgentRuntime:
             self.session = self._make_ephemeral_session(session_id=session_id)
             initial_messages = []
         self.harness.active_session_id = self.session.id
-        if self._is_router_session_active():
+        if self._is_router_session_active() or (not self._owns_mcp_ext and self.mcp_ext.tools):
             self._tools = self._assemble_tools()
 
         if self._provider is not None:
@@ -971,7 +977,7 @@ class AgentRuntime:
             return builtin
         builtin_names = {t.name for t in builtin}
         mcp_tools: list[Any] = []
-        for tool_obj in self.mcp_ext.tools:
+        for tool_obj in self.mcp_ext.tools_for_gate(self.permissions):
             if tool_obj.name in builtin_names:
                 logger.warning("Skipping MCP tool '%s': collides with builtin tool", tool_obj.name)
                 continue
@@ -1442,6 +1448,8 @@ class AgentRuntime:
             if self._extensions_ready:
                 return
             await self.extensions.setup_all(self)
+            if not self._owns_mcp_ext:
+                await self.mcp_ext.ensure_initialized()
             if self.mcp_ext.tools:
                 self._rebuild_agent_tools()
             self._extensions_ready = True
@@ -1477,7 +1485,7 @@ class AgentRuntime:
             self.config.browser = None
             self.skills_ext.set_extra_skill_paths(())
         skills, prompts, skill_diags = self.skills_ext.reload()
-        statuses = await self.mcp_ext.reload()
+        statuses = await self.mcp_ext.reload() if self._owns_mcp_ext else list(self.mcp_ext.statuses)
         self._rebuild_agent_tools()
         if self.store.list_pending_memory_jobs(limit=1):
             self._schedule_background_distill()

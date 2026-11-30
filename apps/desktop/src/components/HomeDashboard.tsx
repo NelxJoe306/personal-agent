@@ -216,7 +216,7 @@ export function HomeDashboard({
                   onClick={onOpenPushBot}
                   className="rounded-lg border border-[#22303c] bg-[#0e1621] px-2.5 py-1 text-[11px] text-[#8ea1b5] transition hover:border-[#5288c1]/60 hover:text-white"
                 >
-                  打开信息推送
+                  在总管家中查看
                 </button>
               </div>
             </div>

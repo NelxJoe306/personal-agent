@@ -450,9 +450,12 @@ class MCPManagerExtension:
         self._reserved_tool_names = frozenset(reserved_tool_names)
         self._owner_task: asyncio.Task[None] | None = None
         self._cmd_queue: asyncio.Queue[tuple[str, asyncio.Future[Any]]] | None = None
+        self._init_lock: asyncio.Lock | None = None
+        self._initialized: bool = False
         self.configs: list[MCPServerConfig] = []
         self.statuses: list[MCPServerStatus] = []
         self.tools: list[Tool] = []
+        self._raw_tools: list[tuple[str, Tool]] = []
         self.diagnostics: list[str] = []
 
     def _ensure_owner(self) -> asyncio.Queue[tuple[str, asyncio.Future[Any]]]:
@@ -476,6 +479,7 @@ class MCPManagerExtension:
                             await stack.aclose()
                             stack = None
                         self.tools = []
+                        self._raw_tools = []
                         configs, diagnostics = load_mcp_configs(self.config_path)
                         self.configs = configs
                         self.diagnostics = list(diagnostics)
@@ -514,6 +518,7 @@ class MCPManagerExtension:
                                             )
                                             continue
                                         seen_tool_names.add(raw_tool.name)
+                                        self._raw_tools.append((cfg.name, raw_tool))
                                         wrapped = _wrap_mcp_tool(
                                             raw_tool,
                                             server_name=cfg.name,
@@ -537,6 +542,7 @@ class MCPManagerExtension:
                                     self.statuses.append(
                                         MCPServerStatus(cfg.name, cfg.transport, "error", detail=msg)
                                     )
+                        self._initialized = True
                         if not fut.done():
                             fut.set_result(list(self.statuses))
                     except Exception as exc:
@@ -548,6 +554,8 @@ class MCPManagerExtension:
                             await stack.aclose()
                             stack = None
                         self.tools = []
+                        self._raw_tools = []
+                        self._initialized = False
                         if not fut.done():
                             fut.set_result(None)
                     except Exception as exc:
@@ -561,6 +569,28 @@ class MCPManagerExtension:
                 except Exception:
                     pass
             self.tools = []
+            self._raw_tools = []
+            self._initialized = False
+
+    def tools_for_gate(self, permission_gate: Any | None) -> list[Tool]:
+        """Return MCP tools wrapped with a caller-specific PermissionGate over the shared connection pool."""
+        if permission_gate is self.permission_gate:
+            return list(self.tools)
+        return [
+            _wrap_mcp_tool(raw_tool, server_name=server_name, permission_gate=permission_gate)
+            for server_name, raw_tool in self._raw_tools
+        ]
+
+    async def ensure_initialized(self) -> None:
+        """Connect configured MCP servers once if not yet initialized (safe for concurrent Bot slots)."""
+        if self._initialized:
+            return
+        if self._init_lock is None:
+            self._init_lock = asyncio.Lock()
+        async with self._init_lock:
+            if self._initialized:
+                return
+            await self.reload()
 
     async def reload(self) -> list[MCPServerStatus]:
         """Serialize reload onto the single owner task so enter/exit always share the same cancel scope."""
@@ -572,7 +602,7 @@ class MCPManagerExtension:
     # --- RuntimeExtension protocol ---
 
     async def setup(self, _context: Any) -> None:
-        await self.reload()
+        await self.ensure_initialized()
 
     def health_check(self) -> ExtensionHealth:
         connected = sum(1 for s in self.statuses if s.state == "connected")
@@ -601,3 +631,5 @@ class MCPManagerExtension:
         self._owner_task = None
         self._cmd_queue = None
         self.tools = []
+        self._raw_tools = []
+        self._initialized = False
