@@ -180,8 +180,8 @@ uv run personal-agent --daemon-status
 | `--print`, `-p <TEXT>` | 无 | 单次非交互执行提示词后退出（传入 `-` 则从 `stdin` 读取） |
 | `--cwd <PATH>` | 当前目录 | 限定 Agent 文件读写与命令执行的工作区根目录 |
 | `--resume`, `-r <ID>` | 无 | 按 `session_id` 恢复 SQLite 中的持久化会话 |
-| `--mode <MODE>` | 交互 `turbo` / 单次 `default` | 权限模式：`turbo` \| `default` \| `strict` \| `plan` |
-| `--allow-shell` | 交互开启 / 单次关闭 | 在 `--print` 无头模式下允许执行非硬拒绝的 Shell 命令 |
+| `--mode <MODE>` | `default`（或沿用 `config.json`） | 权限模式：`default` \| `turbo` \| `strict` \| `plan` |
+| `--allow-shell` | 交互开启 / `--print` 与 `--serve` 关闭 | 允许无头/服务模式执行非硬拒绝的 Shell 命令（`--serve` 仍受审批链路约束） |
 | `--sandbox <MODE>` | `host` | Shell 执行环境：`host`（宿主机受控子进程）或 `docker`（无网隔离容器） |
 | `--docker-image <IMG>` | `python:3.12.10-slim` | `--sandbox docker` 使用的容器镜像 |
 | `--role <ROLE>` | `interactive` | 工具角色裁剪：`interactive` \| `coding_worker` \| `verifier` \| `router` |
