@@ -700,7 +700,7 @@ class ContextHarness:
             for hit in hits:
                 ch_label = "+".join(hit.channels)
                 if add_reference(
-                    f"Ledger recall [{ch_label} | {hit.message_id} | {hit.session_id} | {hit.role}]: {hit.preview[:100]}"
+                    f"Ledger recall [{ch_label} | {hit.message_id} | {hit.session_id} | {hit.role}]: {hit.preview[:240]}"
                 ):
                     recalled_ids.append(hit.message_id)
                     recalled_channels[hit.message_id] = hit.channels

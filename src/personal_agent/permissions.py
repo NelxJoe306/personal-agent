@@ -315,13 +315,28 @@ def _git_arguments(tokens: list[str]) -> list[str]:
 
 
 def _has_sensitive_shell_path(token: str) -> bool:
-    value = token.partition("=")[2] if token.startswith("-") and "=" in token else token
-    if ".personal-agent" in value.replace("\\", "/").lower().split("/"):
-        return True
-    if is_sensitive_workspace_path(value):
-        return True
-    # Git accepts tree objects (HEAD:path) and pathspec prefixes (:literal:path).
-    return ":" in value and is_sensitive_workspace_path(value.rsplit(":", 1)[-1])
+    candidates: list[str] = [token]
+    if "=" in token:
+        rhs = token.partition("=")[2]
+        if rhs:
+            candidates.append(rhs)
+    if "<" in token:
+        redir = token.split("<", 1)[1]
+        if redir:
+            candidates.append(redir)
+    for raw in candidates:
+        stripped = raw.lstrip("@<>")
+        for value in (raw, stripped):
+            if not value:
+                continue
+            if ".personal-agent" in value.replace("\\", "/").lower().split("/"):
+                return True
+            if is_sensitive_workspace_path(value):
+                return True
+            # Git accepts tree objects (HEAD:path) and pathspec prefixes (:literal:path).
+            if ":" in value and is_sensitive_workspace_path(value.rsplit(":", 1)[-1]):
+                return True
+    return False
 
 
 def _requires_git_content_approval(command: str) -> bool:
@@ -390,7 +405,10 @@ def _is_hard_denied_shell(command: str) -> str | None:
             return "privilege escalation denied (setuid/setgid chmod)"
         if _is_win_privilege_subcommand(cmd_head, tokens[1:]):
             return "privilege escalation denied"
-        if any(_has_sensitive_shell_path(arg) for arg in tokens[1:]):
+        if (
+            ("<" in tokens[0] and _has_sensitive_shell_path(tokens[0]))
+            or any(_has_sensitive_shell_path(arg) for arg in tokens[1:])
+        ):
             return "hard-denied sensitive credential or agent state path"
         args = _git_arguments(tokens)
         if args and args[0].lower() == "push":
@@ -645,10 +663,13 @@ class PermissionGate:
             "browser-config",
         }:
             return "deny", "denied in plan mode (read-only)"
-        # Mandatory per-action interactive confirmation for outbound email, mailbox & browser mutations:
+        # Mandatory per-action interactive confirmation for outbound email, mailbox & browser mutations,
+        # and protected control-plane writes (.git/hooks, .github/workflows, mcp.json, skills/*/SKILL.md):
         # evaluated BEFORE turbo mode, session_allows, and rules.allow so nothing can bypass [Y]/[N].
         if tier in {"mail-send", "mail-config", "browser-config"}:
             return "ask", f"explicit confirmation required ({tier})"
+        if tier == "workspace-write" and _is_protected_control_plane_path(subject):
+            return "ask", f"ask rule: protected control-plane path ({subject})"
         for rule in self.rules.ask:
             if _match_rule(rule, tool_name, subject, per_segment=True):
                 return "ask", f"ask rule: {rule}"
@@ -671,8 +692,6 @@ class PermissionGate:
         if tier == "web-fetch":
             return "ask", "web fetch requires domain approval"
         if tier == "workspace-write":
-            if _is_protected_control_plane_path(subject):
-                return "ask", f"ask rule: protected control-plane path ({subject})"
             if self.mode == "strict":
                 return "ask", "strict mode requires approval for file edits"
             return "allow", "workspace-scoped write allowed"
