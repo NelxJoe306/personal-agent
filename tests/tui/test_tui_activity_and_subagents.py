@@ -63,7 +63,10 @@ async def test_tui_folds_turn_thoughts_and_tools_into_single_collapsible_group(t
         composer = app.query_one("#composer", Input)
         composer.value = "请写入 alpha.txt 和 beta.txt"
         await pilot.press("enter")
-        await pilot.pause(0.4)
+        for _ in range(50):
+            await pilot.pause(0.1)
+            if (tmp_path / "beta.txt").exists() and list(app.query(Markdown)):
+                break
 
         assert (tmp_path / "alpha.txt").read_text(encoding="utf-8") == "one"
         assert (tmp_path / "beta.txt").read_text(encoding="utf-8") == "two"
@@ -187,7 +190,11 @@ async def test_tui_renders_numbered_subagent_cards_with_live_thinking_without_po
             if r1 is not None and r2 is not None and r1.status.value == "done" and r2.status.value == "done":
                 break
             await asyncio.sleep(0.05)
-        await pilot.pause(0.2)
+        for _ in range(30):
+            await pilot.pause(0.1)
+            rendered = [str(w.render()) for w in app.query(".subagent-thinking")]
+            if len(rendered) >= 2 and all("waiting for thoughts" not in text for text in rendered):
+                break
 
         r1 = runtime.orchestrator_store.get_task(t1.id)
         r2 = runtime.orchestrator_store.get_task(t2.id)
