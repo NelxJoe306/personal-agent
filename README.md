@@ -4,7 +4,7 @@
 
 它集成了 **Telegram 风格暗色桌面客户端（Electron + Next.js 静态导出）**、**本地 Loopback HTTP + SSE 服务**、**交互式终端 Textual TUI**、**两层子代理编排（轻量并发调研 + Git Worktree 隔离编码验收）**、**三路混合长期记忆**、**多模态文档解析**、**独立邮箱（IMAP/SMTP）**、**外部浏览器（Ego Lite）** 与 **共享 MCP 连接池**，所有状态与密钥默认完全隔离在本地 `~/.personal-agent/` 目录下。
 
-> 源码导读与内部数据流详见 **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**。
+> 延伸阅读：**[架构与源码导读 (docs/ARCHITECTURE.md)](docs/ARCHITECTURE.md)** · **[安全边界与漏洞上报 (SECURITY.md)](SECURITY.md)** · **[MIT 开源协议 (LICENSE)](LICENSE)**
 
 ---
 
@@ -181,7 +181,7 @@ uv run personal-agent --daemon-status
 | `--cwd <PATH>` | 当前目录 | 限定 Agent 文件读写与命令执行的工作区根目录 |
 | `--resume`, `-r <ID>` | 无 | 按 `session_id` 恢复 SQLite 中的持久化会话 |
 | `--mode <MODE>` | `default`（或沿用 `config.json`） | 权限模式：`default` \| `turbo` \| `strict` \| `plan` |
-| `--allow-shell` | 交互开启 / `--print` 与 `--serve` 关闭 | 允许无头/服务模式执行非硬拒绝的 Shell 命令（`--serve` 仍受审批链路约束） |
+| `--allow-shell` | 交互与 `--serve` 开启 / `--print` 关闭 | 在 `--print` 无头模式下允许执行非硬拒绝的 Shell 命令（TUI 与 `--serve` 已默认挂载并受 `PermissionGate` 审批链路约束） |
 | `--sandbox <MODE>` | `host` | Shell 执行环境：`host`（宿主机受控子进程）或 `docker`（无网隔离容器） |
 | `--docker-image <IMG>` | `python:3.12.10-slim` | `--sandbox docker` 使用的容器镜像 |
 | `--role <ROLE>` | `interactive` | 工具角色裁剪：`interactive` \| `coding_worker` \| `verifier` \| `router` |
@@ -226,6 +226,7 @@ uv run personal-agent --daemon-status
 | `MAGPIE_ADDR` / `MAGPIE_GATEWAY_KEY` | `http://127.0.0.1:3425/v1` | 本地 Magpie 网关地址与可选密钥（未设时自动探测 `~/.config/magpie/gateway.json`） |
 | `DEEPSEEK_API_KEY` / `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` | 无 | 当 Profile 未显式保存密钥且请求目标为官方默认域名时，自动回退读取对应环境变量 |
 | `PERSONAL_AGENT_ALLOW_FAKE_IP` | 关闭 | 本地开启 Clash/Mihomo `fake-ip`（`198.18.0.0/15`）代理模式时，设为 `1` 允许 `web_fetch` 通过 |
+| `PERSONAL_AGENT_CWD` | 启动目录 / 仓库根目录 | 桌面端启动时的默认工作区目录（优先级：`--cwd` > `PERSONAL_AGENT_CWD` > 启动目录 > 仓库根目录） |
 | `PERSONAL_AGENT_BIN` | 自动探测 `.venv` | Electron 桌面端启动时显式指定后端 `personal-agent` 可执行文件路径 |
 
 ### `~/.personal-agent/` 状态目录结构
@@ -298,3 +299,10 @@ npm run typecheck
 npm run test
 npm run build
 ```
+
+---
+
+## 安全与开源协议
+
+- **安全模型与漏洞上报**：本项目默认仅绑定本机 Loopback 地址并启用 Bearer Token 鉴权、敏感路径硬拒绝、高危命令拦截与外发预览确认，详见 [SECURITY.md](SECURITY.md)。
+- **开源协议**：基于 [MIT License](LICENSE) 发布。
