@@ -121,11 +121,18 @@ def build_effective_system_prompt(runtime: Any) -> str:
         )
     else:
         shell_desc = "enabled with local user permissions"
-    os_desc = (
-        "Windows (cmd/PowerShell — avoid Unix-only commands like head, tail, ls, wc; prefer native read/grep/glob or python -c)"
-        if sys.platform == "win32"
-        else f"{platform.system()} (POSIX shell)"
-    )
+    import shutil as _shutil
+
+    if sys.platform == "win32":
+        if _shutil.which("pwsh"):
+            os_desc = "Windows (PowerShell 7 / pwsh — prefer native read/grep/glob/edit over shelling out)"
+        else:
+            os_desc = (
+                "Windows (cmd.exe — does NOT auto-expand globs like *.in or support Unix head/tail/ls/wc; "
+                "prefer native read/grep/glob/edit tools, or use python -c for globbing/text processing)"
+            )
+    else:
+        os_desc = f"{platform.system()} (POSIX shell)"
     browser_line = ""
     if runtime.effective_tool_role == "interactive":
         b_status = runtime.probe_browser_status()

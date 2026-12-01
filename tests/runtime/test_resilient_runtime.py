@@ -348,3 +348,49 @@ def test_corrupt_config_without_backup_quarantines_file(tmp_path: Path) -> None:
     copies = list(paths.home.glob("config.json.corrupt.*"))
     assert len(copies) == 1
     assert copies[0].read_text(encoding="utf-8") == "{broken-without-bak"
+
+
+def test_run_limits_uncapped_by_default() -> None:
+    limits = RuntimeTimeouts().to_run_limits()
+    assert limits.max_model_requests is None
+    assert limits.max_tool_calls is None
+    assert limits.run_timeout == 300.0
+
+
+@pytest.mark.asyncio
+async def test_incremental_ledger_persists_completed_steps_before_turn_end(tmp_path: Path) -> None:
+    from pi_python import AssistantMessage, CancelToken, ModelEvent, ModelRequest, ToolCall
+
+    paths = AgentPaths(home=tmp_path / "pa-home")
+
+    class _FailOnSecondStepProvider:
+        name = "mock"
+        api = "mock"
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def stream(self, request: ModelRequest, cancel: CancelToken):
+            del request, cancel
+            self.calls += 1
+            if self.calls == 1:
+                msg = AssistantMessage(
+                    [ToolCall("c1", "write", {"path": "mid.txt", "content": "saved-mid-turn"})],
+                    stop_reason="tool_use",
+                )
+                yield ModelEvent(type="done", message=msg)
+                return
+            raise RuntimeError("simulated mid-turn crash")
+
+    rt = AgentRuntime(cwd=tmp_path, paths=paths, provider=_FailOnSecondStepProvider(), model="mock")
+    try:
+        try:
+            await rt.prompt("Write mid.txt then continue.")
+        except RuntimeError:
+            pass
+        persisted = rt.store.load_messages(rt.session.id)
+        # Step 1 (UserMessage + AssistantMessage tool call + ToolResultMessage) MUST already be durable in SQLite!
+        assert len(persisted) >= 3
+        assert (tmp_path / "mid.txt").read_text(encoding="utf-8") == "saved-mid-turn"
+    finally:
+        await rt.aclose()

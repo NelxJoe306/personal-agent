@@ -205,9 +205,12 @@ class WorkspaceUndoStack:
 
 
 # The wrapper waits until the parent has assigned it to a job before launching the shell.
+# Prefers PowerShell 7 (pwsh, which supports && and globs) when installed; otherwise uses cmd.exe.
 _WINDOWS_SHELL_GATE = (
-    "import subprocess, sys; "
-    "raise SystemExit(subprocess.call(sys.argv[1], shell=True, stdin=subprocess.DEVNULL) "
+    "import shutil, subprocess, sys; "
+    "pwsh = shutil.which('pwsh'); "
+    "cmd = [pwsh, '-NoProfile', '-NonInteractive', '-Command', sys.argv[1]] if pwsh else sys.argv[1]; "
+    "raise SystemExit(subprocess.call(cmd, shell=(pwsh is None), stdin=subprocess.DEVNULL) "
     "if sys.stdin.buffer.read(1) == b'1' else 1)"
 )
 
