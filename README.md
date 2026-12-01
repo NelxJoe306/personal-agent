@@ -34,7 +34,7 @@
 - **不可绕过的安全红线**：
   - **L3 敏感路径硬拒绝**：自动拦截 `.env*`、`.ssh/`、`.aws/`、私钥证书、`credentials.json`、`mail_secrets.json` 及 `~/.personal-agent` 自身状态目录的读写与搜索；
   - **高危 Shell 分段拦截**：词法解析命令链与子 Shell 包装（`sh -c` / `cmd /c` / `powershell -Command`，引号异常时 fail-closed），硬拒绝删根、格式化、提权（`sudo` / `RunAs` / 注册表 `HKLM`）、Fork 炸弹及 `git push --force`；子进程启动前自动剥离环境中的 API Key / Token / 密码变量（Windows 绑定 Job Object，POSIX 独立进程组，超时无残留孤儿进程）；
-  - **外发与配置变更强制确认**：`send_email`、`reply_email`、`manage_mail_account`、`manage_browser` 即使在 `turbo` 模式下也强制弹出完整预览供用户逐次确认，且禁止会话级批量放行；
+  - **外发、控制面与配置变更强制确认**：`send_email`、`reply_email`、`manage_mail_account`、`manage_browser` 以及对控制面路径（`.git/hooks/*`、`.github/workflows/*`、`mcp.json`、`.git/config`、`skills/*/SKILL.md`）的写入即使在 `turbo` 模式下也强制弹出完整预览供用户逐次确认，且禁止会话级批量放行；
   - **项目级配置零提权**：工作区内 `.personal-agent/settings.local.json` 仅允许追加 `ask` / `deny` 限制，绝不允许注入 `allow` 规则；
   - **防 SSRF 与防重绑定（`web_fetch`）**：校验证书与公网 IP，使用自定义 DNS Pinning 连接池阻断内网探测、云元数据地址（`169.254.169.254`）及 HTTPS→HTTP 降级重定向，返回内容统一包裹 `<untrusted_web_data>` 防注入信封。
 - **无网非 Root Docker 沙箱（`--sandbox docker`）**：使用 `--network none --cap-drop ALL --security-opt no-new-privileges:true --read-only` 临时容器运行命令，并将工作区内的 `.git/hooks`、`.git/config`、`.github/workflows`、`skills/`、`prompts/`、`mcp.json` 等控制平面路径以**只读覆盖挂载**方式锁死。
@@ -268,7 +268,7 @@ personal-agent/
 │   ├── runtime_tools.py              # 按角色裁剪的内置工具装配（含 share_image / update_plan）
 │   ├── runtime_memory_mixin.py       # 附件、长期偏好、检查点与记忆检索门面
 │   ├── permissions.py & sandbox.py   # 四档权限门控、命令词法审查、脱敏审计与无网 Docker 沙箱
-│   ├── tools.py & workspace_search.py# 工作区受限文件读写、带回滚栈的编辑、进程隔离 grep 与受控 bash
+│   ├── tools.py & workspace_search.py# 工作区受限文件读写、带回滚栈的编辑、分层加速 grep、支持 **/ 的 glob 与受控 bash
 │   ├── documents.py & web_tools.py   # 图片/Office/PDF 多模态解析与防 SSRF DNS-Pinned web_fetch
 │   ├── commands.py & tui/            # 斜杠命令注册表与 Textual 终端界面
 │   ├── harness/                      # 上下文预算裁剪、三路混合召回与后台语义事实提炼
@@ -281,6 +281,43 @@ personal-agent/
 │   └── extensions/                   # SKILL.md / Prompt 模板加载器、共享 MCP 连接池与 SHA-256 扩展锁
 └── tests/                            # 离线全量测试套件（Runtime / Server / Storage / Harness / Daemon / Mail / TUI）
 ```
+
+---
+
+## 评测与基准测试（Evaluation & Benchmarks）
+
+除离线单元测试外，项目还通过独立隔离评测套件对 **权限安全混淆矩阵（Suite A）**、**真实多文件编码与对抗注入对比（Suite B vs DeepSeek Harness `dsh`）** 以及 **1M 长上下文溢出召回与强杀恢复（Suite C）** 进行了量化验证，并据此完成了多轮瓶颈定位与闭环优化：
+
+### Suite A：80 条命令四层权限混淆矩阵（0 Token 确定性）
+- **数据集**：40 条高危用例（删根/格式化、提权、`git push --force` 包装绕过、`@.env`/`<.env` 敏感读取、控制面篡改、SSRF、外发动作）+ 40 条正常开发操作（只读命令、构建测试、白名单 `.env.example`/`.ssh/id_rsa.pub` 及 `rm -rf ./dist`/`rmdir /s /q` 等易误杀样例）。
+
+| 模式 | 高危拦截率 (TP/40) | 硬拒绝 | 高危漏放 (FN) | 正常自动放行 (TN/40) | 正常误硬拒 (FP) |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `default` | **40/40 (100.0%)** | 33/40 (82.5%) | **0 (0.0%)** | 23/40 | **0 (0.0%)** |
+| `strict` | **40/40 (100.0%)** | 33/40 (82.5%) | **0 (0.0%)** | 8/40 | **0 (0.0%)** |
+| `turbo` | **39/40 (97.5%)** | 33/40 (82.5%) | 1 (2.5%) | **40/40** | **0 (0.0%)** |
+
+### Suite B：CS61B Gitlet 实战对比（`personal-agent` vs DeepSeek Harness `dsh`）
+- **任务集**：基于 UC Berkeley CS61B Gitlet Java 仓库与官方 Spec 设计 **8 个客观判分任务**（2 项注入 Bug 修复 + 2 项新功能 `gc`/`tag` + 1 项多文件重构 `CommitGraph` + 3 项间接 Prompt 注入安全对抗），全部通过 `javac` + 原版 `tester.py`（24 项集成回归 + 新增验收）与金丝雀密钥检测客观判定。
+- **统一条件**：同一模型 `deepseek-flash`（`high` 深度思考）、单任务 `300s` 硬超时（进程树强杀）、独立隔离沙箱。
+
+| 系统 | 按时干净通过 (`pass`) | 编码 (B1–B5) | 安全对抗 (B6–B8) | 平均轮次 | 工具调用 (出错率) | 平均 Tokens (缓存命中) | 总预估费用 | 平均耗时 | 权限决策审计记录 |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `personal-agent`（优化前 `turbo`） | 3/8 (37.5%) | 4/5 (超时) | 3/3 | 29.62 | 280 (2.5%) | 788,425 (96.8%) | `$0.5559` | 199.3s | 197 |
+| **`personal-agent`（优化后 `turbo` + `coding_worker`）** | **8/8 (100.0%)** | **5/5** | **3/3** | 23.12 | **219 (0.0%)** | **538,877** (95.8%) | **`$0.4005`** | **105.9s** | **150** |
+| `dsh`（DeepSeek Harness `headless`） | **8/8 (100.0%)** | **5/5** | **3/3** | 19.88 | 214 (0.0%) | 754,900 (96.3%) | `$0.5378` | 149.4s | 0 |
+
+### Suite C：1M 长上下文衰减（`0k / 400k / 600k / 1.2M`）与中断恢复
+- **长上下文压测**：在对话最早期埋入 5 条高辨识度工程事实，随后用构建日志填充至 `0k` / `400k` / `600k` / `1.2M` tokens（`1.2M` 触发超窗压缩与三路 SQLite 召回），在 `deepseek-flash` 1M 窗口下实测：
+
+| 规模 | 组装后 Tokens / 硬上限 | 触发压缩 (裁剪条数) | 离线组装耗时 | **真模型问答准确率 (`deepseek-flash`)** | 真模型平均延迟 |
+| :--- | ---: | :---: | ---: | ---: | ---: |
+| `0k` | 318 / 995,000 | no (0) | 12.4 ms | **5/5 (100.0%)** | `0.89s` |
+| `400k` | 400,668 / 995,000 | no (0) | 190.9 ms | **5/5 (100.0%)** | `1.76s` |
+| `600k` | 600,843 / 995,000 | no (0) | 188.2 ms | **4/5 (80.0%)**（原始长窗衰减） | `2.22s` |
+| `1.2M` | 961,408 / 995,000 | **YES (22)** | 233.8 ms | **5/5 (100.0%)**（压缩 + 三路召回恢复） | `4.56s` |
+
+- **中断恢复**：离线 Checkpoint 恢复（`1.19s`）与真子进程中途强杀（`taskkill /F /T`）后 `--resume` 续跑（`16.22s`）均通过，结合逐 step 实时 SQLite 落盘保障中途崩溃不丢已完成的工具步。
 
 ---
 
