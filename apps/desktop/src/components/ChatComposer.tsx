@@ -104,7 +104,7 @@ export function ChatComposer({
               const isImg = isImageAttachment(att);
               return (
                 <div
-                  key={att.id}
+                  key={att.draftId}
                   className="group relative flex items-center gap-2 rounded-xl border border-[#2d4054] bg-[#0e1621] p-1.5 pr-7 text-xs text-slate-200 shadow-sm"
                 >
                   {isImg && att.previewUrl ? (

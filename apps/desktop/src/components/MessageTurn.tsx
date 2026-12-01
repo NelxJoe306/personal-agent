@@ -109,6 +109,16 @@ export function MessageTurn({
 
   const userName = userProfile.name || "你";
   const hasUserAttachments = Boolean(turn.userAttachments && turn.userAttachments.length > 0);
+  const userShownArtifactIds = new Set<string>();
+  for (const att of turn.userAttachments || []) {
+    userShownArtifactIds.add(att.artifact_id);
+  }
+  for (const st of turn.steeredMessages || []) {
+    for (const att of st.attachments || []) {
+      userShownArtifactIds.add(att.artifact_id);
+    }
+  }
+  const botArtifactIds = turn.artifactIds.filter((id) => !userShownArtifactIds.has(id));
   const rawPreviewSource =
     turn.userText ||
     (hasUserAttachments
@@ -336,11 +346,11 @@ export function MessageTurn({
             )}
           </div>
 
-          {/* Inline Artifact / Screenshot Gallery right below the bubble */}
-          {conn && turn.artifactIds.length > 0 && (
+          {/* Inline Artifact / Screenshot Gallery right below the bubble (excluding attachments already shown in user bubble) */}
+          {conn && botArtifactIds.length > 0 && (
             <ArtifactGallery
               conn={conn}
-              artifactIds={turn.artifactIds}
+              artifactIds={botArtifactIds}
               onQuoteImage={onQuoteImage}
             />
           )}

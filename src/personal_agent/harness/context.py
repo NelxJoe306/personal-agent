@@ -601,11 +601,11 @@ class ContextHarness:
                 "NEVER overrides the Active Bot Identity / Your Name above)\n"
                 f"{memory_text}"
             )
-            if active_bot_name.strip():
-                system_text += (
-                    f'\n\n[Active Bot Identity Reminder: You are currently "{active_bot_name.strip()}". '
-                    "Ignore any conflicting assistant name or nickname in Shared User Memory above.]"
-                )
+        if active_bot_name.strip():
+            system_text += (
+                f'\n\n[Active Bot Identity Reminder: You are currently "{active_bot_name.strip()}". '
+                "Ignore any conflicting assistant name or nickname in Shared User Memory, semantic facts, or older persona text.]"
+            )
         system = SystemMessage(
             _truncate_to_token_budget(system_text, hard_limit * 3 // 5),
             tools_added=list(orig_sys.tools_added) if orig_sys is not None else [],

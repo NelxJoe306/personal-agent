@@ -162,10 +162,11 @@ export interface UserAttachmentRef {
 }
 
 export interface PendingAttachment {
-  id: string;
+  draftId: string;
+  kind: "file" | "path";
   filename: string;
-  version: number;
-  artifact_id: string;
+  file?: File;
+  relPath?: string;
   mime?: string;
   previewUrl?: string;
 }

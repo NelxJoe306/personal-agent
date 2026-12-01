@@ -339,3 +339,50 @@ def test_bot_identity_overrides_legacy_nickname_in_shared_memory(
     # Closing identity reminder appears AFTER MEMORY.md so recency bias reinforces current Bot name
     assert sys_text.index("大肥鱼") < sys_text.index('[Active Bot Identity Reminder: You are currently "test".')
 
+    # Even when MEMORY.md is empty, the closing Bot identity reminder is still appended
+    agent_paths.memory_md_path.unlink()
+    ctx_empty = rt._transform_context([UserMessage("你好")])
+    assert '[Active Bot Identity Reminder: You are currently "test".' in str(ctx_empty[0].content)
+
+
+def test_revoking_duplicate_binding_preserves_other_active_binding_with_same_artifact(
+    tmp_path: Path,
+    agent_paths: AgentPaths,
+) -> None:
+    store = SQLiteSessionStore(agent_paths.database_path, workspace=tmp_path)
+    sess = store.create_session(tmp_path, title="dup-artifact-test")
+    fb1 = store.bind_file(
+        artifact_id="art_0123456789abcdef",
+        session_id=sess.id,
+        filename="shot.png",
+        sha256="deadbeef",
+        object_key="uploads/art_0123456789abcdef.png",
+        size_bytes=128,
+        mime="image/png",
+    )
+    store.append_messages(
+        sess.id,
+        [AssistantMessage.text("分析完成：这是 artifact=art_0123456789abcdef 的截图内容。")],
+        source_binding_ids=[fb1.id],
+    )
+    # Re-uploading identical content creates fb2 sharing the same content-addressed artifact_id
+    fb2 = store.bind_file(
+        artifact_id="art_0123456789abcdef",
+        session_id=sess.id,
+        filename="shot.png",
+        sha256="deadbeef",
+        object_key="uploads/art_0123456789abcdef.png",
+        size_bytes=128,
+        mime="image/png",
+    )
+    # Revoking ONLY fb2 while fb1 is still active must NOT redact fb1's history
+    store.revoke_files(fb2.id, session_id=sess.id)
+    msgs_after_fb2 = store.load_messages(sess.id)
+    assert "REDACTED" not in str(msgs_after_fb2[0].content)
+
+    # Revoking the last active binding (fb1) redacts the history cleanly
+    store.revoke_files(fb1.id, session_id=sess.id)
+    msgs_after_fb1 = store.load_messages(sess.id)
+    assert "REDACTED" in str(msgs_after_fb1[0].content)
+
+
