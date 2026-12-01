@@ -2,15 +2,26 @@
 
 import React, { useState } from "react";
 import { Check, ChevronDown, ChevronRight, ShieldAlert, X } from "lucide-react";
+import {
+  getAvailableApprovalActions,
+  resolveApprovalClick,
+  type ApprovalDecision,
+} from "@/lib/approvalPolicy";
 import type { ApprovalPayload } from "@/lib/types";
 
 interface ApprovalCardProps {
   approval: ApprovalPayload;
-  onDecide: (approvalId: string, decision: "allow_once" | "allow_session" | "deny") => Promise<void>;
+  onDecide: (approvalId: string, decision: ApprovalDecision) => Promise<void>;
 }
 
 export function ApprovalCard({ approval, onDecide }: ApprovalCardProps) {
   const [expanded, setExpanded] = useState(false);
+
+  const handleAction = (requested: ApprovalDecision) => {
+    const decision = resolveApprovalClick(approval, requested);
+    if (!decision) return;
+    void onDecide(approval.approval_id, decision);
+  };
 
   if (approval.decision) {
     const approved = approval.decision !== "deny";
@@ -74,34 +85,47 @@ export function ApprovalCard({ approval, onDecide }: ApprovalCardProps) {
       )}
 
       <div className="mt-3 flex flex-wrap items-center gap-2">
-        <button
-          type="button"
-          disabled={approval.submitting}
-          onClick={() => onDecide(approval.approval_id, "allow_once")}
-          className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white transition hover:bg-emerald-500 disabled:opacity-50"
-        >
-          <Check className="h-3.5 w-3.5" />
-          批准一次
-        </button>
-        {approval.allow_session && (
-          <button
-            type="button"
-            disabled={approval.submitting}
-            onClick={() => onDecide(approval.approval_id, "allow_session")}
-            className="inline-flex items-center gap-1 rounded-lg bg-[#2b5278] px-3 py-1.5 text-xs font-medium text-white transition hover:bg-[#35638f] disabled:opacity-50"
-          >
-            本会话放行
-          </button>
-        )}
-        <button
-          type="button"
-          disabled={approval.submitting}
-          onClick={() => onDecide(approval.approval_id, "deny")}
-          className="inline-flex items-center gap-1 rounded-lg border border-rose-500/40 bg-rose-500/15 px-3 py-1.5 text-xs font-medium text-rose-200 transition hover:bg-rose-500/25 disabled:opacity-50"
-        >
-          <X className="h-3.5 w-3.5" />
-          拒绝
-        </button>
+        {getAvailableApprovalActions(approval).map((action) => {
+          if (action.decision === "allow_once") {
+            return (
+              <button
+                key={action.decision}
+                type="button"
+                disabled={approval.submitting}
+                onClick={() => handleAction("allow_once")}
+                className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white transition hover:bg-emerald-500 disabled:opacity-50"
+              >
+                <Check className="h-3.5 w-3.5" />
+                {action.label}
+              </button>
+            );
+          }
+          if (action.decision === "allow_session") {
+            return (
+              <button
+                key={action.decision}
+                type="button"
+                disabled={approval.submitting}
+                onClick={() => handleAction("allow_session")}
+                className="inline-flex items-center gap-1 rounded-lg bg-[#2b5278] px-3 py-1.5 text-xs font-medium text-white transition hover:bg-[#35638f] disabled:opacity-50"
+              >
+                {action.label}
+              </button>
+            );
+          }
+          return (
+            <button
+              key={action.decision}
+              type="button"
+              disabled={approval.submitting}
+              onClick={() => handleAction("deny")}
+              className="inline-flex items-center gap-1 rounded-lg border border-rose-500/40 bg-rose-500/15 px-3 py-1.5 text-xs font-medium text-rose-200 transition hover:bg-rose-500/25 disabled:opacity-50"
+            >
+              <X className="h-3.5 w-3.5" />
+              {action.label}
+            </button>
+          );
+        })}
       </div>
     </div>
   );

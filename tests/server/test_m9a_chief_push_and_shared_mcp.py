@@ -318,7 +318,7 @@ def test_bot_identity_overrides_legacy_nickname_in_shared_memory(
 ) -> None:
     agent_paths.memory_md_path.parent.mkdir(parents=True, exist_ok=True)
     agent_paths.memory_md_path.write_text(
-        "# User Preferences (MEMORY.md)\n\n- 用户希望称呼我为「大肥鱼」（用户指定的助手昵称）\n",
+        "# User Preferences (MEMORY.md)\n\n- 用户希望称呼我为「旧昵称小鱼」（早期助手昵称）\n",
         encoding="utf-8",
     )
     rt = AgentRuntime(
@@ -337,12 +337,29 @@ def test_bot_identity_overrides_legacy_nickname_in_shared_memory(
     assert "Shared User Memory (MEMORY.md" in sys_text
     assert '[Active Bot Identity Reminder: You are currently "test".' in sys_text
     # Closing identity reminder appears AFTER MEMORY.md so recency bias reinforces current Bot name
-    assert sys_text.index("大肥鱼") < sys_text.index('[Active Bot Identity Reminder: You are currently "test".')
+    assert sys_text.index("旧昵称小鱼") < sys_text.index('[Active Bot Identity Reminder: You are currently "test".')
 
     # Even when MEMORY.md is empty, the closing Bot identity reminder is still appended
     agent_paths.memory_md_path.unlink()
     ctx_empty = rt._transform_context([UserMessage("你好")])
     assert '[Active Bot Identity Reminder: You are currently "test".' in str(ctx_empty[0].content)
+
+
+def test_bot_store_quarantines_corrupt_json_instead_of_overwriting(
+    tmp_path: Path,
+    agent_paths: AgentPaths,
+) -> None:
+    store = SQLiteSessionStore(agent_paths.database_path, workspace=tmp_path)
+    agent_paths.bots_config_path.parent.mkdir(parents=True, exist_ok=True)
+    agent_paths.bots_config_path.write_text("{broken-json", encoding="utf-8")
+
+    bot_store = BotStore(agent_paths.bots_config_path, store, cwd=tmp_path)
+    _user, bots = bot_store.load()
+    assert len(bots) == 3
+
+    quarantined = list(agent_paths.bots_config_path.parent.glob("bots.json.corrupt-*"))
+    assert len(quarantined) == 1
+    assert quarantined[0].read_text(encoding="utf-8") == "{broken-json"
 
 
 def test_revoking_duplicate_binding_preserves_other_active_binding_with_same_artifact(

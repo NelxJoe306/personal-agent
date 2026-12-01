@@ -6,7 +6,7 @@ import os
 import re
 import tempfile
 import threading
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -195,21 +195,51 @@ class BotStore:
         self.session_store = session_store
         self.cwd = (cwd or getattr(session_store, "workspace", None) or Path.cwd()).resolve()
         self._lock = threading.RLock()
+        self._cache_stat: tuple[int, int] | None = None
+        self._cache_payload: tuple[UserProfile, list[BotProfile]] | None = None
+
+    def _quarantine_corrupt_file(self, reason: str) -> None:
+        if not self.config_path.is_file():
+            return
+        stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+        corrupt_path = self.config_path.with_name(f"{self.config_path.name}.corrupt-{stamp}")
+        try:
+            os.replace(self.config_path, corrupt_path)
+            logger.warning(
+                "Quarantined corrupt bots config (%s) to %s before falling back to defaults",
+                reason,
+                corrupt_path,
+            )
+        except OSError:
+            logger.warning(
+                "Corrupt bots config detected (%s) but failed to quarantine %s",
+                reason,
+                self.config_path,
+                exc_info=True,
+            )
 
     def _read_raw(self) -> tuple[int, UserProfile, list[BotProfile]]:
         if self.config_path.is_file():
             try:
                 data = json.loads(self.config_path.read_text(encoding="utf-8"))
-                if isinstance(data, dict):
-                    version = int(data.get("version") or 1)
-                    user = UserProfile.from_dict(data.get("user_profile"))
-                    raw_bots = data.get("bots") or []
-                    bots = [BotProfile.from_dict(b) for b in raw_bots if isinstance(b, dict)]
-                    if bots:
-                        return version, user, bots
-            except Exception:
-                pass
+                if not isinstance(data, dict):
+                    raise ValueError("root JSON value is not an object")
+                version = int(data.get("version") or 1)
+                user = UserProfile.from_dict(data.get("user_profile"))
+                raw_bots = data.get("bots") or []
+                if not isinstance(raw_bots, list):
+                    raise ValueError("'bots' must be a list")
+                bots = [BotProfile.from_dict(b) for b in raw_bots if isinstance(b, dict)]
+                if bots:
+                    return version, user, bots
+                self._quarantine_corrupt_file("empty or invalid bots list")
+            except Exception as exc:
+                self._quarantine_corrupt_file(f"{type(exc).__name__}: {exc}")
         return BOTS_SCHEMA_VERSION, UserProfile(), default_bots()
+
+    def _invalidate_cache(self) -> None:
+        self._cache_stat = None
+        self._cache_payload = None
 
     def _save(self, user: UserProfile, bots: list[BotProfile]) -> None:
         _atomic_write_json(
@@ -220,6 +250,12 @@ class BotStore:
                 "bots": [b.to_dict() for b in bots],
             },
         )
+        try:
+            st = self.config_path.stat()
+            self._cache_stat = (st.st_mtime_ns, st.st_size)
+            self._cache_payload = (replace(user), [replace(b) for b in bots])
+        except OSError:
+            self._invalidate_cache()
 
     def _ensure_bot_session(self, bot: BotProfile) -> bool:
         """Guarantee that the bot is bound to an existing durable session (never ses_router)."""
@@ -250,13 +286,26 @@ class BotStore:
                         exc_info=True,
                     )
                     return bots, False
-        migrated = [b for b in bots if b.id != "bot_digest" or b.id == chief.id]
+        # Keep bot_digest if it is itself the fallback pinned chief; otherwise drop the folded legacy entry.
+        if digest is not None and digest.id != chief.id:
+            migrated = [b for b in bots if b.id != "bot_digest"]
+        else:
+            migrated = list(bots)
         for bot in migrated:
             bot.receives_push = bot.id == chief.id
         return migrated, True
 
     def load(self) -> tuple[UserProfile, list[BotProfile]]:
         with self._lock:
+            if self._cache_payload is not None and self._cache_stat is not None:
+                try:
+                    st = self.config_path.stat()
+                    if (st.st_mtime_ns, st.st_size) == self._cache_stat:
+                        cached_user, cached_bots = self._cache_payload
+                        ordered = sorted((replace(b) for b in cached_bots), key=lambda b: (0 if b.pinned else 1))
+                        return replace(cached_user), ordered
+                except OSError:
+                    self._invalidate_cache()
             version, user, bots = self._read_raw()
             dirty = not self.config_path.is_file()
             migration_ok = True
@@ -269,6 +318,13 @@ class BotStore:
                     dirty = True
             if dirty and migration_ok:
                 self._save(user, bots)
+            elif migration_ok and self.config_path.is_file():
+                try:
+                    st = self.config_path.stat()
+                    self._cache_stat = (st.st_mtime_ns, st.st_size)
+                    self._cache_payload = (replace(user), [replace(b) for b in bots])
+                except OSError:
+                    self._invalidate_cache()
             # Keep pinned bots first while preserving order
             ordered = sorted(bots, key=lambda b: (0 if b.pinned else 1))
             return user, ordered
@@ -365,7 +421,12 @@ class BotStore:
                     try:
                         self.session_store.rename_session(target.session_id, new_name)
                     except Exception:
-                        pass
+                        logger.warning(
+                            "Failed syncing SQLite session title for bot %s (%s)",
+                            target.id,
+                            target.session_id,
+                            exc_info=True,
+                        )
             if "tagline" in updates:
                 target.tagline = str(updates["tagline"] or "").strip()[:120]
             if "avatar_shape" in updates:

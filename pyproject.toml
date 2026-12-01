@@ -37,7 +37,7 @@ dev = [
 ]
 
 [tool.uv.sources]
-pi-python-core = { path = "../pi-agent-core-python", editable = true }
+pi-python-core = { git = "https://github.com/NelxJoe306/pi-agent-core-python.git", rev = "aecdb326662b52b0ddc11416d4ff91e47c76eb63" }
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/personal_agent"]

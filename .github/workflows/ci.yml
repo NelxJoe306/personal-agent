@@ -76,41 +76,29 @@ jobs:
           - platform: Ubuntu
             runner: ubuntu-latest
             python: "3.12"
+          - platform: Ubuntu
+            runner: ubuntu-latest
+            python: "3.13"
           - platform: Windows
             runner: windows-latest
             python: "3.14"
     steps:
-      # pi-python-core stays a local path dependency (../pi-agent-core-python).
-      # actions/checkout rejects paths outside GITHUB_WORKSPACE, so both
-      # repositories are checked out as siblings inside the workspace.
       - name: Checkout personal-agent
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          path: personal-agent
-
-      - name: Checkout pi-agent-core-python
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: NelxJoe306/pi-agent-core-python
-          ref: aecdb326662b52b0ddc11416d4ff91e47c76eb63
-          path: pi-agent-core-python
 
       - name: Install uv
         uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
           activate-environment: false
           enable-cache: true
-          cache-dependency-glob: "personal-agent/uv.lock"
+          cache-dependency-glob: "uv.lock"
           version: "0.11.28"
           python-version: ${{ matrix.python }}
-          working-directory: personal-agent
 
       - name: Install dependencies
-        working-directory: personal-agent
         run: uv sync --locked --group dev
 
       - name: Run tests
-        working-directory: personal-agent
         run: uv run --no-sync pytest -n auto --maxprocesses=4 --dist loadfile -q -p no:cacheprovider
 
   desktop:
