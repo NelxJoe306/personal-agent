@@ -619,7 +619,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "openpyxl", specifier = ">=3.1" },
-    { name = "pi-python-core", extras = ["mcp"], editable = "../pi-agent-core-python" },
+    { name = "pi-python-core", extras = ["mcp"], git = "https://github.com/NelxJoe306/pi-agent-core-python.git?rev=aecdb326662b52b0ddc11416d4ff91e47c76eb63" },
     { name = "pillow", specifier = ">=10.0" },
     { name = "pydantic", specifier = ">=2.8" },
     { name = "pypdf", specifier = ">=5.0" },
@@ -644,7 +644,7 @@ dev = [
 [[package]]
 name = "pi-python-core"
 version = "0.12.0"
-source = { editable = "../pi-agent-core-python" }
+source = { git = "https://github.com/NelxJoe306/pi-agent-core-python.git?rev=aecdb326662b52b0ddc11416d4ff91e47c76eb63#aecdb326662b52b0ddc11416d4ff91e47c76eb63" }
 dependencies = [
     { name = "httpx" },
     { name = "jsonschema" },
@@ -654,29 +654,6 @@ dependencies = [
 [package.optional-dependencies]
 mcp = [
     { name = "mcp" },
-]
-
-[package.metadata]
-requires-dist = [
-    { name = "httpx", specifier = ">=0.27,<1" },
-    { name = "jsonschema", specifier = ">=4.18,<5" },
-    { name = "jsonschema", extras = ["format-nongpl"], marker = "extra == 'mcp-interactive'", specifier = ">=4.18,<5" },
-    { name = "mcp", marker = "extra == 'mcp'", specifier = ">=1.10" },
-    { name = "mcp", marker = "extra == 'mcp-interactive'", specifier = ">=2.3,<3" },
-    { name = "pyjwt", extras = ["crypto"], marker = "extra == 'oauth'", specifier = ">=2.8,<3" },
-    { name = "pyjwt", extras = ["crypto"], marker = "extra == 'providers'", specifier = ">=2.8,<3" },
-    { name = "websockets", specifier = ">=14.2" },
-]
-provides-extras = ["oauth", "providers", "mcp", "mcp-interactive"]
-
-[package.metadata.requires-dev]
-dev = [
-    { name = "mypy", specifier = "==1.18.2" },
-    { name = "pydantic", specifier = "==2.13.5" },
-    { name = "pytest", specifier = "==8.4.2" },
-    { name = "pytest-asyncio", specifier = "==1.2.0" },
-    { name = "ruff", specifier = "==0.13.3" },
-    { name = "types-jsonschema", specifier = "==4.25.1.20250822" },
 ]
 
 [[package]]

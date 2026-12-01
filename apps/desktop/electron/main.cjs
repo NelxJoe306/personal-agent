@@ -21,6 +21,7 @@ const {
 const {
   isAllowedAppUrl,
   parseHandshakeLine,
+  resolveDefaultWorkspaceCwd,
   resolveStaticAssetPath,
 } = require("./helpers.cjs");
 
@@ -51,7 +52,7 @@ function parseCliArgs(argv) {
   const opts = {
     dev: false,
     noBackend: false,
-    cwd: process.env.PERSONAL_AGENT_CWD || "",
+    cwd: "",
     host: "127.0.0.1",
     port: "0",
   };
@@ -72,10 +73,14 @@ function parseCliArgs(argv) {
       i += 1;
     }
   }
-  if (!opts.cwd) {
-    opts.cwd = process.cwd();
-  }
-  opts.cwd = path.resolve(opts.cwd);
+  opts.cwd = resolveDefaultWorkspaceCwd({
+    explicitCwd: opts.cwd,
+    envCwd: process.env.PERSONAL_AGENT_CWD || "",
+    initCwd: process.env.INIT_CWD || "",
+    processCwd: process.cwd(),
+    desktopRoot: DESKTOP_ROOT,
+    repoRoot: REPO_ROOT,
+  });
   return opts;
 }
 

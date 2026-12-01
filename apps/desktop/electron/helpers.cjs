@@ -172,9 +172,57 @@ function isAllowedAppUrl(targetUrl, devMode) {
   return false;
 }
 
+/**
+ * Resolve the default workspace directory when launching the Desktop app.
+ *
+ * Priority:
+ *   1. Explicit `--cwd` CLI argument
+ *   2. `PERSONAL_AGENT_CWD` environment variable
+ *   3. `INIT_CWD` (the directory where the user invoked `npm --prefix apps/desktop run ...`),
+ *      unless it is inside `desktopRoot`
+ *   4. `processCwd`, falling back to `repoRoot` (the clone/install root) whenever launched
+ *      from inside `apps/desktop` so cloning anywhere makes that install directory the cwd.
+ */
+function resolveDefaultWorkspaceCwd({
+  explicitCwd = "",
+  envCwd = "",
+  initCwd = "",
+  processCwd = process.cwd(),
+  desktopRoot,
+  repoRoot,
+}) {
+  const norm = (p) => path.resolve(String(p));
+  const isInsideDesktop = (candidate) => {
+    if (!desktopRoot) return false;
+    const dRoot = norm(desktopRoot);
+    const c = norm(candidate);
+    if (process.platform === "win32") {
+      const dl = dRoot.toLowerCase();
+      const cl = c.toLowerCase();
+      return cl === dl || cl.startsWith(dl + path.sep);
+    }
+    return c === dRoot || c.startsWith(dRoot + path.sep);
+  };
+
+  if (explicitCwd && String(explicitCwd).trim()) {
+    return norm(explicitCwd);
+  }
+  if (envCwd && String(envCwd).trim()) {
+    return norm(envCwd);
+  }
+  if (initCwd && String(initCwd).trim() && !isInsideDesktop(initCwd)) {
+    return norm(initCwd);
+  }
+  if (processCwd && !isInsideDesktop(processCwd)) {
+    return norm(processCwd);
+  }
+  return norm(repoRoot || processCwd || ".");
+}
+
 module.exports = {
   MIME_TYPES,
   parseHandshakeLine,
   resolveStaticAssetPath,
   isAllowedAppUrl,
+  resolveDefaultWorkspaceCwd,
 };

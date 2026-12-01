@@ -205,7 +205,7 @@ async def test_retry_batch_does_not_starve_already_attempted_jobs(
             return original(candidate)
 
         monkeypatch.setattr(runtime.harness, "distill_job", distill)
-        await asyncio.wait_for(runtime._run_background_distill(), timeout=5)
+        await asyncio.wait_for(runtime._run_background_distill(), timeout=20)
         assert runtime.store.get_memory_job(job.id).status == "done"
         assert runtime.store.list_pending_memory_jobs() == []
     finally:

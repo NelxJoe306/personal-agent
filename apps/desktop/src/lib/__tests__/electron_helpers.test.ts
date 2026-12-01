@@ -9,6 +9,7 @@ const require = createRequire(import.meta.url);
 const {
   isAllowedAppUrl,
   parseHandshakeLine,
+  resolveDefaultWorkspaceCwd,
   resolveStaticAssetPath,
 } = require("../../../electron/helpers.cjs");
 
@@ -66,4 +67,44 @@ test("isAllowedAppUrl restricts renderer navigation origins", () => {
   assert.equal(isAllowedAppUrl("http://127.0.0.1:3000/", false), false);
   assert.equal(isAllowedAppUrl("http://127.0.0.1:3000/", true), true);
   assert.equal(isAllowedAppUrl("https://example.com/", true), false);
+});
+
+test("resolveDefaultWorkspaceCwd defaults to clone root when launched from apps/desktop", () => {
+  const repoRoot = path.resolve(os.tmpdir(), "my-cloned-agent");
+  const desktopRoot = path.join(repoRoot, "apps", "desktop");
+  const customDir = path.resolve(os.tmpdir(), "other-project");
+
+  // Running `cd apps/desktop && npm run electron:start` resolves to the clone root, not apps/desktop
+  assert.equal(
+    resolveDefaultWorkspaceCwd({
+      processCwd: desktopRoot,
+      desktopRoot,
+      repoRoot,
+    }),
+    repoRoot
+  );
+
+  // Running `npm --prefix apps/desktop run electron:start` from another dir honors INIT_CWD
+  assert.equal(
+    resolveDefaultWorkspaceCwd({
+      initCwd: customDir,
+      processCwd: desktopRoot,
+      desktopRoot,
+      repoRoot,
+    }),
+    customDir
+  );
+
+  // Explicit --cwd always wins over env and INIT_CWD
+  assert.equal(
+    resolveDefaultWorkspaceCwd({
+      explicitCwd: customDir,
+      envCwd: repoRoot,
+      initCwd: desktopRoot,
+      processCwd: desktopRoot,
+      desktopRoot,
+      repoRoot,
+    }),
+    customDir
+  );
 });

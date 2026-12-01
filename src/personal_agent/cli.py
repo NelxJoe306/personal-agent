@@ -142,11 +142,208 @@ async def _run_print(
         await runtime.aclose()
 
 
+def _resolve_interactive_mode(paths: AgentPaths, explicit_mode: PermissionMode | None) -> PermissionMode:
+    if explicit_mode is not None:
+        return explicit_mode
+    persisted_mode = load_config(paths).permission_mode
+    if persisted_mode:
+        return validate_permission_mode(persisted_mode)
+    return "default"
+
+
+def _cmd_daemon_status(paths: AgentPaths) -> None:
+    running, pid = probe_daemon_lock(paths.daemon_lock_path)
+    counts = DaemonStore(paths.daemon_db_path).summary_counts()
+    mail_counts = MailStore(paths.mail_db_path, blobs=LocalBlobStore(paths.blobs_dir)).summary_counts()
+    status_obj = {"running": running, "pid": pid, **counts, "mail": mail_counts}
+    typer.echo(json.dumps(status_obj, ensure_ascii=False, indent=2))
+    raise typer.Exit(code=0)
+
+
+def _cmd_daemon(
+    workspace: Path,
+    paths: AgentPaths,
+    *,
+    sandbox_mode: SandboxMode,
+    docker_image: str | None,
+) -> None:
+    daemon_cfg = load_daemon_config(paths.daemon_config_path)
+    daemon_store = DaemonStore(paths.daemon_db_path)
+    orch_store = OrchestratorStore(paths.orchestrator_db_path)
+    mail_cfg = load_mail_config(paths.mail_config_path)
+    mail_store = MailStore(paths.mail_db_path, blobs=LocalBlobStore(paths.blobs_dir))
+    mail_adapters = build_mail_adapters_from_config(mail_cfg, secrets_path=paths.mail_secrets_path)
+    mail_ingestors = [
+        MailEventIngestor(adapter, mail_store)
+        for adapter in mail_adapters.values()
+        if adapter.account.adapter == "imap_smtp"
+    ]
+    verifier_runner = None
+    if sandbox_mode == "docker":
+        validate_docker_workspace_mount(workspace, private_dir=paths.home)
+        verifier_runner = DockerSandboxRunner(
+            DockerSandboxConfig(
+                image=docker_image or DEFAULT_DOCKER_IMAGE,
+                read_only_workspace=True,
+            ),
+            private_dir=paths.home,
+        )
+    orch_worker = OrchestratorWorker(
+        worker_id="daemon-orchestrator",
+        store=orch_store,
+        executor=SubprocessCodingExecutor(
+            agent_home=paths.home,
+            sandbox_mode=sandbox_mode,
+            docker_image=docker_image,
+        ),
+        verifier=IndependentVerifier(shell_runner=verifier_runner),
+        on_task_terminal=make_orchestrator_terminal_hook(daemon_store),
+    )
+    router_handler = PersistentRouterSessionHandler(
+        daemon_store=daemon_store,
+        session_title=daemon_cfg.router_session_title,
+        runtime_factory=lambda sid: AgentRuntime(
+            cwd=workspace,
+            paths=paths,
+            session_id=sid,
+            allow_shell=False,
+            permission_mode="default",
+            tool_role="router",
+            auto_start_orchestrator=False,
+        ),
+    )
+    runner = PersonalAgentDaemon(
+        paths=paths,
+        config=daemon_cfg,
+        store=daemon_store,
+        router_handler=router_handler,
+        ingestors=mail_ingestors,
+        orchestrator_worker=orch_worker,
+    )
+    try:
+        typer.echo(f"Personal Agent Daemon starting (home={paths.home}, workspace={workspace})...")
+        asyncio.run(runner.run_until_signal())
+    except DaemonAlreadyRunningError as exc:
+        typer.echo(f"错误：{exc}", err=True)
+        raise typer.Exit(code=1)
+    raise typer.Exit(code=0)
+
+
+def _cmd_serve(
+    workspace: Path,
+    paths: AgentPaths,
+    *,
+    resume: str | None,
+    explicit_mode: PermissionMode | None,
+    sandbox_mode: SandboxMode,
+    docker_image: str | None,
+    tool_role: ToolRole | None,
+    host: str,
+    port: int,
+    token: str | None,
+) -> None:
+    try:
+        bind_host = validate_loopback_host(host)
+        srv_mode = _resolve_interactive_mode(paths, explicit_mode)
+        # Interactive Desktop/HTTP mode enables shell tool behind PermissionGate (default mode asks on unsafe shell).
+        srv_runtime = AgentRuntime(
+            cwd=workspace,
+            paths=paths,
+            session_id=resume,
+            require_existing_session=resume is not None,
+            allow_shell=True,
+            permission_mode=srv_mode,
+            sandbox_mode=sandbox_mode,
+            docker_image=docker_image,
+            tool_role=tool_role,
+            auto_start_orchestrator=True,
+        )
+    except (KeyError, ValueError, PermissionError, FileNotFoundError) as exc:
+        typer.echo(f"错误：{exc}", err=True)
+        raise typer.Exit(code=1)
+    run_server(
+        srv_runtime,
+        config=ServerConfig(
+            host=bind_host,
+            port=port,
+            token=(token or "").strip() or generate_server_token(),
+            embedded_daemon=True,
+        ),
+        emit_handshake=True,
+    )
+    raise typer.Exit(code=0)
+
+
+def _cmd_print(
+    prompt: str,
+    workspace: Path,
+    *,
+    resume: str | None,
+    allow_shell: bool,
+    explicit_mode: PermissionMode | None,
+    sandbox_mode: SandboxMode,
+    docker_image: str | None,
+    tool_role: ToolRole | None,
+    emit_events: bool,
+) -> None:
+    if sandbox_mode == "docker" and not allow_shell:
+        typer.echo("错误：--print 模式下使用 --sandbox docker 时必须同时传入 --allow-shell。", err=True)
+        raise typer.Exit(code=2)
+    resolved_prompt = sys.stdin.read() if prompt == "-" else prompt
+    if not resolved_prompt.strip():
+        typer.echo("错误：输入提示词为空。", err=True)
+        raise typer.Exit(code=2)
+    code = asyncio.run(
+        _run_print(
+            resolved_prompt,
+            workspace,
+            resume,
+            allow_shell=allow_shell,
+            permission_mode=explicit_mode or "default",
+            sandbox_mode=sandbox_mode,
+            docker_image=docker_image,
+            tool_role=tool_role,
+            emit_events=emit_events,
+        )
+    )
+    raise typer.Exit(code=code)
+
+
+def _cmd_tui(
+    workspace: Path,
+    paths: AgentPaths,
+    *,
+    resume: str | None,
+    explicit_mode: PermissionMode | None,
+    sandbox_mode: SandboxMode,
+    docker_image: str | None,
+    tool_role: ToolRole | None,
+) -> None:
+    try:
+        tui_mode = _resolve_interactive_mode(paths, explicit_mode)
+        runtime = AgentRuntime(
+            cwd=workspace,
+            paths=paths,
+            session_id=resume,
+            require_existing_session=resume is not None,
+            allow_shell=True,
+            permission_mode=tui_mode,
+            sandbox_mode=sandbox_mode,
+            docker_image=docker_image,
+            tool_role=tool_role,
+            auto_start_orchestrator=True,
+        )
+    except (KeyError, ValueError, PermissionError, FileNotFoundError) as exc:
+        typer.echo(f"错误：{exc}", err=True)
+        raise typer.Exit(code=1)
+    PersonalAgentApp(runtime).run()
+
+
 @app.command()
 def main(
     prompt: Annotated[
         str | None,
-        typer.Option("--print", "-p", help="Run a single non-interactive prompt and exit."),
+        typer.Option("--print", "-p", help="Run a single non-interactive prompt and exit (shell disabled unless --allow-shell)."),
     ] = None,
     cwd: Annotated[
         Path | None,
@@ -158,11 +355,11 @@ def main(
     ] = None,
     allow_shell: Annotated[
         bool,
-        typer.Option("--allow-shell", help="Allow model-requested shell commands with your local user permissions."),
+        typer.Option("--allow-shell", help="Allow model-requested shell commands in headless --print mode (interactive TUI/--serve mount shell behind PermissionGate)."),
     ] = False,
     mode: Annotated[
         str | None,
-        typer.Option("--mode", help="Permission mode: 'turbo' (interactive default), 'default', 'strict', or 'plan'."),
+        typer.Option("--mode", help="Permission mode: 'default' (initial default), 'strict', 'plan', or 'turbo'."),
     ] = None,
     sandbox: Annotated[
         str,
@@ -190,7 +387,7 @@ def main(
     ] = False,
     serve: Annotated[
         bool,
-        typer.Option("--serve", help="Run the headless 127.0.0.1 HTTP + SSE API server (for M6 desktop/Web clients)."),
+        typer.Option("--serve", help="Run the local loopback HTTP + SSE API server for the Desktop client (mounts shell behind PermissionGate)."),
     ] = False,
     host: Annotated[
         str,
@@ -215,152 +412,43 @@ def main(
     workspace = (cwd or Path.cwd()).resolve()
     paths = AgentPaths()
     if daemon_status:
-        running, pid = probe_daemon_lock(paths.daemon_lock_path)
-        counts = DaemonStore(paths.daemon_db_path).summary_counts()
-        mail_counts = MailStore(paths.mail_db_path, blobs=LocalBlobStore(paths.blobs_dir)).summary_counts()
-        status_obj = {"running": running, "pid": pid, **counts, "mail": mail_counts}
-        typer.echo(json.dumps(status_obj, ensure_ascii=False, indent=2))
-        raise typer.Exit(code=0)
+        _cmd_daemon_status(paths)
     if daemon:
-        daemon_cfg = load_daemon_config(paths.daemon_config_path)
-        daemon_store = DaemonStore(paths.daemon_db_path)
-        orch_store = OrchestratorStore(paths.orchestrator_db_path)
-        mail_cfg = load_mail_config(paths.mail_config_path)
-        mail_store = MailStore(paths.mail_db_path, blobs=LocalBlobStore(paths.blobs_dir))
-        mail_adapters = build_mail_adapters_from_config(mail_cfg, secrets_path=paths.mail_secrets_path)
-        mail_ingestors = [
-            MailEventIngestor(adapter, mail_store)
-            for adapter in mail_adapters.values()
-            if adapter.account.adapter == "imap_smtp"
-        ]
-        verifier_runner = None
-        if sandbox_mode == "docker":
-            validate_docker_workspace_mount(workspace, private_dir=paths.home)
-            verifier_runner = DockerSandboxRunner(
-                DockerSandboxConfig(
-                    image=docker_image or DEFAULT_DOCKER_IMAGE,
-                    read_only_workspace=True,
-                ),
-                private_dir=paths.home,
-            )
-        orch_worker = OrchestratorWorker(
-            worker_id="daemon-orchestrator",
-            store=orch_store,
-            executor=SubprocessCodingExecutor(
-                agent_home=paths.home,
-                sandbox_mode=sandbox_mode,
-                docker_image=docker_image,
-            ),
-            verifier=IndependentVerifier(shell_runner=verifier_runner),
-            on_task_terminal=make_orchestrator_terminal_hook(daemon_store),
-        )
-        router_handler = PersistentRouterSessionHandler(
-            daemon_store=daemon_store,
-            session_title=daemon_cfg.router_session_title,
-            runtime_factory=lambda sid: AgentRuntime(
-                cwd=workspace,
-                paths=paths,
-                session_id=sid,
-                allow_shell=False,
-                permission_mode="default",
-                tool_role="router",
-                auto_start_orchestrator=False,
-            ),
-        )
-        runner = PersonalAgentDaemon(
-            paths=paths,
-            config=daemon_cfg,
-            store=daemon_store,
-            router_handler=router_handler,
-            ingestors=mail_ingestors,
-            orchestrator_worker=orch_worker,
-        )
-        try:
-            typer.echo(f"Personal Agent Daemon starting (home={paths.home}, workspace={workspace})...")
-            asyncio.run(runner.run_until_signal())
-        except DaemonAlreadyRunningError as exc:
-            typer.echo(f"错误：{exc}", err=True)
-            raise typer.Exit(code=1)
-        raise typer.Exit(code=0)
+        _cmd_daemon(workspace, paths, sandbox_mode=sandbox_mode, docker_image=docker_image)
     if serve:
-        try:
-            bind_host = validate_loopback_host(host)
-            persisted_mode = load_config(paths).permission_mode
-            srv_mode: PermissionMode = (
-                explicit_mode
-                or (validate_permission_mode(persisted_mode) if persisted_mode else "turbo")
-            )
-            srv_runtime = AgentRuntime(
-                cwd=workspace,
-                paths=paths,
-                session_id=resume,
-                require_existing_session=resume is not None,
-                allow_shell=True,
-                permission_mode=srv_mode,
-                sandbox_mode=sandbox_mode,
-                docker_image=docker_image,
-                tool_role=tool_role,
-                auto_start_orchestrator=True,
-            )
-        except (KeyError, ValueError, PermissionError, FileNotFoundError) as exc:
-            typer.echo(f"错误：{exc}", err=True)
-            raise typer.Exit(code=1)
-        run_server(
-            srv_runtime,
-            config=ServerConfig(
-                host=bind_host,
-                port=port,
-                token=(token or "").strip() or generate_server_token(),
-                embedded_daemon=True,
-            ),
-            emit_handshake=True,
-        )
-        raise typer.Exit(code=0)
-    if prompt is not None:
-        if sandbox_mode == "docker" and not allow_shell:
-            typer.echo("错误：--print 模式下使用 --sandbox docker 时必须同时传入 --allow-shell。", err=True)
-            raise typer.Exit(code=2)
-        resolved_prompt = sys.stdin.read() if prompt == "-" else prompt
-        if not resolved_prompt.strip():
-            typer.echo("错误：输入提示词为空。", err=True)
-            raise typer.Exit(code=2)
-        code = asyncio.run(
-            _run_print(
-                resolved_prompt,
-                workspace,
-                resume,
-                allow_shell=allow_shell,
-                permission_mode=explicit_mode or "default",
-                sandbox_mode=sandbox_mode,
-                docker_image=docker_image,
-                tool_role=tool_role,
-                emit_events=emit_events,
-            )
-        )
-        raise typer.Exit(code=code)
-    try:
-        # Interactive TUI defaults to turbo (persisted in config.json; overrideable via --mode or /mode).
-        persisted_mode = load_config(paths).permission_mode
-        tui_mode: PermissionMode = (
-            explicit_mode
-            or (validate_permission_mode(persisted_mode) if persisted_mode else "turbo")
-        )
-        runtime = AgentRuntime(
-            cwd=workspace,
-            paths=paths,
-            session_id=resume,
-            require_existing_session=resume is not None,
-            allow_shell=True,
-            permission_mode=tui_mode,
+        _cmd_serve(
+            workspace,
+            paths,
+            resume=resume,
+            explicit_mode=explicit_mode,
             sandbox_mode=sandbox_mode,
             docker_image=docker_image,
             tool_role=tool_role,
-            auto_start_orchestrator=True,
+            host=host,
+            port=port,
+            token=token,
         )
-    except (KeyError, ValueError, PermissionError, FileNotFoundError) as exc:
-        typer.echo(f"错误：{exc}", err=True)
-        raise typer.Exit(code=1)
-    PersonalAgentApp(runtime).run()
+    if prompt is not None:
+        _cmd_print(
+            prompt,
+            workspace,
+            resume=resume,
+            allow_shell=allow_shell,
+            explicit_mode=explicit_mode,
+            sandbox_mode=sandbox_mode,
+            docker_image=docker_image,
+            tool_role=tool_role,
+            emit_events=emit_events,
+        )
+    _cmd_tui(
+        workspace,
+        paths,
+        resume=resume,
+        explicit_mode=explicit_mode,
+        sandbox_mode=sandbox_mode,
+        docker_image=docker_image,
+        tool_role=tool_role,
+    )
 
 
 if __name__ == "__main__":

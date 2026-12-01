@@ -27,8 +27,8 @@
 
 ### 3. 纵深防御安全模型与可选 Docker 沙箱
 - **四档权限模式（`PermissionGate`）**：
-  - `turbo`（桌面端与交互式 TUI 默认）：自动放行常规工作区读写、Shell、联网与子代理，兼顾高效率与底层硬边界；
-  - `default`：自动放行只读工具、工作区常规文件编辑与安全只读命令（如 `git status`、`git log --oneline`），其余Shell/联网操作按需弹窗审批；
+  - `default`（首次启动默认）：自动放行只读工具、工作区常规文件编辑与安全只读命令（如 `git status`、`git log --oneline`），其余 Shell / 联网 / MCP 操作按需弹窗审批；
+  - `turbo`（可在界面或 `/mode turbo` 显式开启）：自动放行常规工作区读写、Shell、联网与子代理，兼顾高效率与底层硬边界；
   - `strict`：所有文件写入、编辑、Shell 与外部请求均需逐次确认；
   - `plan`：纯只读规划模式，拒绝一切写操作、Shell、MCP 与外发动作。
 - **不可绕过的安全红线**：
@@ -103,35 +103,42 @@ flowchart TB
 ## 快速开始
 
 ### 前置要求
-- **Python**：`>= 3.12`
-- **包管理器**：[`uv`](https://docs.astral.sh/uv/)
-- **内核依赖**：同级目录下存在 `../pi-agent-core-python`（在 `pyproject.toml` 中通过 `[tool.uv.sources]` 以 editable 方式链接）
+- **Python**：`>= 3.12`（CI 覆盖 Ubuntu `3.12` / `3.13` 与 Windows `3.14`）
+- **包管理器**：[`uv`](https://docs.astral.sh/uv/)（`pi-python-core` 已在 `pyproject.toml` 中锁定 GitHub commit SHA，**无需手动 clone 兄弟仓库**）
 - **Node.js**（仅桌面客户端需要）：`>= 22` + `npm`
 - **Docker**（可选）：仅在使用 `--sandbox docker` 容器沙箱时需要
 
-### 1. 安装后端环境
+### 1. 克隆并安装（任意目录开箱即用，装在哪，哪就是默认工作区 `cwd`）
 
 ```bash
+git clone https://github.com/NelxJoe306/personal-agent.git
 cd personal-agent
+
+# 安装后端依赖
 uv sync
+
+# 安装并构建桌面客户端（静态导出，运行时零 Node 服务端进程）
+npm --prefix apps/desktop ci
+npm --prefix apps/desktop run build
 ```
 
 ### 2. 启动桌面客户端（推荐日常使用）
 
-桌面客户端采用 Next.js 静态导出（运行时零 Node 服务端进程），由 Electron 自动在后台拉起 `personal-agent --serve --host 127.0.0.1 --port 0` 并通过单行 JSON 握手完成随机端口与 Bearer Token 绑定：
+由 Electron 自动在后台拉起 `personal-agent --serve --host 127.0.0.1 --port 0` 并通过单行 JSON 握手完成随机端口与 Bearer Token 绑定；**默认工作区就是你安装/执行命令所在的目录**（即使在 `apps/desktop` 内启动也会自动回落到克隆根目录），也可用 `--cwd` 指定任意项目目录：
 
 ```bash
-cd apps/desktop
-npm install
-npm run build
+# 直接在克隆根目录启动（默认 cwd 即为当前目录）
+npm --prefix apps/desktop run electron:start
 
-# 启动桌面客户端（可通过 --cwd 指定 Agent 操作的工作区目录）
-npm run electron:start -- --cwd D:/your-workspace
+# 或显式指定其他工作区目录
+npm --prefix apps/desktop run electron:start -- --cwd D:/your-workspace
 ```
 
-> **桌面端快捷操作**：支持系统托盘常驻、全局快捷键 `Ctrl+Shift+A` 呼出/隐藏窗口、`Ctrl+K` 搜索 Bot、拖拽或 `Ctrl+V` 直接粘贴截图作为附件、点击右上角齿轮在线管理模型 Profile 与推理强度。
+> **桌面端快捷操作**：支持系统托盘常驻、全局快捷键 `Ctrl+Shift+A` 呼出/隐藏窗口、`Ctrl+K` 搜索 Bot、拖拽或 `Ctrl+V` 直接粘贴截图作为附件、点击右上角齿轮在线管理模型 Profile 与权限模式（首次启动默认 `default`，可按需切到 `turbo`）。
 >
-> **前端热更新开发模式**：终端 1 运行 `npm run dev`，终端 2 运行 `npm run electron:dev -- --cwd D:/your-workspace`。
+> **交互式与无头模式 Shell 策略说明**：`--serve`（桌面端）与交互式 TUI 会挂载 Shell 工具并交由 `PermissionGate` 与 L3 硬红线管控（`default` 模式下非只读命令需弹窗确认）；而无头单次执行 `--print` 默认禁用 Shell，必须显式传入 `--allow-shell` 才会挂载。
+>
+> **前端热更新开发模式**：终端 1 运行 `npm --prefix apps/desktop run dev`，终端 2 运行 `npm --prefix apps/desktop run electron:dev`。
 
 ### 3. 启动终端交互式 TUI 或单次 CLI
 
@@ -173,8 +180,8 @@ uv run personal-agent --daemon-status
 | `--print`, `-p <TEXT>` | 无 | 单次非交互执行提示词后退出（传入 `-` 则从 `stdin` 读取） |
 | `--cwd <PATH>` | 当前目录 | 限定 Agent 文件读写与命令执行的工作区根目录 |
 | `--resume`, `-r <ID>` | 无 | 按 `session_id` 恢复 SQLite 中的持久化会话 |
-| `--mode <MODE>` | 交互 `turbo` / 单次 `default` | 权限模式：`turbo` \| `default` \| `strict` \| `plan` |
-| `--allow-shell` | 交互开启 / 单次关闭 | 在 `--print` 无头模式下允许执行非硬拒绝的 Shell 命令 |
+| `--mode <MODE>` | `default`（或沿用 `config.json`） | 权限模式：`default` \| `turbo` \| `strict` \| `plan` |
+| `--allow-shell` | 交互开启 / `--print` 与 `--serve` 关闭 | 允许无头/服务模式执行非硬拒绝的 Shell 命令（`--serve` 仍受审批链路约束） |
 | `--sandbox <MODE>` | `host` | Shell 执行环境：`host`（宿主机受控子进程）或 `docker`（无网隔离容器） |
 | `--docker-image <IMG>` | `python:3.12.10-slim` | `--sandbox docker` 使用的容器镜像 |
 | `--role <ROLE>` | `interactive` | 工具角色裁剪：`interactive` \| `coding_worker` \| `verifier` \| `router` |
