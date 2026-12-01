@@ -309,7 +309,6 @@ def build_workspace_routes(
             return True
 
         runtime.config = update_config(runtime.paths, _remove, initial=runtime.config)
-        bot_pool.record_global_active_profile(runtime.config.active_profile)
         await bot_pool.sync_all_idle()
         return JSONResponse({"deleted": name})
 
@@ -360,7 +359,6 @@ def build_workspace_routes(
             new_mode = runtime.set_permission_mode(mode, persist=persist)
         except ValueError as exc:
             return _json_error(400, str(exc), code="bad_request")
-        bot_pool.record_global_active_profile(runtime.config.active_profile)
         await bot_pool.sync_all_idle()
         return JSONResponse({"permission_mode": new_mode, "available_modes": list(PERMISSION_MODES)})
 
