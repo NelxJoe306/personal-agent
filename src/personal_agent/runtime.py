@@ -1180,19 +1180,6 @@ class AgentRuntime(_RuntimeMemoryAndFilesMixin):
                     pending_ids.discard(cid)
             return not pending_ids
 
-        def _redact_completed_tool_call_secrets(batch: list[Any]) -> None:
-            from .permissions import redact_structured_fields
-
-            for msg in batch:
-                if isinstance(msg, AssistantMessage):
-                    for block in getattr(msg, "content", ()):
-                        if getattr(block, "type", "") == "tool_call" and isinstance(
-                            getattr(block, "arguments", None), dict
-                        ):
-                            redacted = redact_structured_fields(block.arguments)
-                            if redacted != block.arguments:
-                                block.arguments = redacted
-
         def _flush_step(ev: Event) -> None:
             nonlocal flushed_count, replaced_expanded_user
             if ev.type != "turn_end":
@@ -1205,7 +1192,6 @@ class AgentRuntime(_RuntimeMemoryAndFilesMixin):
             raw_slice = list(state_msgs[start_idx:])
             if not _is_tool_call_balanced(raw_slice):
                 return
-            _redact_completed_tool_call_secrets(raw_slice)
             batch, did_replace = _normalize_batch(raw_slice)
             if not batch:
                 return
@@ -1238,7 +1224,6 @@ class AgentRuntime(_RuntimeMemoryAndFilesMixin):
             new_messages = list(getattr(result, "messages", None) or [])
             remaining_raw = new_messages[flushed_count:] if len(new_messages) > flushed_count else []
             if remaining_raw:
-                _redact_completed_tool_call_secrets(remaining_raw)
                 remaining, did_replace = _normalize_batch(remaining_raw)
                 if remaining:
                     tail_recs = self.store.append_messages(

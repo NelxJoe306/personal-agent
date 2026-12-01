@@ -298,8 +298,11 @@ def _is_potential_redos(pattern: str) -> bool:
     """AST-based check for regexes that could cause catastrophic/polynomial backtracking.
 
     Raises re.error on invalid syntax so callers report regex syntax errors immediately.
-    Returns True (fail-closed -> run in killable subprocess) for nested quantifiers,
-    alternation inside a repeat, backreferences, lookarounds, or excessive unbounded repeats.
+    Fail-closed (returns True -> run in killable subprocess) for atomic groups, possessive
+    repeats, backreferences, lookarounds, any ANY-repeat (.*, .+ ), nested repeats, repeats
+    containing alternation, or patterns with >= 2 multi-repeats (including large bounded ranges
+    like \\d{1,100}\\d{1,100}). Only literal/simple patterns with at most one non-ANY repeat
+    stay on the in-thread fast path.
     """
     if len(pattern) > 160:
         return True
@@ -313,9 +316,9 @@ def _is_potential_redos(pattern: str) -> bool:
     except Exception:
         return True
 
-    max_repeat_const = parser.MAXREPEAT
-    op_max_repeat = parser.MAX_REPEAT
-    op_min_repeat = parser.MIN_REPEAT
+    op_repeats = {parser.MAX_REPEAT, parser.MIN_REPEAT}
+    if hasattr(parser, "POSSESSIVE_REPEAT"):
+        op_repeats.add(parser.POSSESSIVE_REPEAT)
     op_subpattern = parser.SUBPATTERN
     op_branch = parser.BRANCH
     op_any = parser.ANY
@@ -325,8 +328,9 @@ def _is_potential_redos(pattern: str) -> bool:
         parser.ASSERT,
         parser.ASSERT_NOT,
     }
-    if hasattr(parser, "GROUPREF_IGNORE"):
-        op_unsafe.add(parser.GROUPREF_IGNORE)
+    for extra in ("GROUPREF_IGNORE", "ATOMIC_GROUP", "POSSESSIVE_REPEAT"):
+        if hasattr(parser, extra):
+            op_unsafe.add(getattr(parser, extra))
 
     def _contains_any(seq: Any) -> bool:
         for op, av in seq:
@@ -336,26 +340,27 @@ def _is_potential_redos(pattern: str) -> bool:
                 return True
             if op == op_branch and any(_contains_any(br) for br in av[1]):
                 return True
-            if op in (op_max_repeat, op_min_repeat) and _contains_any(av[2]):
+            if op in op_repeats and _contains_any(av[2]):
                 return True
         return False
 
+    multi_repeat_count = 0
+
     def _walk(seq: Any, *, in_repeat: bool) -> bool:
-        unbounded_in_seq = 0
-        unbounded_any_in_seq = 0
+        nonlocal multi_repeat_count
         for op, av in seq:
             if op in op_unsafe:
                 return True
-            if op in (op_max_repeat, op_min_repeat):
+            if op in op_repeats:
                 _min_r, max_r, sub = av
                 is_multi = max_r > 1
                 if in_repeat and is_multi:
                     return True
-                if max_r == max_repeat_const:
-                    unbounded_in_seq += 1
+                if is_multi:
                     if _contains_any(sub):
-                        unbounded_any_in_seq += 1
-                    if unbounded_in_seq >= 3 or unbounded_any_in_seq >= 2:
+                        return True
+                    multi_repeat_count += 1
+                    if multi_repeat_count >= 2:
                         return True
                 if _walk(sub, in_repeat=in_repeat or is_multi):
                     return True

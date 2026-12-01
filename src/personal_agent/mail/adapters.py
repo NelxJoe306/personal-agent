@@ -550,7 +550,7 @@ class ImapSmtpMailAdapter:
         while not stop_event.is_set():
             conn: Any = None
             local_stop = threading.Event()
-            idle_in_flight: asyncio.Task[None] | None = None
+            idle_fut: asyncio.Future[Any] | None = None
             try:
                 conn = await asyncio.to_thread(self._open_imap)
                 backoff = 2.0
@@ -558,18 +558,16 @@ class ImapSmtpMailAdapter:
                 await asyncio.to_thread(self._sync_with_conn_sync, conn, store, enqueue)
 
                 if self._supports_idle(conn):
+                    loop = asyncio.get_running_loop()
                     while not stop_event.is_set():
-                        idle_in_flight = asyncio.create_task(
-                            asyncio.to_thread(
-                                self._idle_wait_once_sync,
-                                conn,
-                                lambda: stop_event.is_set() or local_stop.is_set(),
-                            )
+                        idle_fut = loop.run_in_executor(
+                            None,
+                            self._idle_wait_once_sync,
+                            conn,
+                            lambda: stop_event.is_set() or local_stop.is_set(),
                         )
-                        try:
-                            await idle_in_flight
-                        finally:
-                            idle_in_flight = None
+                        await asyncio.shield(idle_fut)
+                        idle_fut = None
                         if stop_event.is_set():
                             break
                         await asyncio.to_thread(self._sync_with_conn_sync, conn, store, enqueue)
@@ -593,12 +591,12 @@ class ImapSmtpMailAdapter:
                 backoff = min(60.0, backoff * 2.0)
             finally:
                 local_stop.set()
-                if idle_in_flight is not None and not idle_in_flight.done():
+                if idle_fut is not None and not idle_fut.done():
                     try:
-                        await asyncio.wait_for(asyncio.shield(idle_in_flight), timeout=3.0)
+                        await asyncio.wait_for(asyncio.shield(idle_fut), timeout=5.0)
                     except Exception:
                         pass
-                if conn is not None and (idle_in_flight is None or idle_in_flight.done()):
+                if conn is not None and (idle_fut is None or idle_fut.done()):
                     try:
                         await asyncio.to_thread(conn.logout)
                     except Exception:

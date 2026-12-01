@@ -32,15 +32,18 @@ def test_p0_redos_ast_classifier_catches_backtracking_and_keeps_linear_fast() ->
         r"a+a+a+a+a+b",
         r".*.*.*.*.*x",
         r"(foo)\1+",
+        r"(?>a+)+b",
+        r"\d{1,100}\d{1,100}",
+        r"foo.*bar",
     ]
     for pat in unsafe_patterns:
         assert _is_potential_redos(pat) is True, f"Expected ReDoS risk for {pat!r}"
 
     safe_patterns = [
         r"def\s+foo\(",
-        r"class\s+\w+",
+        r"class\s+Repository",
         r"TODO|FIXME",
-        r"import\s+[a-z_]+",
+        r"import\s+json",
     ]
     for pat in safe_patterns:
         assert _is_potential_redos(pat) is False, f"Expected fast path for {pat!r}"
@@ -61,6 +64,8 @@ def test_p0_shell_hard_deny_blocks_wrappers_subshells_reordered_flags_and_inline
         r"Remove-Item -Force -Recurse C:\\",
         r"Remove-Item C:\ -Recurse -Force",
         "powershell -EncodedCommand SQBFAFgA",
+        "powershell -enco SQBFAFgA",
+        "pwsh /enc SQBFAFgA",
         'python -c "print(open(\'.env\').read())"',
     ]
     for cmd in blocked_cmds:
@@ -258,6 +263,111 @@ def test_server_guards_host_dns_rebinding_and_disallowed_origin(tmp_path: Path) 
             headers={"Origin": "app://personal-agent", "Authorization": "Bearer tok-secret-123"},
         )
         assert r_allowed_origin.status_code == 200
+
+        # Webhook route allows external tunnel Host (e.g. cloudflared/ngrok) and reaches webhook auth instead of 403 host block
+        r_hook = client.post(
+            "/api/webhooks/unknown",
+            headers={"Host": "demo.trycloudflare.com"},
+            content=b"{}",
+        )
+        assert r_hook.status_code != 403
+
+
+async def test_webhook_delivery_callback_error_does_not_fail_or_nameerror(tmp_path: Path) -> None:
+    import hashlib
+    import hmac
+    import json
+    import time
+
+    from personal_agent.daemon.store import DaemonStore
+    from personal_agent.server.webhooks import (
+        PublishStatus,
+        WebhookDeliveryStore,
+        WebhookProcessor,
+        WebhookSourceConfig,
+    )
+
+    secret = "whsec_test_123456"
+    d_store = DaemonStore(tmp_path / "daemon.db")
+    w_store = WebhookDeliveryStore(tmp_path / "webhooks.db")
+
+    def _bad_cb(_payload: dict) -> None:
+        raise RuntimeError("hub broadcast failed")
+
+    proc = WebhookProcessor(
+        sources={"blog": WebhookSourceConfig(name="blog", secret=secret)},
+        delivery_store=w_store,
+        daemon_store=d_store,
+        on_delivery_event=_bad_cb,
+    )
+    body = json.dumps({"event_id": "evt_1", "title": "Published", "body": "ok"}).encode("utf-8")
+    ts = str(int(time.time()))
+    sig = hmac.new(secret.encode("utf-8"), f"{ts}.".encode("utf-8") + body, hashlib.sha256).hexdigest()
+    rec, dup = await proc.handle(
+        source="blog",
+        raw_body=body,
+        headers={"x-pa-timestamp": ts, "x-pa-signature": f"sha256={sig}"},
+    )
+    assert dup is False
+    assert rec.status == PublishStatus.DELIVERED
+
+
+async def test_imap_idle_cancel_never_overlaps_logout_with_idle_thread(tmp_path: Path) -> None:
+    import asyncio
+    import threading
+    import time
+
+    from personal_agent.mail.adapters import ImapSmtpMailAdapter
+    from personal_agent.mail.models import MailAccountConfig
+    from personal_agent.mail.store import MailStore
+
+    overlap_detected = False
+    in_idle = threading.Event()
+    idle_entered = threading.Event()
+
+    class _FakeConn:
+        def logout(self) -> None:
+            nonlocal overlap_detected
+            if in_idle.is_set():
+                overlap_detected = True
+
+    acc = MailAccountConfig(
+        id="acc1",
+        email_address="bot@example.com",
+        imap_host="imap.example.com",
+        smtp_host="smtp.example.com",
+    )
+    adapter = ImapSmtpMailAdapter(acc)
+    adapter._open_imap = lambda: _FakeConn()  # type: ignore[method-assign]
+    adapter._sync_with_conn_sync = lambda conn, store, enqueue: []  # type: ignore[method-assign]
+    adapter._supports_idle = lambda conn: True  # type: ignore[method-assign]
+
+    def _fake_idle(_conn, should_stop) -> bool:
+        in_idle.set()
+        idle_entered.set()
+        try:
+            deadline = time.monotonic() + 2.0
+            while not should_stop() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            time.sleep(0.05)
+            return False
+        finally:
+            in_idle.clear()
+
+    adapter._idle_wait_once_sync = _fake_idle  # type: ignore[method-assign]
+
+    from personal_agent.storage.blobs import LocalBlobStore
+
+    store = MailStore(tmp_path / "mail.db", blobs=LocalBlobStore(tmp_path / "blobs"))
+    stop_ev = asyncio.Event()
+    task = asyncio.create_task(adapter.watch_and_enqueue(stop_ev, store, lambda _ev: (None, False)))  # type: ignore[arg-type]
+    await asyncio.to_thread(idle_entered.wait, 2.0)
+    task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass
+    assert overlap_detected is False
 
 
 def test_bot_store_v1_migration_failure_does_not_repeat_on_every_load(tmp_path: Path, monkeypatch) -> None:

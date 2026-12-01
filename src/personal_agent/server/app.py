@@ -95,6 +95,7 @@ def create_server_app(
     config: ServerConfig | None = None,
     close_runtime_on_shutdown: bool = False,
     on_startup: Callable[[], None] | None = None,
+    allow_testclient_host: bool = True,
 ) -> Starlette:
     """Create the headless Starlette HTTP + SSE application wrapping an AgentRuntime and multi-Bot pool."""
     cfg = config or ServerConfig()
@@ -683,20 +684,26 @@ def create_server_app(
                     k.decode("latin-1").lower(): v.decode("latin-1")
                     for k, v in scope.get("headers") or ()
                 }
+                path = str(scope.get("path") or "")
+                is_webhook = path.startswith("/api/webhooks/")
                 client = scope.get("client")
                 client_host = str(client[0]) if client else None
-                if not is_allowed_host_header(headers.get("host"), client_host=client_host):
+                # Signed webhooks authenticate via HMAC-SHA256 and may arrive via cloudflared/ngrok tunnels.
+                if not is_webhook and not is_allowed_host_header(
+                    headers.get("host"),
+                    client_host=client_host,
+                    allow_testclient_host=allow_testclient_host,
+                ):
                     resp = _json_error(403, "Forbidden Host header (loopback only).", code="forbidden_host")
                     await resp(scope, receive, send)
                     return
                 origin = (headers.get("origin") or "").strip().rstrip("/")
-                path = str(scope.get("path") or "")
                 method = str(scope.get("method") or "").upper()
                 if (
                     origin
                     and method != "OPTIONS"
                     and path.startswith("/api/")
-                    and not path.startswith("/api/webhooks/")
+                    and not is_webhook
                     and origin not in allowed_origin_set
                 ):
                     resp = _json_error(403, f"Origin '{origin}' is not allowed.", code="forbidden_origin")
@@ -759,6 +766,7 @@ def run_server(
             config=cfg,
             close_runtime_on_shutdown=True,
             on_startup=_emit_ready,
+            allow_testclient_host=False,
         )
         token_holder.append(app.state.token)
         uv_server = uvicorn.Server(

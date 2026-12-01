@@ -405,7 +405,7 @@ function registerStaticProtocol() {
       if (resolved.filePath.endsWith(".html")) {
         headers["Cache-Control"] = "no-store";
         headers["Content-Security-Policy"] =
-          "default-src 'self' app: blob: data:; script-src 'self' 'unsafe-inline' app:; style-src 'self' 'unsafe-inline' app:; img-src 'self' app: blob: data:; font-src 'self' app: data:; connect-src 'self' http://127.0.0.1:* http://[::1]:* http://localhost:*; object-src 'none'; base-uri 'self'; frame-ancestors 'none'";
+          "default-src 'self' app: blob: data:; script-src 'self' 'unsafe-inline' app:; style-src 'self' 'unsafe-inline' app:; img-src 'self' app: blob: data: https:; font-src 'self' app: data:; connect-src 'self' http://127.0.0.1:* http://[::1]:* http://localhost:*; object-src 'none'; base-uri 'self'; frame-ancestors 'none'";
       }
       return new Response(data, { status: 200, headers });
     } catch {

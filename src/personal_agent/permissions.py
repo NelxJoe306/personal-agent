@@ -565,7 +565,10 @@ def _is_hard_denied_shell(command: str) -> str | None:
         if cmd_head in _PRIVILEGE_ESCALATION_COMMANDS:
             return "privilege escalation denied"
         if cmd_head in {"powershell", "pwsh"} and any(
-            a.lower() in {"-e", "-ec", "-enc"} or a.lower().startswith("-encoded")
+            re.fullmatch(
+                r"[-/]e(?:c|n(?:c(?:o(?:d(?:e(?:d(?:c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?)?)?)?)?)?)?)?",
+                a.lower(),
+            )
             for a in tokens[1:]
         ):
             return "obfuscated PowerShell -EncodedCommand denied"

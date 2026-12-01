@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import logging
 import sqlite3
 import time
 from collections.abc import Callable
@@ -21,6 +22,7 @@ from ..daemon.router import EventRouter
 from ..daemon.store import DaemonStore
 
 DEFAULT_MAX_SKEW_SECONDS = 300
+logger = logging.getLogger(__name__)
 
 
 class PublishStatus(StrEnum):

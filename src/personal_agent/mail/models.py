@@ -100,16 +100,23 @@ def _atomic_write_json(path: Path, payload: dict[str, Any], *, restrict_mode: bo
                     pass
             else:
                 try:
+                    import logging
                     import subprocess
 
                     user = os.environ.get("USERNAME", "").strip()
-                    if user:
-                        subprocess.run(
-                            ["icacls", tmp_name, "/inheritance:r", "/grant:r", f"{user}:(R,W)"],
+                    domain = os.environ.get("USERDOMAIN", "").strip()
+                    principal = f"{domain}\\{user}" if domain and user else user
+                    if principal:
+                        proc = subprocess.run(
+                            ["icacls", tmp_name, "/inheritance:r", "/grant:r", f"{principal}:(R,W)"],
                             capture_output=True,
                             timeout=5,
                             check=False,
                         )
+                        if proc.returncode != 0:
+                            logging.getLogger(__name__).warning(
+                                "icacls failed to restrict %s (exit=%d)", path.name, proc.returncode
+                            )
                 except Exception:
                     pass
         os.replace(tmp_name, path)
