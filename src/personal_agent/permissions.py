@@ -169,7 +169,7 @@ _HARD_DENY_SEGMENT_PATTERNS: tuple[re.Pattern[str], ...] = (
         re.IGNORECASE,
     ),
     re.compile(r"^find\s+/(?:\s|$)[^\n]*-delete\b", re.IGNORECASE),
-    re.compile(r"^(?:del|erase|rd|rmdir)\s+/[sqf\s]+(?:[a-z]:\\|/)", re.IGNORECASE),
+    re.compile(r"^(?:del|erase|rd|rmdir)\s+(?:/[a-z]+\s+)+(?:[a-z]:\\|/(?:\*|\s|$))", re.IGNORECASE),
     re.compile(r"^remove-item\b[^\n]*-recurse[^\n]*-force[^\n]*(?:[a-z]:\\|/)", re.IGNORECASE),
     re.compile(r"^(?:mkfs(?:\.[a-z0-9]+)?|format\s+[a-z]:|diskpart|shutdown\b|reboot\b)", re.IGNORECASE),
     re.compile(r"^dd\b[^\n]*\bof=/dev/", re.IGNORECASE),

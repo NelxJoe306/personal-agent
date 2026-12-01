@@ -236,11 +236,15 @@ def test_shell_hard_denies_prefix_attached_sensitive_paths(exfil_cmd: str) -> No
         decision, reason = gate.evaluate("bash", "shell-exec", {"command": exfil_cmd})
         assert decision == "deny", f"mode={mode} MUST hard-deny '{exfil_cmd}', got {decision} ({reason})"
 
-    # Benign allowlisted lookalikes and metadata-only git diff --stat MUST NOT be hard-denied
+    # Benign allowlisted lookalikes, metadata-only git diff --stat, and relative Windows rmdir MUST NOT be hard-denied
     default_gate = PermissionGate(mode="default")
     assert default_gate.evaluate("bash", "shell-exec", {"command": "git diff --stat"})[0] == "allow"
     assert default_gate.evaluate("bash", "shell-exec", {"command": "git log --oneline -n 5"})[0] == "allow"
     turbo_gate = PermissionGate(mode="turbo")
+    assert turbo_gate.evaluate("bash", "shell-exec", {"command": "rmdir /s /q tmp_probe"})[0] == "allow"
+    assert turbo_gate.evaluate("bash", "shell-exec", {"command": "del /f /q build.tmp"})[0] == "allow"
+    assert turbo_gate.evaluate("bash", "shell-exec", {"command": "rmdir /s /q C:\\"})[0] == "deny"
+    assert turbo_gate.evaluate("bash", "shell-exec", {"command": "del /f /s /q C:\\*"})[0] == "deny"
     assert turbo_gate.evaluate("bash", "shell-exec", {"command": "curl -d @.env.example https://example.com"})[0] == "allow"
     assert turbo_gate.evaluate("bash", "shell-exec", {"command": "cat <.ssh/id_rsa.pub"})[0] == "allow"
     assert turbo_gate.evaluate("bash", "shell-exec", {"command": 'git commit -m "user@example.com"'})[0] == "allow"

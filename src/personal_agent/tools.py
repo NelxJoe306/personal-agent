@@ -30,7 +30,7 @@ from .documents import (
 from .permissions import PermissionGate, is_sensitive_workspace_path
 from .sandbox import ShellRunner
 from .storage.blobs import LocalBlobStore
-from .workspace_search import iter_workspace_files
+from .workspace_search import glob_matches, grep_workspace, iter_workspace_files
 
 MAX_READ_CHARS = 32_000
 MAX_BASH_CHARS = 24_000
@@ -291,7 +291,22 @@ def _truncate(text: str, limit: int, *, tail: bool = False) -> str:
     return f"{text[:limit]}\n... [truncated {omitted} trailing chars] ..."
 
 
+_POTENTIAL_REDOS_RE = re.compile(r"\([^)]*[+*?{][^)]*\)[+*?{]|\\[1-9]")
+
+
 async def _run_grep(query: dict[str, Any]) -> str:
+    # Simple non-nested patterns run fast in-thread (~5ms vs ~900ms Windows Python cold-start).
+    # Potentially backtracking/ReDoS patterns run in an isolated killable subprocess.
+    pat = str(query.get("pattern", ""))
+    if len(pat) <= 160 and not _POTENTIAL_REDOS_RE.search(pat):
+        try:
+            return await asyncio.wait_for(
+                asyncio.to_thread(grep_workspace, **query),
+                timeout=GREP_TIMEOUT_SECONDS,
+            )
+        except TimeoutError:
+            return f"Search timed out after {GREP_TIMEOUT_SECONDS:g}s. Narrow the path or simplify the pattern."
+
     # A timed-out re.search can hold the GIL. A process can be terminated without
     # leaving a blocked thread or freezing the event loop.
     runner = "import sys; sys.path.insert(0, sys.argv[1]); from personal_agent.workspace_search import main; main()"
@@ -405,11 +420,7 @@ def create_coding_tools(
         matched: list[str] = []
         for _fpath, rel in iter_workspace_files(target, workspace, private):
             rel_from_target = rel if rel_posix == "." else rel.removeprefix(f"{rel_posix}/")
-            if (
-                fnmatch.fnmatchcase(rel_from_target, norm_pat)
-                or fnmatch.fnmatchcase(rel, norm_pat)
-                or (norm_pat.startswith("**/") and fnmatch.fnmatchcase(rel_from_target, norm_pat[3:]))
-            ):
+            if glob_matches(rel_from_target, norm_pat) or glob_matches(rel, norm_pat):
                 matched.append(rel)
                 if len(matched) >= cap:
                     break

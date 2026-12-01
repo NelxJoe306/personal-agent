@@ -116,6 +116,10 @@ def test_glob_and_grep_skip_ignored_dirs_binaries_and_secrets(tmp_path: Path) ->
     assert "node_modules" not in glob_out
     assert ".env" not in glob_out
 
+    # Regression: 'dir/**/*.ext' must match files directly inside 'dir/' (zero intermediate dirs)
+    nested_glob = str(asyncio.run(tools["glob"].execute({"pattern": "src/**/*.py"}, None)))
+    assert "src/app.py" in nested_glob
+
     grep_out = str(asyncio.run(tools["grep"].execute({"pattern": "TARGET_TOKEN_42"}, None)))
     assert "src/app.py:2:" in grep_out
     assert ".env" not in grep_out
