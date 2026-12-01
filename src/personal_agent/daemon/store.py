@@ -69,15 +69,15 @@ class DaemonStore:
         conn = sqlite3.connect(str(self.db_path), timeout=10.0, isolation_level=None)
         conn.row_factory = sqlite3.Row
         try:
-            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("PRAGMA busy_timeout=15000;")
             conn.execute("PRAGMA foreign_keys=ON;")
-            conn.execute("PRAGMA busy_timeout=5000;")
             yield conn
         finally:
             conn.close()
 
     def _init_schema(self) -> None:
         with self._connect() as conn:
+            conn.execute("PRAGMA journal_mode=WAL;")
             conn.executescript(
                 """
                     CREATE TABLE IF NOT EXISTS daemon_meta (
@@ -837,6 +837,53 @@ class DaemonStore:
                 conn.execute("COMMIT;")
                 assert updated is not None
                 return self._row_to_approval(updated)
+            except Exception:
+                conn.execute("ROLLBACK;")
+                raise
+
+    def reclaim_stale_executing_approvals(
+        self,
+        *,
+        force_all_executing: bool = False,
+        stale_after_seconds: int = 300,
+        now: datetime | None = None,
+    ) -> int:
+        """Recover orphaned 'executing' approvals after a daemon crash/restart without blind side-effect replay."""
+        now_dt = _now_utc(now)
+        now_iso = _fmt_ts(now_dt)
+        cutoff_iso = _fmt_ts(now_dt - timedelta(seconds=max(10, stale_after_seconds)))
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE;")
+            try:
+                if force_all_executing:
+                    rows = conn.execute(
+                        "SELECT id FROM pending_approvals WHERE status = ?;",
+                        (ApprovalStatus.EXECUTING.value,),
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        "SELECT id FROM pending_approvals WHERE status = ? AND updated_at < ?;",
+                        (ApprovalStatus.EXECUTING.value, cutoff_iso),
+                    ).fetchall()
+                count = 0
+                for row in rows:
+                    assert_approval_transition(ApprovalStatus.EXECUTING, ApprovalStatus.FAILED)
+                    conn.execute(
+                        """
+                        UPDATE pending_approvals
+                        SET status = ?, execution_result = ?, updated_at = ?
+                        WHERE id = ?;
+                        """,
+                        (
+                            ApprovalStatus.FAILED.value,
+                            "Interrupted during execution (daemon restart or crash); please verify external state before retrying.",
+                            now_iso,
+                            str(row["id"]),
+                        ),
+                    )
+                    count += 1
+                conn.execute("COMMIT;")
+                return count
             except Exception:
                 conn.execute("ROLLBACK;")
                 raise

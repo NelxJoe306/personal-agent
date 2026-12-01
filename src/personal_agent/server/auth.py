@@ -42,6 +42,22 @@ def verify_bearer_header(authorization: str | None, expected_token: str) -> bool
     return hmac.compare_digest(token.encode("utf-8"), expected_token.encode("utf-8"))
 
 
+def is_allowed_host_header(host_header: str | None, *, client_host: str | None = None) -> bool:
+    """Reject DNS-rebinding Host headers; only allow loopback hosts (plus Starlette TestClient in-process)."""
+    raw = (host_header or "").strip().lower()
+    if not raw:
+        return True
+    if raw.startswith("["):
+        host_only = raw.partition("]")[0].lstrip("[")
+    else:
+        host_only = raw.partition(":")[0]
+    if host_only in LOOPBACK_HOSTS:
+        return True
+    if host_only == "testserver" and (client_host or "").lower() == "testclient":
+        return True
+    return False
+
+
 def normalize_allowed_origins(origins: Sequence[str] | None) -> tuple[str, ...]:
     if not origins:
         return DEFAULT_ALLOWED_ORIGINS

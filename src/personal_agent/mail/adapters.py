@@ -330,7 +330,14 @@ class ImapSmtpMailAdapter:
         enqueue: Callable[[InboundEventSpec], tuple[EventRecord, bool]] | None = None,
     ) -> list[MailMessageRecord]:
         folder = self.account.imap_folder or "INBOX"
-        typ, _sel_data = conn.select(folder, readonly=True)
+        if folder.startswith('"') and folder.endswith('"'):
+            select_folder = folder
+        elif any(ch in folder for ch in ' \t()"'):
+            escaped = folder.replace("\\", "\\\\").replace('"', '\\"')
+            select_folder = f'"{escaped}"'
+        else:
+            select_folder = folder
+        typ, _sel_data = conn.select(select_folder, readonly=True)
         if typ != "OK":
             raise MailError(f"IMAP SELECT '{folder}' failed: {typ}")
 
@@ -397,7 +404,24 @@ class ImapSmtpMailAdapter:
                 )
                 gap_encountered = True
                 continue
-            parsed = parse_raw_email(raw_bytes)
+            try:
+                parsed = parse_raw_email(raw_bytes)
+            except Exception as exc:
+                logger.error(
+                    "Skipping malformed email UID %d for '%s' (parse failed): %s",
+                    uid,
+                    self.account.id,
+                    exc,
+                )
+                if not gap_encountered:
+                    max_uid = max(max_uid, uid)
+                    store.set_sync_cursor(
+                        self.account.id,
+                        folder=folder,
+                        uid_validity=uid_validity,
+                        last_seen_uid=max_uid,
+                    )
+                continue
             provider_msg_id = parsed.rfc_message_id or f"uid:{uid_validity}:{uid}"
             raw_msg = RawInboundMessage(
                 account_id=self.account.id,
@@ -520,9 +544,13 @@ class ImapSmtpMailAdapter:
         enqueue: Callable[[InboundEventSpec], tuple[EventRecord, bool]],
     ) -> None:
         """Long-lived IMAP IDLE (with ~20m renewal + reconnect gap sync) or polling fallback loop."""
+        import threading
+
         backoff = 2.0
         while not stop_event.is_set():
             conn: Any = None
+            local_stop = threading.Event()
+            idle_in_flight: asyncio.Task[None] | None = None
             try:
                 conn = await asyncio.to_thread(self._open_imap)
                 backoff = 2.0
@@ -531,7 +559,17 @@ class ImapSmtpMailAdapter:
 
                 if self._supports_idle(conn):
                     while not stop_event.is_set():
-                        await asyncio.to_thread(self._idle_wait_once_sync, conn, stop_event.is_set)
+                        idle_in_flight = asyncio.create_task(
+                            asyncio.to_thread(
+                                self._idle_wait_once_sync,
+                                conn,
+                                lambda: stop_event.is_set() or local_stop.is_set(),
+                            )
+                        )
+                        try:
+                            await idle_in_flight
+                        finally:
+                            idle_in_flight = None
                         if stop_event.is_set():
                             break
                         await asyncio.to_thread(self._sync_with_conn_sync, conn, store, enqueue)
@@ -543,8 +581,10 @@ class ImapSmtpMailAdapter:
                         except TimeoutError:
                             await asyncio.to_thread(self._sync_with_conn_sync, conn, store, enqueue)
             except asyncio.CancelledError:
+                local_stop.set()
                 raise
             except Exception as exc:
+                local_stop.set()
                 logger.warning("IMAP watcher error for '%s' (retrying in %.1fs): %s", self.account.id, backoff, exc)
                 try:
                     await asyncio.wait_for(stop_event.wait(), timeout=backoff)
@@ -552,7 +592,13 @@ class ImapSmtpMailAdapter:
                     pass
                 backoff = min(60.0, backoff * 2.0)
             finally:
-                if conn is not None:
+                local_stop.set()
+                if idle_in_flight is not None and not idle_in_flight.done():
+                    try:
+                        await asyncio.wait_for(asyncio.shield(idle_in_flight), timeout=3.0)
+                    except Exception:
+                        pass
+                if conn is not None and (idle_in_flight is None or idle_in_flight.done()):
                     try:
                         await asyncio.to_thread(conn.logout)
                     except Exception:

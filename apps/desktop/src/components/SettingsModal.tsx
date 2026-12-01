@@ -164,6 +164,9 @@ export function SettingsModal({
   };
 
   const handleProviderSelect = (prov: string) => {
+    if (prov !== formProvider) {
+      setFormApiKey("");
+    }
     setFormProvider(prov);
     const meta = providersMap[prov];
     if (meta) {

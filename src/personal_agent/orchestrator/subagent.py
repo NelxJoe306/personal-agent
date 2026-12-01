@@ -163,8 +163,8 @@ def create_lightweight_subagent_tool(
                 )
 
         try:
-            async with asyncio.timeout(max(1.0, timeout_seconds)):
-                async with sem:
+            async with sem:
+                async with asyncio.timeout(max(1.0, timeout_seconds)):
                     child = Agent(
                         provider=provider,
                         model=model,

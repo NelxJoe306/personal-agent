@@ -34,6 +34,7 @@ from .approvals import ApprovalBroker
 from .auth import (
     DEFAULT_ALLOWED_ORIGINS,
     generate_server_token,
+    is_allowed_host_header,
     normalize_allowed_origins,
     validate_loopback_host,
     verify_bearer_header,
@@ -211,6 +212,11 @@ def create_server_app(
                 slot.pending_steers.clear()
                 slot.runtime.abort()
                 return JSONResponse({"aborted": True, "bot_id": target_bot_id, "denied_approvals": denied})
+            existing_bot = await asyncio.to_thread(bot_store.get_bot, target_bot_id)
+            if existing_bot is None:
+                return _json_error(404, f"Bot not found: {target_bot_id}", code="not_found")
+            denied = broker.deny_for_bot(target_bot_id)
+            return JSONResponse({"aborted": False, "bot_id": target_bot_id, "denied_approvals": denied})
         denied = broker.deny_all()
         runtime.abort()
         return JSONResponse({"aborted": True, "denied_approvals": denied})
@@ -401,7 +407,10 @@ def create_server_app(
                             break
                         yield _sse_frame(item[0], item[1])
                 except asyncio.CancelledError:
-                    broker.deny_all()
+                    if requested_bot_id:
+                        broker.deny_for_bot(requested_bot_id)
+                    else:
+                        broker.deny_for_bot("")
                     runtime.abort()
                     raise
                 finally:
@@ -409,7 +418,10 @@ def create_server_app(
                     active_event_sink[0] = None
                     unsub_subagent()
                     if not task.done():
-                        broker.deny_all()
+                        if requested_bot_id:
+                            broker.deny_for_bot(requested_bot_id)
+                        else:
+                            broker.deny_for_bot("")
                         runtime.abort()
                         try:
                             await asyncio.wait_for(task, timeout=2.0)
@@ -657,6 +669,42 @@ def create_server_app(
                 await runtime.aclose()
 
     app = Starlette(routes=routes, lifespan=_lifespan)
+    allowed_origin_set = frozenset(allowed_origins)
+
+    class _LoopbackHostOriginMiddleware:
+        """Pure-ASGI middleware rejecting DNS-rebinding Host headers and disallowed browser Origins."""
+
+        def __init__(self, inner_app: Any) -> None:
+            self.app = inner_app
+
+        async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+            if scope.get("type") == "http":
+                headers = {
+                    k.decode("latin-1").lower(): v.decode("latin-1")
+                    for k, v in scope.get("headers") or ()
+                }
+                client = scope.get("client")
+                client_host = str(client[0]) if client else None
+                if not is_allowed_host_header(headers.get("host"), client_host=client_host):
+                    resp = _json_error(403, "Forbidden Host header (loopback only).", code="forbidden_host")
+                    await resp(scope, receive, send)
+                    return
+                origin = (headers.get("origin") or "").strip().rstrip("/")
+                path = str(scope.get("path") or "")
+                method = str(scope.get("method") or "").upper()
+                if (
+                    origin
+                    and method != "OPTIONS"
+                    and path.startswith("/api/")
+                    and not path.startswith("/api/webhooks/")
+                    and origin not in allowed_origin_set
+                ):
+                    resp = _json_error(403, f"Origin '{origin}' is not allowed.", code="forbidden_origin")
+                    await resp(scope, receive, send)
+                    return
+            await self.app(scope, receive, send)
+
+    app.add_middleware(_LoopbackHostOriginMiddleware)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=list(allowed_origins),

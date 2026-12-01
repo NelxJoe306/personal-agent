@@ -197,7 +197,9 @@ class WindowsToastNotifier:
             "$toast = [Windows.UI.Notifications.ToastNotification]::new($xml);"
             "[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('PersonalAgent').Show($toast);"
         )
-        env = dict(os.environ)
+        from ..tools import scrub_subprocess_env
+
+        env = scrub_subprocess_env()
         env["PA_TOAST_TITLE"] = f"Personal Agent · {notification.title}"[:120]
         env["PA_TOAST_BODY"] = (notification.body or notification.title)[:240]
         proc: asyncio.subprocess.Process | None = None

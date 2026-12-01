@@ -5,12 +5,18 @@ import mimetypes
 import re
 from dataclasses import dataclass
 from pathlib import Path
+from threading import Lock
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from ..runtime import AgentRuntime
 
 _ARTIFACT_ID_RE = re.compile(r"^art_[0-9a-f]{16}$")
+
+# Bounded in-memory index: (blob_root_str, artifact_id) -> (rel_key, digest, suffix)
+_BLOB_ID_INDEX: dict[tuple[str, str], tuple[str, str, str]] = {}
+_BLOB_ID_INDEX_LOCK = Lock()
+_MAX_BLOB_INDEX_ENTRIES = 4096
 
 # Strictly allowlisted namespaces for direct artifact lookup:
 # - `files` is intentionally EXCLUDED so attached files can ONLY be served via workspace-scoped active
@@ -57,14 +63,19 @@ def _safe_media_type(suffix: str) -> str:
     return "application/octet-stream"
 
 
-def resolve_artifact(runtime: AgentRuntime, artifact_id: str) -> ResolvedArtifact:
+def resolve_artifact(
+    runtime: AgentRuntime,
+    artifact_id: str,
+    *,
+    session_id: str | None = None,
+) -> ResolvedArtifact:
     """Safely resolve a registered LocalBlobStore artifact_id (never arbitrary filesystem paths; enforces /revoke)."""
     clean_id = artifact_id.strip()
     if not _ARTIFACT_ID_RE.fullmatch(clean_id):
         raise ValueError(f"Invalid artifact_id format: '{artifact_id}'")
 
     # 1. Check file_bindings first so revoked attachments are strictly blocked (HTTP 410 Gone)
-    all_bindings = runtime.store.list_file_bindings(active_only=False)
+    all_bindings = runtime.store.list_file_bindings(session_id=session_id, active_only=False)
     matching = [b for b in all_bindings if b.artifact_id == clean_id]
     if matching:
         active = next((b for b in matching if b.status == "active"), None)
@@ -80,8 +91,29 @@ def resolve_artifact(runtime: AgentRuntime, artifact_id: str) -> ResolvedArtifac
             sha256=active.sha256,
         )
 
-    # 2. Scan allowlisted LocalBlobStore namespaces (screenshots / web / files) by deterministic artifact_id formula
+    # 2. Check O(1) in-memory blob index before scanning allowlisted LocalBlobStore namespaces
     blob_root = runtime.blobs.root
+    root_key = str(blob_root)
+    with _BLOB_ID_INDEX_LOCK:
+        cached = _BLOB_ID_INDEX.get((root_key, clean_id))
+    if cached is not None:
+        rel_key, digest, suffix = cached
+        try:
+            raw = runtime.blobs.get_bytes(rel_key, expected_sha256=digest)
+            return ResolvedArtifact(
+                artifact_id=clean_id,
+                data=raw,
+                media_type=_safe_media_type(suffix),
+                filename=f"{clean_id}{suffix}",
+                sha256=digest,
+            )
+        except Exception:
+            with _BLOB_ID_INDEX_LOCK:
+                _BLOB_ID_INDEX.pop((root_key, clean_id), None)
+
+    # 3. Scan allowlisted LocalBlobStore namespaces (screenshots / web / avatars) and populate index
+    discovered: list[tuple[str, str, str, str]] = []
+    found_entry: tuple[str, str, str] | None = None
     for ns in _SERVABLE_NAMESPACES:
         ns_dir = blob_root / ns
         if not ns_dir.is_dir():
@@ -92,15 +124,27 @@ def resolve_artifact(runtime: AgentRuntime, artifact_id: str) -> ResolvedArtifac
             digest = file_path.stem
             suffix = file_path.suffix.lower()
             expected_id = f"art_{hashlib.sha256(f'{ns}\0{suffix}\0{digest}'.encode('utf-8')).hexdigest()[:16]}"
+            rel_key = file_path.relative_to(blob_root).as_posix()
+            discovered.append((expected_id, rel_key, digest, suffix))
             if expected_id == clean_id:
-                rel_key = file_path.relative_to(blob_root).as_posix()
-                raw = runtime.blobs.get_bytes(rel_key, expected_sha256=digest)
-                return ResolvedArtifact(
-                    artifact_id=clean_id,
-                    data=raw,
-                    media_type=_safe_media_type(suffix),
-                    filename=f"{clean_id}{suffix}",
-                    sha256=digest,
-                )
+                found_entry = (rel_key, digest, suffix)
+
+    if discovered:
+        with _BLOB_ID_INDEX_LOCK:
+            if len(_BLOB_ID_INDEX) + len(discovered) > _MAX_BLOB_INDEX_ENTRIES:
+                _BLOB_ID_INDEX.clear()
+            for eid, rkey, dig, suf in discovered:
+                _BLOB_ID_INDEX[(root_key, eid)] = (rkey, dig, suf)
+
+    if found_entry is not None:
+        rel_key, digest, suffix = found_entry
+        raw = runtime.blobs.get_bytes(rel_key, expected_sha256=digest)
+        return ResolvedArtifact(
+            artifact_id=clean_id,
+            data=raw,
+            media_type=_safe_media_type(suffix),
+            filename=f"{clean_id}{suffix}",
+            sha256=digest,
+        )
 
     raise FileNotFoundError(f"Artifact not found: {clean_id}")

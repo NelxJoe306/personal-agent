@@ -276,6 +276,7 @@ def build_workspace_routes(
             saved_name = await runtime.apply_profile(prof, name=name)
         except Exception as exc:
             return _json_error(400, str(exc), code="bad_request")
+        bot_pool.record_global_active_profile(runtime.config.active_profile)
         await bot_pool.sync_all_idle()
         return JSONResponse(
             {
@@ -308,6 +309,8 @@ def build_workspace_routes(
             return True
 
         runtime.config = update_config(runtime.paths, _remove, initial=runtime.config)
+        bot_pool.record_global_active_profile(runtime.config.active_profile)
+        await bot_pool.sync_all_idle()
         return JSONResponse({"deleted": name})
 
     async def api_select_model(request: Request) -> JSONResponse:
@@ -333,6 +336,7 @@ def build_workspace_routes(
         except Exception as exc:
             logger.warning("Unexpected error switching model profile '%s'", target, exc_info=True)
             return _json_error(500, f"Failed to switch model profile: {exc}", code="internal_error")
+        bot_pool.record_global_active_profile(runtime.config.active_profile)
         await bot_pool.sync_all_idle()
         return JSONResponse(
             {
@@ -356,6 +360,7 @@ def build_workspace_routes(
             new_mode = runtime.set_permission_mode(mode, persist=persist)
         except ValueError as exc:
             return _json_error(400, str(exc), code="bad_request")
+        bot_pool.record_global_active_profile(runtime.config.active_profile)
         await bot_pool.sync_all_idle()
         return JSONResponse({"permission_mode": new_mode, "available_modes": list(PERMISSION_MODES)})
 
@@ -543,8 +548,9 @@ def build_workspace_routes(
         if err := require_auth(request):
             return err
         artifact_id = request.path_params["artifact_id"]
+        req_session_id = request.query_params.get("session_id", "").strip() or None
         try:
-            art = resolve_artifact(runtime, artifact_id)
+            art = await asyncio.to_thread(resolve_artifact, runtime, artifact_id, session_id=req_session_id)
         except ValueError as exc:
             return _json_error(400, str(exc), code="invalid_artifact_id")
         except ArtifactRevokedError as exc:

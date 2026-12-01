@@ -92,11 +92,26 @@ def _atomic_write_json(path: Path, payload: dict[str, Any], *, restrict_mode: bo
             handle.write(raw)
             handle.flush()
             os.fsync(handle.fileno())
-        if restrict_mode and os.name != "nt":
-            try:
-                os.chmod(tmp_name, 0o600)
-            except OSError:
-                pass
+        if restrict_mode:
+            if os.name != "nt":
+                try:
+                    os.chmod(tmp_name, 0o600)
+                except OSError:
+                    pass
+            else:
+                try:
+                    import subprocess
+
+                    user = os.environ.get("USERNAME", "").strip()
+                    if user:
+                        subprocess.run(
+                            ["icacls", tmp_name, "/inheritance:r", "/grant:r", f"{user}:(R,W)"],
+                            capture_output=True,
+                            timeout=5,
+                            check=False,
+                        )
+                except Exception:
+                    pass
         os.replace(tmp_name, path)
     finally:
         if os.path.exists(tmp_name):

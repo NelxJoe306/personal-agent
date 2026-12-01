@@ -261,16 +261,23 @@ def _cmd_serve(
     except (KeyError, ValueError, PermissionError, FileNotFoundError) as exc:
         typer.echo(f"错误：{exc}", err=True)
         raise typer.Exit(code=1)
-    run_server(
-        srv_runtime,
-        config=ServerConfig(
-            host=bind_host,
-            port=port,
-            token=(token or "").strip() or generate_server_token(),
-            embedded_daemon=True,
-        ),
-        emit_handshake=True,
-    )
+    try:
+        run_server(
+            srv_runtime,
+            config=ServerConfig(
+                host=bind_host,
+                port=port,
+                token=(token or "").strip() or generate_server_token(),
+                embedded_daemon=True,
+            ),
+            emit_handshake=True,
+        )
+    except Exception:
+        try:
+            asyncio.run(srv_runtime.aclose())
+        except Exception:
+            pass
+        raise
     raise typer.Exit(code=0)
 
 

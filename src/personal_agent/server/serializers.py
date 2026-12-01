@@ -14,7 +14,7 @@ from starlette.responses import JSONResponse
 
 from ..daemon import NotificationRecord
 from ..orchestrator.models import SubagentEvent
-from ..permissions import redact_audit_text
+from ..permissions import redact_audit_text, redact_structured_fields
 from ..runtime import AgentRuntime
 
 logger = logging.getLogger(__name__)
@@ -112,7 +112,11 @@ def _serialize_message(
             getattr(b, "thinking", "") for b in msg.content if getattr(b, "type", "") == "thinking"
         )
         tool_calls = [
-            {"id": getattr(b, "id", ""), "name": getattr(b, "name", ""), "arguments": getattr(b, "arguments", {})}
+            {
+                "id": getattr(b, "id", ""),
+                "name": getattr(b, "name", ""),
+                "arguments": redact_structured_fields(getattr(b, "arguments", {})),
+            }
             for b in msg.content
             if getattr(b, "type", "") == "tool_call"
         ]
@@ -360,11 +364,8 @@ class TurnEventTracker:
                 "title": ev.title,
                 "attempt": ev.attempt,
                 "kind": ev.kind,
-                "delta": ev.delta,
-                "tool_name": ev.tool_name,
-                "short_arg": ev.short_arg,
+                "text": redact_audit_text(ev.text) if ev.text else "",
                 "status": ev.status,
-                "is_error": ev.is_error,
             },
         )
 

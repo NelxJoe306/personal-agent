@@ -123,3 +123,7 @@ def main() -> None:
     except re.error as exc:
         response = {"regex_error": str(exc)}
     sys.stdout.buffer.write(json.dumps(response).encode("utf-8"))
+
+
+if __name__ == "__main__":
+    main()

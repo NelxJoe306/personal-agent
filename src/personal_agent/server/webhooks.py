@@ -433,7 +433,7 @@ class WebhookProcessor:
                             "at": _utc_now_iso(),
                         }
                     )
-                    notifs = self.daemon_store.list_notifications(limit=10)
+                    notifs = self.daemon_store.list_notifications(limit=100)
                     matched = next((n for n in notifs if n.event_id == ev.id), None)
                     if matched is not None:
                         for item in matched.channels:
@@ -442,8 +442,12 @@ class WebhookProcessor:
 
             rec = self.delivery_store.transition(rec.id, PublishStatus.DELIVERED, receipts=receipts)
             if self._on_delivery_event is not None:
-                self._on_delivery_event(rec.to_dict())
+                try:
+                    self._on_delivery_event(rec.to_dict())
+                except Exception:
+                    logger.warning("Webhook delivery event callback failed for %s", rec.id, exc_info=True)
             return rec, False
         except Exception as exc:
-            self.delivery_store.transition(rec.id, PublishStatus.FAILED, error=f"{type(exc).__name__}: {exc}")
+            if rec.status != PublishStatus.DELIVERED:
+                self.delivery_store.transition(rec.id, PublishStatus.FAILED, error=f"{type(exc).__name__}: {exc}")
             raise

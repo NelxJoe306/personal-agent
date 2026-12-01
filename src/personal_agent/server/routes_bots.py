@@ -93,7 +93,7 @@ def build_bot_and_home_routes(
             return err
         bot_id = request.path_params["bot_id"]
         slot = bot_pool.slot_for(bot_id)
-        if (slot is not None and slot.busy) or (slot is None and chat_busy[0]):
+        if (slot is not None and slot.busy) or (slot is None and bot_pool.is_primary_busy()):
             return _json_error(409, "Cannot delete a Bot while a chat turn is running.", code="busy")
         existing = await asyncio.to_thread(bot_store.get_bot, bot_id)
         try:
@@ -115,14 +115,15 @@ def build_bot_and_home_routes(
         if bot is None:
             return _json_error(404, f"Bot not found: {bot_id}", code="not_found")
         slot = await bot_pool.ensure_slot(bot)
-        if not slot.busy and not slot.runtime._prompt_running and not (slot.runtime is runtime and chat_busy[0]):
-            if slot.runtime.session.id != bot.session_id:
-                try:
-                    await slot.runtime.resume_session(bot.session_id, restore_model=False)
-                except KeyError:
-                    bot = await asyncio.to_thread(bot_store.reset_bot_session, bot_id)
-                    await slot.runtime.resume_session(bot.session_id, restore_model=False)
-            await bot_pool.sync_slot_config(slot, bot)
+        async with slot.send_lock:
+            if not slot.busy and not slot.runtime._prompt_running and not (slot.runtime is runtime and chat_busy[0]):
+                if slot.runtime.session.id != bot.session_id:
+                    try:
+                        await slot.runtime.resume_session(bot.session_id, restore_model=False)
+                    except KeyError:
+                        bot = await asyncio.to_thread(bot_store.reset_bot_session, bot_id)
+                        await slot.runtime.resume_session(bot.session_id, restore_model=False)
+                await bot_pool.sync_slot_config(slot, bot)
         msgs_with_ids = await asyncio.to_thread(runtime.store.load_messages_with_ids, bot.session_id)
         telemetry_map = await asyncio.to_thread(runtime.store.list_turn_telemetry, bot.session_id)
         enriched_bot = bot_store.enrich_bot(bot)
@@ -147,7 +148,7 @@ def build_bot_and_home_routes(
             return err
         bot_id = request.path_params["bot_id"]
         slot = bot_pool.slot_for(bot_id)
-        if (slot is not None and slot.busy) or (slot is None and chat_busy[0]):
+        if (slot is not None and slot.busy) or (slot is None and bot_pool.is_primary_busy()):
             return _json_error(409, "Cannot reset Bot while a chat turn is running.", code="busy")
         try:
             bot = await asyncio.to_thread(bot_store.reset_bot_session, bot_id)

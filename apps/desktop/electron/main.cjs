@@ -152,18 +152,25 @@ function startPythonBackend(opts) {
 
     child.stdout.setEncoding("utf8");
     child.stdout.on("data", (chunk) => {
+      if (settled) {
+        stdoutBuffer = "";
+        return;
+      }
       stdoutBuffer += chunk;
+      if (stdoutBuffer.length > 65_536) {
+        stdoutBuffer = stdoutBuffer.slice(-8192);
+      }
       let newlineIdx;
       while ((newlineIdx = stdoutBuffer.indexOf("\n")) !== -1) {
         const line = stdoutBuffer.slice(0, newlineIdx);
         stdoutBuffer = stdoutBuffer.slice(newlineIdx + 1);
-        if (!settled) {
-          const handshake = parseHandshakeLine(line);
-          if (handshake) {
-            settled = true;
-            clearTimeout(timer);
-            resolve(handshake);
-          }
+        const handshake = parseHandshakeLine(line);
+        if (handshake) {
+          settled = true;
+          stdoutBuffer = "";
+          clearTimeout(timer);
+          resolve(handshake);
+          break;
         }
       }
     });
@@ -200,6 +207,20 @@ function startPythonBackend(opts) {
             `personal-agent --serve exited early (code=${code}, signal=${signal}).\n${stderrLines.slice(-8).join("\n")}`
           )
         );
+      } else if (!isQuitting) {
+        const tail = stderrLines.slice(-6).join("\n");
+        if (Notification.isSupported()) {
+          new Notification({
+            title: "Personal Agent 后端已退出",
+            body: `后台服务意外终止 (code=${code ?? "null"}, signal=${signal ?? "none"})，请重启应用。`,
+          }).show();
+        }
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          dialog.showErrorBox(
+            "Personal Agent Backend Stopped",
+            `Background server exited unexpectedly (code=${code}, signal=${signal}).\n${tail}`
+          );
+        }
       }
     });
   });
@@ -383,6 +404,8 @@ function registerStaticProtocol() {
       };
       if (resolved.filePath.endsWith(".html")) {
         headers["Cache-Control"] = "no-store";
+        headers["Content-Security-Policy"] =
+          "default-src 'self' app: blob: data:; script-src 'self' 'unsafe-inline' app:; style-src 'self' 'unsafe-inline' app:; img-src 'self' app: blob: data:; font-src 'self' app: data:; connect-src 'self' http://127.0.0.1:* http://[::1]:* http://localhost:*; object-src 'none'; base-uri 'self'; frame-ancestors 'none'";
       }
       return new Response(data, { status: 200, headers });
     } catch {
@@ -456,15 +479,23 @@ function createMainWindow() {
   return win;
 }
 
-ipcMain.handle("pa:get-connection", (event) => {
+function isTrustedIpcEvent(event) {
   if (!mainWindow || event.sender !== mainWindow.webContents) {
+    return false;
+  }
+  const frameUrl = event.senderFrame?.url || "";
+  return Boolean(frameUrl && isAllowedAppUrl(frameUrl, CLI_OPTS.dev));
+}
+
+ipcMain.handle("pa:get-connection", (event) => {
+  if (!isTrustedIpcEvent(event)) {
     return { url: "", token: "", workspace: "" };
   }
   return { ...connectionInfo };
 });
 
 ipcMain.on("pa:notify", (event, payload) => {
-  if (!mainWindow || event.sender !== mainWindow.webContents) {
+  if (!isTrustedIpcEvent(event)) {
     return;
   }
   if (!Notification.isSupported()) {

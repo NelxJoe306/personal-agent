@@ -205,6 +205,9 @@ def _redact_structured_fields(value: Any) -> Any:
     return value
 
 
+redact_structured_fields = _redact_structured_fields
+
+
 def redact_audit_text(text: str) -> str:
     cleaned = text
     if text.lstrip().startswith(("{", "[")):
@@ -241,12 +244,73 @@ _SHELL_CONTENT_FLAGS = {
     "bash": {"-c"}, "sh": {"-c"}, "dash": {"-c"}, "zsh": {"-c"}, "ksh": {"-c"}, "fish": {"-c"},
     "cmd": {"/c", "/k"}, "powershell": {"-c", "-command"}, "pwsh": {"-c", "-command"},
 }
+_INLINE_INTERPRETER_FLAGS = {
+    "python": {"-c"},
+    "python3": {"-c"},
+    "py": {"-c"},
+    "node": {"-e", "--eval", "-p", "--print"},
+    "perl": {"-e", "-E"},
+    "ruby": {"-e"},
+    "php": {"-r"},
+}
+_QUOTED_LITERAL_RE = re.compile(r"""(?:'([^'\n]{1,240})'|"([^"\n]{1,240})")""")
+_DRIVE_ROOT_RE = re.compile(r"^[a-z]:[\\/]*(?:\*|\.)?$", re.IGNORECASE)
 _GIT_GLOBAL_OPTIONS_WITH_VALUE = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env"}
-_SHELL_SEPARATORS = frozenset(";&|\n")
+_SHELL_SEPARATORS = frozenset(";&|\n()")
+
+
+def _extract_embedded_subshells(command: str) -> list[str]:
+    """Extract inner commands from $(...) and `...` expressions, including inside double quotes."""
+    extracted: list[str] = []
+    n = len(command)
+    i = 0
+    in_single = False
+    while i < n:
+        ch = command[i]
+        if ch == "'" and not in_single:
+            in_single = True
+            i += 1
+            continue
+        if ch == "'" and in_single:
+            in_single = False
+            i += 1
+            continue
+        if in_single:
+            i += 1
+            continue
+        if ch == "$" and i + 1 < n and command[i + 1] == "(":
+            depth = 1
+            start = i + 2
+            j = start
+            while j < n and depth > 0:
+                if command[j] == "(":
+                    depth += 1
+                elif command[j] == ")":
+                    depth -= 1
+                j += 1
+            inner = command[start : j - 1 if depth == 0 else j].strip()
+            if inner:
+                extracted.append(inner)
+            i = j
+            continue
+        if ch == "`":
+            end = command.find("`", i + 1)
+            if end == -1:
+                inner = command[i + 1 :].strip()
+                if inner:
+                    extracted.append(inner)
+                break
+            inner = command[i + 1 : end].strip()
+            if inner:
+                extracted.append(inner)
+            i = end + 1
+            continue
+        i += 1
+    return extracted
 
 
 def _command_name(token: str) -> str:
-    return token.replace("\\", "/").rsplit("/", 1)[-1].lower().removesuffix(".exe")
+    return token.lstrip("(").rstrip(")").replace("\\", "/").rsplit("/", 1)[-1].lower().removesuffix(".exe")
 
 
 _POSIX_SHELLS = frozenset({"bash", "sh", "dash", "zsh", "ksh", "fish"})
@@ -263,7 +327,10 @@ def _is_shell_content_flag(cmd_name: str, arg: str) -> bool:
 
 def _shell_commands(command: str, depth: int = 0) -> Iterator[list[str]]:
     """Recognize direct commands and literal command arguments of common shell wrappers (fail-closed on bad quotes)."""
-    lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|\n")
+    if depth < 6:
+        for embedded in _extract_embedded_subshells(command):
+            yield from _shell_commands(embedded, depth + 1)
+    lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|\n()")
     lexer.whitespace = " \t\r"
     lexer.whitespace_split = True
     lexer.commenters = ""
@@ -273,7 +340,7 @@ def _shell_commands(command: str, depth: int = 0) -> Iterator[list[str]]:
     except ValueError:
         # Fail-closed: unbalanced quotes must NEVER bypass hard-deny checks (e.g. Windows cmd treats ' literally)
         for raw_seg in _COMPOUND_SPLIT_RE.split(command):
-            fallback = [t.strip("\"'") for t in raw_seg.strip().split() if t.strip("\"'")]
+            fallback = [t.strip("\"'()`") for t in raw_seg.strip().split() if t.strip("\"'()`")]
             if fallback:
                 yield fallback
         return
@@ -316,25 +383,29 @@ def _git_arguments(tokens: list[str]) -> list[str]:
 
 
 def _has_sensitive_shell_path(token: str) -> bool:
+    cleaned_tok = token.strip("()`\"'")
     candidates: list[str] = [token]
-    if "=" in token:
-        rhs = token.partition("=")[2]
-        if rhs:
-            candidates.append(rhs)
-    if "<" in token:
-        redir = token.split("<", 1)[1]
-        if redir:
-            candidates.append(redir)
-    if ">" in token:
-        out_redir = token.rsplit(">", 1)[1]
-        if out_redir:
-            candidates.append(out_redir)
-    if token.startswith("-") and "@" in token:
-        at_rhs = token.split("@", 1)[1]
-        if at_rhs:
-            candidates.append(at_rhs)
+    if cleaned_tok and cleaned_tok != token:
+        candidates.append(cleaned_tok)
+    for base_tok in list(candidates):
+        if "=" in base_tok:
+            rhs = base_tok.partition("=")[2]
+            if rhs:
+                candidates.append(rhs)
+        if "<" in base_tok:
+            redir = base_tok.split("<", 1)[1]
+            if redir:
+                candidates.append(redir)
+        if ">" in base_tok:
+            out_redir = base_tok.rsplit(">", 1)[1]
+            if out_redir:
+                candidates.append(out_redir)
+        if base_tok.startswith("-") and "@" in base_tok:
+            at_rhs = base_tok.split("@", 1)[1]
+            if at_rhs:
+                candidates.append(at_rhs)
     for raw in candidates:
-        stripped = raw.lstrip("@<>")
+        stripped = raw.lstrip("@<>").strip("()`\"'")
         for value in (raw, stripped):
             if not value:
                 continue
@@ -346,6 +417,92 @@ def _has_sensitive_shell_path(token: str) -> bool:
             if ":" in value and is_sensitive_workspace_path(value.rsplit(":", 1)[-1]):
                 return True
     return False
+
+
+def _inline_code_references_sensitive_path(code: str) -> bool:
+    if _HARD_DENY_SENSITIVE_SHELL_RE.search(code):
+        return True
+    if ".personal-agent" in code.replace("\\", "/").lower():
+        return True
+    for m in _QUOTED_LITERAL_RE.finditer(code):
+        lit = m.group(1) if m.group(1) is not None else (m.group(2) or "")
+        if lit and _has_sensitive_shell_path(lit):
+            return True
+    return False
+
+
+def _is_root_or_home_target(raw: str) -> bool:
+    val = raw.strip().strip("\"'")
+    if not val:
+        return False
+    norm = val.replace("\\", "/")
+    if norm in {"/", "/*", "/.", "~", "~/", "~/*"}:
+        return True
+    if _DRIVE_ROOT_RE.match(val):
+        return True
+    return False
+
+
+def _is_destructive_command_tokens(tokens: list[str]) -> str | None:
+    if not tokens:
+        return None
+    cmd_head = _command_name(tokens[0])
+    args = tokens[1:]
+    lower_args = [a.lower() for a in args]
+
+    if cmd_head == "rm":
+        has_recursive = False
+        has_force = False
+        targets: list[str] = []
+        after_ddash = False
+        for arg in args:
+            if not after_ddash and arg == "--":
+                after_ddash = True
+                continue
+            if not after_ddash and arg.startswith("--"):
+                low = arg.lower()
+                if low == "--recursive":
+                    has_recursive = True
+                elif low == "--force":
+                    has_force = True
+            elif not after_ddash and arg.startswith("-") and len(arg) > 1:
+                flags = arg[1:].lower()
+                if "r" in flags:
+                    has_recursive = True
+                if "f" in flags:
+                    has_force = True
+            else:
+                targets.append(arg)
+        if has_recursive and has_force and any(_is_root_or_home_target(t) for t in targets):
+            return f"destructive command segment: {' '.join(tokens)[:60]}"
+
+    if cmd_head in {"remove-item", "ri"}:
+        has_recurse = any(a in {"-recurse", "-r"} or a.startswith("-rec") for a in lower_args)
+        has_force = any(a in {"-force", "-fo"} or a.startswith("-for") for a in lower_args)
+        targets = [a for a in args if not a.startswith("-")]
+        if has_recurse and has_force and any(_is_root_or_home_target(t) for t in targets):
+            return f"destructive command segment: {' '.join(tokens)[:60]}"
+
+    if cmd_head in {"del", "erase", "rd", "rmdir"}:
+        has_switch = any(a.startswith("/") and len(a) >= 2 and a[1].isalpha() for a in lower_args)
+        targets = [a for a in args if not (a.startswith("/") and len(a) == 2 and a[1].isalpha())]
+        if has_switch and any(_is_root_or_home_target(t) for t in targets):
+            return f"destructive command segment: {' '.join(tokens)[:60]}"
+
+    if cmd_head == "find":
+        if "-delete" in lower_args and any(a in {"/", "/*"} for a in args):
+            return f"destructive command segment: {' '.join(tokens)[:60]}"
+
+    if cmd_head.startswith("mkfs") or cmd_head in {"diskpart", "shutdown", "reboot"}:
+        return f"destructive command segment: {' '.join(tokens)[:60]}"
+
+    if cmd_head == "format" and any(re.match(r"^[a-z]:$", a) for a in lower_args):
+        return f"destructive command segment: {' '.join(tokens)[:60]}"
+
+    if cmd_head == "dd" and any(a.startswith("of=/dev/") for a in lower_args):
+        return f"destructive command segment: {' '.join(tokens)[:60]}"
+
+    return None
 
 
 def _requires_git_content_approval(command: str) -> bool:
@@ -407,6 +564,14 @@ def _is_hard_denied_shell(command: str) -> str | None:
         cmd_head = _command_name(tokens[0])
         if cmd_head in _PRIVILEGE_ESCALATION_COMMANDS:
             return "privilege escalation denied"
+        if cmd_head in {"powershell", "pwsh"} and any(
+            a.lower() in {"-e", "-ec", "-enc"} or a.lower().startswith("-encoded")
+            for a in tokens[1:]
+        ):
+            return "obfuscated PowerShell -EncodedCommand denied"
+        destructive = _is_destructive_command_tokens(tokens)
+        if destructive is not None:
+            return destructive
         if cmd_head == "chmod" and any(
             re.search(r"(?:^|[ugoa])\+[^,\s]*s", arg) or re.fullmatch(r"[2467][0-7]{3}", arg)
             for arg in tokens[1:]
@@ -414,6 +579,13 @@ def _is_hard_denied_shell(command: str) -> str | None:
             return "privilege escalation denied (setuid/setgid chmod)"
         if _is_win_privilege_subcommand(cmd_head, tokens[1:]):
             return "privilege escalation denied"
+        inline_flags = _INLINE_INTERPRETER_FLAGS.get(cmd_head)
+        if inline_flags:
+            for idx, arg in enumerate(tokens[1:-1], start=1):
+                if arg in inline_flags or arg.lower() in inline_flags:
+                    if _inline_code_references_sensitive_path(" ".join(tokens[idx + 1 :])):
+                        return "hard-denied sensitive credential or agent state path (inline interpreter)"
+                    break
         if (
             (("<" in tokens[0] or ">" in tokens[0]) and _has_sensitive_shell_path(tokens[0]))
             or any(_has_sensitive_shell_path(arg) for arg in tokens[1:])
@@ -609,7 +781,9 @@ def _match_rule(rule: str, tool_name: str, subject: str, *, per_segment: bool = 
     if _match_single(pattern, subject):
         return True
     if per_segment and target_tool == "bash":
-        return any(_match_single(pattern, seg) for seg in _split_shell_segments(subject))
+        if any(_match_single(pattern, seg) for seg in _split_shell_segments(subject)):
+            return True
+        return any(_match_single(pattern, " ".join(tokens)) for tokens in _shell_commands(subject))
     return False
 
 

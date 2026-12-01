@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import codecs
 import email
 import email.policy
 import hashlib
@@ -21,14 +22,26 @@ _SUBJECT_PREFIX_RE = re.compile(
 )
 _MSG_ID_TOKEN_RE = re.compile(r"<[^<>\s]+>")
 _HIDDEN_STYLE_RE = re.compile(
-    r"(?:display\s*:\s*none"
-    r"|visibility\s*:\s*hidden"
-    r"|opacity\s*:\s*0(?:\.0+)?(?:\s*;|\s*$)"
-    r"|font-size\s*:\s*0(?:px|pt|em|rem|%)?(?:\s*;|\s*$)"
-    r"|color\s*:\s*transparent"
-    r"|max-height\s*:\s*0(?:px|pt|em|rem|%)?(?:\s*;|\s*$))",
+    r"(?:display\s*:\s*none(?:\s*!important)?(?:\s*;|\s*$)"
+    r"|visibility\s*:\s*hidden(?:\s*!important)?(?:\s*;|\s*$)"
+    r"|opacity\s*:\s*0(?:\.0+)?(?:\s*!important)?(?:\s*;|\s*$)"
+    r"|font-size\s*:\s*0(?:px|pt|em|rem|%)?(?:\s*!important)?(?:\s*;|\s*$)"
+    r"|color\s*:\s*transparent(?:\s*!important)?(?:\s*;|\s*$)"
+    r"|max-height\s*:\s*0(?:px|pt|em|rem|%)?(?:\s*!important)?(?:\s*;|\s*$))",
     re.IGNORECASE,
 )
+
+
+def _safe_decode_bytes(raw: bytes, charset: str | None) -> str:
+    enc = (charset or "").strip() or "utf-8"
+    try:
+        codecs.lookup(enc)
+    except LookupError:
+        enc = "utf-8"
+    try:
+        return raw.decode(enc, errors="replace")
+    except (LookupError, UnicodeError):
+        return raw.decode("utf-8", errors="replace")
 _VOID_TAGS: frozenset[str] = frozenset(
     {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}
 )
@@ -278,8 +291,7 @@ def parse_raw_email(raw_eml: bytes, *, fallback_received_at: str = "") -> Parsed
                 text_val = content if isinstance(content, str) else str(content)
             except Exception:
                 raw_part = part.get_payload(decode=True) or b""
-                charset = part.get_content_charset() or "utf-8"
-                text_val = raw_part.decode(charset, errors="replace")
+                text_val = _safe_decode_bytes(raw_part, part.get_content_charset())
             if ctype == "text/plain":
                 plain_parts.append(text_val)
             elif ctype == "text/html":
@@ -291,8 +303,7 @@ def parse_raw_email(raw_eml: bytes, *, fallback_received_at: str = "") -> Parsed
             text_val = content if isinstance(content, str) else str(content)
         except Exception:
             raw_part = msg.get_payload(decode=True) or b""
-            charset = msg.get_content_charset() or "utf-8"
-            text_val = raw_part.decode(charset, errors="replace")
+            text_val = _safe_decode_bytes(raw_part, msg.get_content_charset())
         if ctype == "text/html":
             html_parts.append(text_val)
         else:

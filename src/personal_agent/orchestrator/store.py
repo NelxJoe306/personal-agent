@@ -64,15 +64,15 @@ class OrchestratorStore:
         conn = sqlite3.connect(str(self.db_path), timeout=15.0, isolation_level=None)
         conn.row_factory = sqlite3.Row
         try:
-            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("PRAGMA busy_timeout=15000;")
             conn.execute("PRAGMA foreign_keys=ON;")
-            conn.execute("PRAGMA busy_timeout=5000;")
             yield conn
         finally:
             conn.close()
 
     def _init_schema(self) -> None:
         with self._connect() as conn:
+            conn.execute("PRAGMA journal_mode=WAL;")
             conn.execute("BEGIN IMMEDIATE;")
             try:
                 conn.execute(
@@ -436,7 +436,7 @@ class OrchestratorStore:
         stale_rows = conn.execute(
             """
             SELECT * FROM orch_runs
-            WHERE status IN ('claimed', 'executing')
+            WHERE status IN ('claimed', 'executing', 'artifact_ready')
               AND lease_expires_at != ''
               AND lease_expires_at < ?;
             """,
@@ -464,28 +464,44 @@ class OrchestratorStore:
                 task_id=run.task_id,
                 run_id=run.id,
                 event_type="run.lease_expired",
-                payload={"attempt": run.attempt, "previous_owner": run.lease_owner},
+                payload={"attempt": run.attempt, "previous_owner": run.lease_owner, "previous_status": run.status.value},
                 idempotency_key=f"{run.id}:run.lease_expired",
                 now_iso=now_iso,
             )
             trow = conn.execute("SELECT * FROM orch_tasks WHERE id = ?;", (run.task_id,)).fetchone()
             if trow is not None:
                 task = self._decode_task(trow)
-                if task.status == TaskStatus.RUNNING and task.attempt_count >= task.max_attempts:
-                    assert_task_transition(task.status, TaskStatus.NEEDS_HUMAN)
-                    conn.execute(
-                        "UPDATE orch_tasks SET status = ?, updated_at = ? WHERE id = ?;",
-                        (TaskStatus.NEEDS_HUMAN.value, now_iso, task.id),
-                    )
-                    self._insert_event_tx(
-                        conn,
-                        task_id=task.id,
-                        run_id=run.id,
-                        event_type="task.needs_human",
-                        payload={"reason": "lease_expired_max_attempts", "attempts": task.attempt_count},
-                        idempotency_key=f"{task.id}:needs_human:attempt-{task.attempt_count}",
-                        now_iso=now_iso,
-                    )
+                if task.status in {TaskStatus.RUNNING, TaskStatus.VERIFYING}:
+                    if task.attempt_count >= task.max_attempts:
+                        assert_task_transition(task.status, TaskStatus.NEEDS_HUMAN)
+                        conn.execute(
+                            "UPDATE orch_tasks SET status = ?, updated_at = ? WHERE id = ?;",
+                            (TaskStatus.NEEDS_HUMAN.value, now_iso, task.id),
+                        )
+                        self._insert_event_tx(
+                            conn,
+                            task_id=task.id,
+                            run_id=run.id,
+                            event_type="task.needs_human",
+                            payload={"reason": "lease_expired_max_attempts", "attempts": task.attempt_count},
+                            idempotency_key=f"{task.id}:needs_human:attempt-{task.attempt_count}",
+                            now_iso=now_iso,
+                        )
+                    elif task.status == TaskStatus.VERIFYING:
+                        assert_task_transition(task.status, TaskStatus.RUNNING)
+                        conn.execute(
+                            "UPDATE orch_tasks SET status = ?, updated_at = ? WHERE id = ?;",
+                            (TaskStatus.RUNNING.value, now_iso, task.id),
+                        )
+                        self._insert_event_tx(
+                            conn,
+                            task_id=task.id,
+                            run_id=run.id,
+                            event_type="task.requeued_from_verifying",
+                            payload={"reason": "verifying_lease_expired", "attempt": run.attempt},
+                            idempotency_key=f"{run.id}:task.requeued_from_verifying",
+                            now_iso=now_iso,
+                        )
             expired_count += 1
         return expired_count
 
@@ -599,7 +615,7 @@ class OrchestratorStore:
                     SET lease_expires_at = ?
                     WHERE id = ?
                       AND lease_owner = ?
-                      AND status IN ('claimed', 'executing')
+                      AND status IN ('claimed', 'executing', 'artifact_ready')
                       AND lease_expires_at >= ?;
                     """,
                     (new_expiry, run_id, worker_id, now_iso),
@@ -685,11 +701,13 @@ class OrchestratorStore:
         worker_id: str,
         *,
         evidence: ExecutionEvidence,
+        verify_lease_seconds: int = DEFAULT_LEASE_SECONDS * 3,
         now: datetime | None = None,
     ) -> tuple[TaskRecord, RunRecord]:
         """Record execution proof and move run -> artifact_ready, task -> verifying (NEVER directly to done)."""
         now_dt = _now_utc(now)
         now_iso = _fmt_ts(now_dt)
+        verify_expires_iso = _fmt_ts(now_dt + timedelta(seconds=max(30, verify_lease_seconds)))
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE;")
             try:
@@ -700,15 +718,18 @@ class OrchestratorStore:
                 task = self._decode_task(trow)
                 assert_task_transition(task.status, TaskStatus.VERIFYING)
 
+                # Keep a bounded verification lease so a crash before record_verification_and_route is recoverable.
                 conn.execute(
                     """
                     UPDATE orch_runs
-                    SET status = ?, lease_owner = '', lease_expires_at = '',
+                    SET status = ?, lease_owner = ?, lease_expires_at = ?,
                         finished_at = ?, artifacts_hash = ?, evidence_json = ?
                     WHERE id = ?;
                     """,
                     (
                         RunStatus.ARTIFACT_READY.value,
+                        worker_id,
+                        verify_expires_iso,
                         now_iso,
                         evidence.artifacts_hash,
                         evidence.model_dump_json(),
