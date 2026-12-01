@@ -2,7 +2,9 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   formatQuotedPayload,
+  formatUserMessagePayload,
   parseQuotedMessage,
+  parseUserMessagePayload,
   storedMessagesToTurns,
 } from "../chatHistory";
 
@@ -60,4 +62,34 @@ test("storedMessagesToTurns groups mid-turn steers and preserves standalone push
   assert.equal(turns[1].steeredMessages?.[0].text, "顺便检查端口");
   assert.equal(turns[1].telemetry?.ttft_ms, 420);
   assert.equal(turns[1].telemetry?.cache_hit_rate, 80.0);
+});
+
+test("formatUserMessagePayload and parseUserMessagePayload round-trip attachments with and without body", () => {
+  const atts = [
+    { filename: "shot.png", artifact_id: "art_0123456789abcdef" },
+    { filename: "notes.md", artifact_id: "art_fedcba9876543210" },
+  ];
+
+  // Attachments + quote + body
+  const full = formatUserMessagePayload("引用段落", atts, "帮我分析这两份文件");
+  const parsedFull = parseUserMessagePayload(full);
+  assert.deepEqual(parsedFull.attachments, atts);
+  assert.equal(parsedFull.quote, "引用段落");
+  assert.equal(parsedFull.body, "帮我分析这两份文件");
+
+  // Attachments-only (no body text)
+  const imgOnly = formatUserMessagePayload("", [atts[0]], "");
+  const parsedImgOnly = parseUserMessagePayload(imgOnly);
+  assert.deepEqual(parsedImgOnly.attachments, [atts[0]]);
+  assert.equal(parsedImgOnly.quote, "");
+  assert.equal(parsedImgOnly.body, "");
+
+  // Stored history preserves userAttachments cleanly
+  const turns = storedMessagesToTurns([
+    { id: "u1", role: "user", text: imgOnly, timestamp: 1000 },
+    { id: "a1", role: "assistant", text: "这张图里是简历内容。", timestamp: 2000 },
+  ]);
+  assert.equal(turns.length, 1);
+  assert.equal(turns[0].userText, "");
+  assert.deepEqual(turns[0].userAttachments, [atts[0]]);
 });

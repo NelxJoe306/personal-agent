@@ -762,6 +762,7 @@ class AgentRuntime(_RuntimeMemoryAndFilesMixin):
             session_id=self.session.id,
             task_id=self.active_task_id,
             history_message_ids=self._window_message_ids,
+            active_bot_name=self.active_bot_name,
         )
 
     def _build_agent(

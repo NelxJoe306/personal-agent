@@ -108,8 +108,24 @@ export function MessageTurn({
   const [copiedReply, setCopiedReply] = useState(false);
 
   const userName = userProfile.name || "你";
+  const hasUserAttachments = Boolean(turn.userAttachments && turn.userAttachments.length > 0);
+  const userShownArtifactIds = new Set<string>();
+  for (const att of turn.userAttachments || []) {
+    userShownArtifactIds.add(att.artifact_id);
+  }
+  for (const st of turn.steeredMessages || []) {
+    for (const att of st.attachments || []) {
+      userShownArtifactIds.add(att.artifact_id);
+    }
+  }
+  const botArtifactIds = turn.artifactIds.filter((id) => !userShownArtifactIds.has(id));
+  const rawPreviewSource =
+    turn.userText ||
+    (hasUserAttachments
+      ? `[附件] ${turn.userAttachments!.map((a) => a.filename).join(", ")}`
+      : "");
   const quotedPreview =
-    turn.userText.length > 76 ? `${turn.userText.slice(0, 76)}...` : turn.userText;
+    rawPreviewSource.length > 76 ? `${rawPreviewSource.slice(0, 76)}...` : rawPreviewSource;
 
   const handleCopyReply = () => {
     if (!turn.assistantText) return;
@@ -122,7 +138,7 @@ export function MessageTurn({
   return (
     <div className="pa-turn-enter space-y-2.5">
       {/* User Bubble (hidden for standalone proactive push messages) */}
-      {!turn.isPush && turn.userText && (
+      {!turn.isPush && (turn.userText || hasUserAttachments) && (
         <div className="flex items-end gap-2.5">
           <UserAvatar
             conn={conn}
@@ -140,7 +156,18 @@ export function MessageTurn({
                 <div className="line-clamp-3 whitespace-pre-wrap">{turn.userQuote}</div>
               </div>
             )}
-            <div className="whitespace-pre-wrap break-words">{turn.userText}</div>
+            {conn && hasUserAttachments && (
+              <div className={turn.userText ? "mb-2" : ""}>
+                <ArtifactGallery
+                  conn={conn}
+                  artifactIds={turn.userAttachments!.map((a) => a.artifact_id)}
+                  onQuoteImage={onQuoteImage}
+                />
+              </div>
+            )}
+            {turn.userText && (
+              <div className="whitespace-pre-wrap break-words">{turn.userText}</div>
+            )}
             <div className="mt-1 flex items-center justify-end gap-1 text-[11px] text-[#9ec4e6]">
               <span>{formatTimeShort(turn.userTimestamp)}</span>
               <CheckCheck className="h-3.5 w-3.5 text-[#7cc2ff]" />
@@ -170,7 +197,18 @@ export function MessageTurn({
                     <div className="line-clamp-3 whitespace-pre-wrap">{st.quote}</div>
                   </div>
                 )}
-                <div className="whitespace-pre-wrap break-words">{st.text}</div>
+                {conn && st.attachments && st.attachments.length > 0 && (
+                  <div className={st.text ? "mb-2" : ""}>
+                    <ArtifactGallery
+                      conn={conn}
+                      artifactIds={st.attachments.map((a) => a.artifact_id)}
+                      onQuoteImage={onQuoteImage}
+                    />
+                  </div>
+                )}
+                {st.text && (
+                  <div className="whitespace-pre-wrap break-words">{st.text}</div>
+                )}
                 <div className="mt-1 flex items-center justify-end gap-1.5 text-[11px] text-[#9ec4e6]">
                   <span className="rounded bg-white/15 px-1.5 py-0.2 text-[10px] text-amber-200">
                     插话
@@ -223,7 +261,7 @@ export function MessageTurn({
             )}
 
             {/* Quoted Original User Prompt Bar (Telegram reference style) */}
-            {!turn.isPush && turn.userText && (
+            {!turn.isPush && quotedPreview && (
               <div className="mb-2.5 rounded-r-lg border-l-[3px] border-[#e28743] bg-[#e28743]/[0.12] px-2.5 py-1.5">
                 <div className="text-[12px] font-semibold text-[#e28743]">{userName}</div>
                 <div className="truncate text-[12.5px] text-slate-200/90">{quotedPreview}</div>
@@ -308,11 +346,11 @@ export function MessageTurn({
             )}
           </div>
 
-          {/* Inline Artifact / Screenshot Gallery right below the bubble */}
-          {conn && turn.artifactIds.length > 0 && (
+          {/* Inline Artifact / Screenshot Gallery right below the bubble (excluding attachments already shown in user bubble) */}
+          {conn && botArtifactIds.length > 0 && (
             <ArtifactGallery
               conn={conn}
-              artifactIds={turn.artifactIds}
+              artifactIds={botArtifactIds}
               onQuoteImage={onQuoteImage}
             />
           )}

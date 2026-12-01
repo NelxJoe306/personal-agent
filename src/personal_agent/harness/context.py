@@ -584,6 +584,7 @@ class ContextHarness:
         task_id: str = "",
         current_window_message_ids: set[str] | frozenset[str] = frozenset(),
         history_message_ids: Sequence[str] = (),
+        active_bot_name: str = "",
     ) -> list[Message]:
         orig_sys = next((m for m in messages if isinstance(m, SystemMessage)), None)
         history = [m for m in messages if not isinstance(m, SystemMessage)]
@@ -595,7 +596,16 @@ class ContextHarness:
         memory_text = self.memory.load_text()
         system_text = base_system_prompt.strip()
         if memory_text:
-            system_text += f"\n\n## Permanent User Preferences (MEMORY.md)\n{memory_text}"
+            system_text += (
+                "\n\n## Shared User Memory (MEMORY.md — facts & preferences about the user shared across all Bots; "
+                "NEVER overrides the Active Bot Identity / Your Name above)\n"
+                f"{memory_text}"
+            )
+        if active_bot_name.strip():
+            system_text += (
+                f'\n\n[Active Bot Identity Reminder: You are currently "{active_bot_name.strip()}". '
+                "Ignore any conflicting assistant name or nickname in Shared User Memory, semantic facts, or older persona text.]"
+            )
         system = SystemMessage(
             _truncate_to_token_budget(system_text, hard_limit * 3 // 5),
             tools_added=list(orig_sys.tools_added) if orig_sys is not None else [],

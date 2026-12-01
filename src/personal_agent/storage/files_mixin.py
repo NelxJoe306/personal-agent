@@ -199,46 +199,98 @@ class _FileAndAuditMixin:
 
             sess_list = sorted(scoped_sessions)
             sess_ph = ",".join("?" for _ in sess_list)
+            # Only redact by shared content-addressed artifact_id when no other active binding in scope still references it
+            has_other_active_artifact = (
+                conn.execute(
+                    f"""
+                    SELECT 1 FROM file_bindings
+                    WHERE session_id IN ({sess_ph})
+                      AND artifact_id = ?
+                      AND status = 'active'
+                    LIMIT 1;
+                    """,
+                    (*sess_list, binding.artifact_id),
+                ).fetchone()
+                is not None
+            )
 
-            rows = conn.execute(
-                f"""
-                WITH legacy_reads AS (
-                    SELECT result.session_id, result.seq,
-                           (SELECT MIN(next_msg.seq) FROM ledger_messages next_msg
-                            WHERE next_msg.session_id = result.session_id
-                              AND next_msg.seq > result.seq
-                              AND next_msg.role = 'user') AS next_turn
-                    FROM ledger_messages result
-                    WHERE result.session_id IN ({sess_ph})
-                      AND result.role = 'tool_result'
-                      AND (instr(result.payload_json, ?) > 0 OR instr(result.payload_json, ?) > 0)
-                )
-                SELECT message.id, message.payload_json
-                FROM ledger_messages message
-                WHERE message.session_id IN ({sess_ph})
-                  AND message.role IN ('tool_result', 'assistant')
-                  AND (
-                      message.id IN (SELECT message_id FROM ledger_file_sources WHERE binding_id = ?)
-                      OR instr(message.payload_json, ?) > 0
-                      OR instr(message.payload_json, ?) > 0
-                      OR EXISTS (
-                          SELECT 1 FROM legacy_reads
-                          WHERE legacy_reads.session_id = message.session_id
-                            AND message.seq >= legacy_reads.seq
-                            AND (legacy_reads.next_turn IS NULL OR message.seq < legacy_reads.next_turn)
-                      )
-                  );
-                """,
-                (
-                    *sess_list,
-                    binding.id,
-                    binding.artifact_id,
-                    *sess_list,
-                    binding.id,
-                    binding.id,
-                    binding.artifact_id,
-                ),
-            ).fetchall()
+            if has_other_active_artifact:
+                rows = conn.execute(
+                    f"""
+                    WITH legacy_reads AS (
+                        SELECT result.session_id, result.seq,
+                               (SELECT MIN(next_msg.seq) FROM ledger_messages next_msg
+                                WHERE next_msg.session_id = result.session_id
+                                  AND next_msg.seq > result.seq
+                                  AND next_msg.role = 'user') AS next_turn
+                        FROM ledger_messages result
+                        WHERE result.session_id IN ({sess_ph})
+                          AND result.role = 'tool_result'
+                          AND instr(result.payload_json, ?) > 0
+                    )
+                    SELECT message.id, message.payload_json
+                    FROM ledger_messages message
+                    WHERE message.session_id IN ({sess_ph})
+                      AND message.role IN ('tool_result', 'assistant')
+                      AND (
+                          message.id IN (SELECT message_id FROM ledger_file_sources WHERE binding_id = ?)
+                          OR instr(message.payload_json, ?) > 0
+                          OR EXISTS (
+                              SELECT 1 FROM legacy_reads
+                              WHERE legacy_reads.session_id = message.session_id
+                                AND message.seq >= legacy_reads.seq
+                                AND (legacy_reads.next_turn IS NULL OR message.seq < legacy_reads.next_turn)
+                          )
+                      );
+                    """,
+                    (
+                        *sess_list,
+                        binding.id,
+                        *sess_list,
+                        binding.id,
+                        binding.id,
+                    ),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    f"""
+                    WITH legacy_reads AS (
+                        SELECT result.session_id, result.seq,
+                               (SELECT MIN(next_msg.seq) FROM ledger_messages next_msg
+                                WHERE next_msg.session_id = result.session_id
+                                  AND next_msg.seq > result.seq
+                                  AND next_msg.role = 'user') AS next_turn
+                        FROM ledger_messages result
+                        WHERE result.session_id IN ({sess_ph})
+                          AND result.role = 'tool_result'
+                          AND (instr(result.payload_json, ?) > 0 OR instr(result.payload_json, ?) > 0)
+                    )
+                    SELECT message.id, message.payload_json
+                    FROM ledger_messages message
+                    WHERE message.session_id IN ({sess_ph})
+                      AND message.role IN ('tool_result', 'assistant')
+                      AND (
+                          message.id IN (SELECT message_id FROM ledger_file_sources WHERE binding_id = ?)
+                          OR instr(message.payload_json, ?) > 0
+                          OR instr(message.payload_json, ?) > 0
+                          OR EXISTS (
+                              SELECT 1 FROM legacy_reads
+                              WHERE legacy_reads.session_id = message.session_id
+                                AND message.seq >= legacy_reads.seq
+                                AND (legacy_reads.next_turn IS NULL OR message.seq < legacy_reads.next_turn)
+                          )
+                      );
+                    """,
+                    (
+                        *sess_list,
+                        binding.id,
+                        binding.artifact_id,
+                        *sess_list,
+                        binding.id,
+                        binding.id,
+                        binding.artifact_id,
+                    ),
+                ).fetchall()
             for row in rows:
                 payload = json.loads(str(row["payload_json"]))
                 if "message" not in payload:

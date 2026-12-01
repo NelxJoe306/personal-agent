@@ -38,7 +38,7 @@ import {
   uploadFile,
 } from "@/lib/api";
 import {
-  formatQuotedPayload,
+  formatUserMessagePayload,
   friendlyToolStatus,
   storedMessagesToTurns,
 } from "@/lib/chatHistory";
@@ -52,8 +52,10 @@ import type {
   ConnectionInfo,
   HomeDashboardData,
   ModelsResponse,
+  PendingAttachment,
   ServerStatus,
   TurnTelemetry,
+  UserAttachmentRef,
   UserProfile,
 } from "@/lib/types";
 import { BotAvatar } from "./BotAvatar";
@@ -102,6 +104,9 @@ export function ChatWorkspace() {
   const [turnsByBot, setTurnsByBot] = useState<Record<string, ChatTurn[]>>({});
   const [busyByBot, setBusyByBot] = useState<Record<string, boolean>>({});
   const [liveStatusByBot, setLiveStatusByBot] = useState<Record<string, string>>({});
+  const [pendingAttachmentsByBot, setPendingAttachmentsByBot] = useState<
+    Record<string, PendingAttachment[]>
+  >({});
   const [input, setInput] = useState("");
   const [quotedDraft, setQuotedDraft] = useState("");
   const [attachOpen, setAttachOpen] = useState(false);
@@ -139,6 +144,22 @@ export function ChatWorkspace() {
   );
   const activeBotBusy = activeBotId ? Boolean(busyByBot[activeBotId]) : false;
   const liveHeaderStatus = activeBotId ? liveStatusByBot[activeBotId] || "" : "";
+  const pendingAttachments = useMemo(
+    () => (activeBotId ? pendingAttachmentsByBot[activeBotId] || [] : []),
+    [activeBotId, pendingAttachmentsByBot]
+  );
+  // Drafts are kept purely client-side until send, so attachedFiles strictly reflects already-sent session files
+  const sessionFiles = attachedFiles;
+
+  // Revoke any draft object URLs on unmount
+  const pendingUrlsRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    const urls = pendingUrlsRef.current;
+    return () => {
+      for (const u of urls) URL.revokeObjectURL(u);
+      urls.clear();
+    };
+  }, []);
 
   const updateBotTurn = useCallback(
     (botId: string, turnId: string, fn: (t: ChatTurn) => ChatTurn) => {
@@ -680,24 +701,83 @@ export function ChatWorkspace() {
   };
 
   const handleSend = async (overrideText?: string) => {
+    if (!conn || !activeBot || uploadingRef.current) return;
     const rawText = (overrideText ?? input).trim();
-    if (!rawText || !conn || !activeBot) return;
-
     const targetBotId = activeBot.id;
+    const draftAttachments =
+      overrideText === undefined ? pendingAttachmentsByBot[targetBotId] || [] : [];
+    if (!rawText && draftAttachments.length === 0) return;
+
+    setActionError("");
+    const userAttachments: UserAttachmentRef[] = [];
+    if (draftAttachments.length > 0) {
+      uploadingRef.current = true;
+      setAttachSubmitting(true);
+      try {
+        for (const draft of draftAttachments) {
+          if (draft.kind === "file" && draft.file) {
+            const b64 = await fileToBase64(draft.file);
+            const bound = await uploadFile(
+              conn,
+              draft.filename,
+              b64,
+              draft.mime || draft.file.type || "",
+              targetBotId
+            );
+            userAttachments.push({
+              filename: bound.filename,
+              artifact_id: bound.artifact_id,
+              mime: bound.mime || draft.mime,
+            });
+          } else if (draft.kind === "path" && draft.relPath) {
+            const bound = await attachFile(conn, draft.relPath, targetBotId);
+            userAttachments.push({
+              filename: bound.filename,
+              artifact_id: bound.artifact_id,
+              mime: bound.mime,
+            });
+          }
+        }
+        const refreshed = await listFiles(conn, targetBotId);
+        setAttachedFiles(refreshed.files);
+      } catch (err) {
+        setActionError(err instanceof Error ? err.message : "上传附件失败，请检查后重试");
+        return;
+      } finally {
+        uploadingRef.current = false;
+        setAttachSubmitting(false);
+      }
+    }
+
     const quote = quotedDraft.trim();
-    const wireMessage = formatQuotedPayload(quote, rawText);
+    const wireMessage = formatUserMessagePayload(quote, userAttachments, rawText);
     const nowMs = Date.now();
     const wasBusy = Boolean(busyByBotRef.current[targetBotId]);
 
-    if (overrideText === undefined) setInput("");
+    if (overrideText === undefined) {
+      setInput("");
+      if (draftAttachments.length > 0) {
+        for (const att of draftAttachments) {
+          if (att.previewUrl) {
+            URL.revokeObjectURL(att.previewUrl);
+            pendingUrlsRef.current.delete(att.previewUrl);
+          }
+        }
+        setPendingAttachmentsByBot((prev) => ({ ...prev, [targetBotId]: [] }));
+      }
+    }
     setQuotedDraft("");
     setSelectionPopup(null);
-    setActionError("");
     pinnedRef.current = true;
 
     if (wasBusy) {
       // Mid-turn steering: immediately render user interjection without aborting the active turn
-      const steerItem = { text: rawText, quote: quote || undefined, timestamp: nowMs };
+      const steerItem = {
+        text: rawText,
+        quote: quote || undefined,
+        attachments: userAttachments.length > 0 ? userAttachments : undefined,
+        timestamp: nowMs,
+      };
       updateBotTurn(targetBotId, "", (t) => ({
         ...t,
         steeredMessages: [...(t.steeredMessages || []), steerItem],
@@ -730,6 +810,7 @@ export function ChatWorkspace() {
                   id: res.turn_id,
                   userText: rawText,
                   userQuote: quote || undefined,
+                  userAttachments: userAttachments.length > 0 ? userAttachments : undefined,
                   userTimestamp: nowMs,
                   assistantText: "",
                   assistantTimestamp: nowMs,
@@ -754,6 +835,7 @@ export function ChatWorkspace() {
       id: tempId,
       userText: rawText,
       userQuote: quote || undefined,
+      userAttachments: userAttachments.length > 0 ? userAttachments : undefined,
       userTimestamp: nowMs,
       assistantText: "",
       assistantTimestamp: nowMs,
@@ -831,53 +913,76 @@ export function ChatWorkspace() {
     }
   };
 
-  const handleAttachSubmit = async (e: React.FormEvent) => {
+  const handleAttachSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!conn || attachSubmitting) return;
+    if (!activeBotId || attachSubmitting) return;
     const rel = attachPathInput.trim();
     if (!rel) return;
-    const targetBotId = activeBotId || undefined;
-    setAttachSubmitting(true);
+    const cleanName = rel.replace(/\\/g, "/").split("/").pop() || rel;
     setActionError("");
-    try {
-      await attachFile(conn, rel, targetBotId);
-      const res = await listFiles(conn, targetBotId);
-      setAttachedFiles(res.files);
-      setAttachPathInput("");
-      setAttachOpen(false);
-    } catch (err) {
-      setActionError(err instanceof Error ? err.message : "附加文件失败");
-    } finally {
-      setAttachSubmitting(false);
-    }
+    setPendingAttachmentsByBot((prev) => ({
+      ...prev,
+      [activeBotId]: [
+        ...(prev[activeBotId] || []),
+        {
+          draftId: `draft-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+          kind: "path",
+          filename: cleanName,
+          relPath: rel,
+        },
+      ],
+    }));
+    setAttachPathInput("");
+    setAttachOpen(false);
   };
 
-  const handleUploadFiles = async (files: File[]) => {
-    if (!conn || files.length === 0 || uploadingRef.current) return;
-    const targetBotId = activeBotId || undefined;
-    uploadingRef.current = true;
-    setAttachSubmitting(true);
+  const handleUploadFiles = (files: File[]) => {
+    if (!activeBotId || files.length === 0) return;
     setActionError("");
-    try {
-      for (const file of files) {
-        if (file.size > MAX_UPLOAD_BYTES) {
-          throw new Error(`文件 "${file.name}" 超过 10 MiB 大小限制。`);
-        }
-        const b64 = await fileToBase64(file);
-        const safeName =
-          file.name && file.name !== "image.png"
-            ? file.name
-            : `clipboard-${new Date().toISOString().replace(/[:.]/g, "-")}.png`;
-        await uploadFile(conn, safeName, b64, file.type || "", targetBotId);
+    const addedDrafts: PendingAttachment[] = [];
+    for (const file of files) {
+      if (file.size > MAX_UPLOAD_BYTES) {
+        setActionError(`文件 "${file.name}" 超过 10 MiB 大小限制。`);
+        return;
       }
-      const res = await listFiles(conn, targetBotId);
-      setAttachedFiles(res.files);
-      setAttachOpen(false);
-    } catch (err) {
-      setActionError(err instanceof Error ? err.message : "上传附件失败");
-    } finally {
-      uploadingRef.current = false;
-      setAttachSubmitting(false);
+      const safeName =
+        file.name && file.name !== "image.png"
+          ? file.name
+          : `clipboard-${new Date().toISOString().replace(/[:.]/g, "-")}.png`;
+      let previewUrl: string | undefined;
+      if ((file.type && file.type.startsWith("image/")) || /\.(png|jpe?g|webp|gif)$/i.test(safeName)) {
+        previewUrl = URL.createObjectURL(file);
+        pendingUrlsRef.current.add(previewUrl);
+      }
+      addedDrafts.push({
+        draftId: `draft-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        kind: "file",
+        filename: safeName,
+        file,
+        mime: file.type || undefined,
+        previewUrl,
+      });
+    }
+    if (addedDrafts.length > 0) {
+      setPendingAttachmentsByBot((prev) => ({
+        ...prev,
+        [activeBotId]: [...(prev[activeBotId] || []), ...addedDrafts],
+      }));
+    }
+    setAttachOpen(false);
+  };
+
+  const handleRemovePendingAttachment = (att: PendingAttachment) => {
+    // Pure client-side draft removal: never touches backend file_bindings or chat history
+    if (att.previewUrl) {
+      URL.revokeObjectURL(att.previewUrl);
+      pendingUrlsRef.current.delete(att.previewUrl);
+    }
+    if (activeBotId) {
+      setPendingAttachmentsByBot((prev) => ({
+        ...prev,
+        [activeBotId]: (prev[activeBotId] || []).filter((item) => item.draftId !== att.draftId),
+      }));
     }
   };
 
@@ -907,14 +1012,32 @@ export function ChatWorkspace() {
     }
   };
 
-  const handleRevoke = async (bindingId: string) => {
+  const handleRevokeSessionFile = async (bindingId: string, filename: string) => {
     if (!conn) return;
+    if (
+      typeof window !== "undefined" &&
+      !window.confirm(
+        `确定要隐私撤回「${filename}」吗？\n\n撤回会同时从上下文及引用该文件的历史回复中脱敏抹除（显示为 [REDACTED]）。`
+      )
+    ) {
+      return;
+    }
     const targetBotId = activeBotId || undefined;
     try {
       setActionError("");
       await revokeFile(conn, bindingId, targetBotId);
       const res = await listFiles(conn, targetBotId);
       setAttachedFiles(res.files);
+      if (targetBotId && !busyByBotRef.current[targetBotId]) {
+        const act = await activateBot(conn, targetBotId);
+        setTurnsByBot((prev) => ({
+          ...prev,
+          [targetBotId]: storedMessagesToTurns(
+            act.messages,
+            act.context_window || 1_000_000
+          ),
+        }));
+      }
     } catch (err) {
       setActionError(err instanceof Error ? err.message : "撤销文件绑定失败");
     }
@@ -1383,8 +1506,10 @@ export function ChatWorkspace() {
               onInputChange={setInput}
               quotedDraft={quotedDraft}
               onClearQuote={() => setQuotedDraft("")}
-              attachedFiles={attachedFiles}
-              onRevokeFile={(id) => void handleRevoke(id)}
+              pendingAttachments={pendingAttachments}
+              onRemovePendingAttachment={(att) => void handleRemovePendingAttachment(att)}
+              sessionFiles={sessionFiles}
+              onRevokeSessionFile={(id, name) => void handleRevokeSessionFile(id, name)}
               attachOpen={attachOpen}
               onToggleAttachOpen={() => setAttachOpen((v) => !v)}
               onCloseAttach={() => setAttachOpen(false)}

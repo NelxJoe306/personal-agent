@@ -1,7 +1,9 @@
 import { extractArtifactIds } from "./sse";
-import type { ChatTurn, StoredMessage, TurnTelemetry } from "./types";
+import type { ChatTurn, StoredMessage, TurnTelemetry, UserAttachmentRef } from "./types";
 
-const QUOTE_PREFIX_RE = /^\[引用\]\n((?:> .*\n)+)\n([\s\S]*)$/;
+const ATTACHMENTS_PREFIX_RE = /^\[附件\]\n((?:- [^\n]+(?:\n|$))+)(?:\n)?([\s\S]*)$/;
+const ATTACHMENT_LINE_RE = /^- (.+?)\s+\((art_[0-9a-f]{16})\)$/;
+const QUOTE_PREFIX_RE = /^\[引用\]\n((?:> [^\n]*(?:\n|$))+)(?:\n)?([\s\S]*)$/;
 
 export function friendlyToolStatus(toolName: string, shortArg = ""): string {
   const n = toolName.toLowerCase();
@@ -37,6 +39,56 @@ export function formatQuotedPayload(quote: string, body: string): string {
     .map((l) => `> ${l}`)
     .join("\n");
   return `[引用]\n${quotedLines}\n\n${body}`;
+}
+
+export function formatUserMessagePayload(
+  quote: string,
+  attachments: UserAttachmentRef[],
+  body: string
+): string {
+  const parts: string[] = [];
+  if (attachments.length > 0) {
+    const lines = attachments.map((a) => `- ${a.filename} (${a.artifact_id})`);
+    parts.push(`[附件]\n${lines.join("\n")}`);
+  }
+  const cleanQ = quote.trim();
+  if (cleanQ) {
+    const quotedLines = cleanQ
+      .split(/\r?\n/)
+      .map((l) => `> ${l}`)
+      .join("\n");
+    parts.push(`[引用]\n${quotedLines}`);
+  }
+  const cleanBody = body.trim();
+  if (cleanBody) {
+    parts.push(cleanBody);
+  }
+  return parts.join("\n\n");
+}
+
+export function parseUserMessagePayload(raw: string): {
+  quote: string;
+  attachments: UserAttachmentRef[];
+  body: string;
+} {
+  let rest = raw;
+  const attachments: UserAttachmentRef[] = [];
+  const attMatch = rest.match(ATTACHMENTS_PREFIX_RE);
+  if (attMatch) {
+    for (const line of attMatch[1].split("\n")) {
+      const m = line.trim().match(ATTACHMENT_LINE_RE);
+      if (m) {
+        attachments.push({ filename: m[1].trim(), artifact_id: m[2] });
+      }
+    }
+    rest = attMatch[2] || "";
+  }
+  const quoted = parseQuotedMessage(rest);
+  return {
+    quote: quoted.quote,
+    attachments,
+    body: quoted.body,
+  };
 }
 
 export function storedMessagesToTurns(
@@ -104,7 +156,7 @@ export function storedMessagesToTurns(
 
   for (const m of messages) {
     if (m.role === "user") {
-      const parsed = parseQuotedMessage(m.text || "");
+      const parsed = parseUserMessagePayload(m.text || "");
       // Consecutive UserMessage within a short window before any assistant/tool output represents a persisted mid-turn steer
       const msgTs = m.timestamp || 0;
       const withinSteerWindow =
@@ -121,6 +173,7 @@ export function storedMessagesToTurns(
           {
             text: parsed.body,
             quote: parsed.quote || undefined,
+            attachments: parsed.attachments.length > 0 ? parsed.attachments : undefined,
             timestamp: m.timestamp || Date.now(),
           },
         ];
@@ -132,6 +185,7 @@ export function storedMessagesToTurns(
         id: m.id || `hist-${seq}`,
         userText: parsed.body,
         userQuote: parsed.quote || undefined,
+        userAttachments: parsed.attachments.length > 0 ? parsed.attachments : undefined,
         userTimestamp: m.timestamp || Date.now(),
         assistantText: "",
         assistantTimestamp: m.timestamp || Date.now(),
