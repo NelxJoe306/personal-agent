@@ -580,3 +580,36 @@ async def test_context_harness_preserves_tool_declarations_and_syncs_response_mo
         assert "Active Model (API): deepseek/deepseek-flash" in provider.seen_systems[-1]
     finally:
         await runtime.aclose()
+
+
+def test_ledger_recall_preserves_preview_beyond_100_chars(tmp_path: Path) -> None:
+    """3-way ledger recall should keep up to 240 chars so technical identifiers past char 100 are not cut off."""
+    paths = AgentPaths(home=tmp_path / "agent_home")
+    store = SQLiteSessionStore(paths.database_path, workspace=tmp_path)
+    blobs = LocalBlobStore(paths.blobs_dir)
+    harness = ContextHarness(
+        store=store,
+        blobs=blobs,
+        memory_md_path=paths.memory_md_path,
+        topics_dir=paths.topics_dir,
+        context_window=10_000,
+    )
+    prior_session = store.create_session(tmp_path, title="Prior")
+    long_fact = (
+        "Architecture note [N2_hash]: For object migration v3 across all shard namespaces, "
+        "the canonical digest prefix tag is SHA256-GLX-904."
+    )
+    assert len(long_fact) > 120
+    store.append_messages(prior_session.id, [UserMessage(long_fact)])
+
+    cur_session = store.create_session(tmp_path, title="Current")
+    built = harness.build_context(
+        [UserMessage("What is the canonical digest prefix tag for object migration v3?")],
+        base_system_prompt="base",
+        session_id=cur_session.id,
+    )
+    ref_block = next(
+        (m.content for m in built[1:] if isinstance(m, UserMessage) and isinstance(m.content, str) and m.content.startswith("Reference material")),
+        "",
+    )
+    assert "SHA256-GLX-904" in ref_block
