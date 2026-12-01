@@ -508,7 +508,8 @@ class OrchestratorWorker:
             )
             return RunOutcome(task.id, run.id, run.attempt, task.status, RunStatus.ABANDONED, str(lease_exc))
 
-        # Independent read-only verification (Stage 2 of Triple Hard Checks)
+        # Independent read-only verification (Stage 2 of Triple Hard Checks).
+        # Keep renewing the artifact_ready lease while acceptance checks run (checks can take up to 1800s).
         self._emit_subagent(
             subagent_index=subagent_index,
             task_id=task.id,
@@ -518,14 +519,53 @@ class OrchestratorWorker:
             kind="verifying",
             status="verifying",
         )
+        verify_stop = asyncio.Event()
+        verify_lease_lost = asyncio.Event()
+        verify_task = asyncio.create_task(
+            self.verifier.verify(task, run, handle, started_at_epoch=started_epoch)
+        )
+        verify_hb = asyncio.create_task(
+            self._heartbeat_loop(run.id, verify_task, verify_lease_lost, verify_stop)
+        )
         try:
-            verdict = await self.verifier.verify(task, run, handle, started_at_epoch=started_epoch)
+            verdict = await verify_task
+            verify_stop.set()
+            await asyncio.gather(verify_hb, return_exceptions=True)
             task, run = await asyncio.to_thread(
                 self.store.record_verification_and_route,
                 run.id,
                 verdict,
             )
+        except asyncio.CancelledError:
+            verify_stop.set()
+            await asyncio.gather(verify_hb, return_exceptions=True)
+            if verify_lease_lost.is_set():
+                if self.cleanup_on_failure:
+                    await self._cleanup_worktree_locked(mgr, repo_path, handle.path, branch=handle.branch, delete_branch=True)
+                latest_task = await asyncio.to_thread(self.store.get_task, task.id)
+                msg = "Verification lease lost; self-stopped without recording verdict."
+                self._emit_subagent(
+                    subagent_index=subagent_index,
+                    task_id=task.id,
+                    run_id=run.id,
+                    attempt=run.attempt,
+                    title=task.spec.title,
+                    kind="finished",
+                    text=msg,
+                    status="abandoned",
+                )
+                return RunOutcome(
+                    task.id,
+                    run.id,
+                    run.attempt,
+                    latest_task.status if latest_task is not None else task.status,
+                    RunStatus.ABANDONED,
+                    msg,
+                )
+            raise
         except Exception as exc:
+            verify_stop.set()
+            await asyncio.gather(verify_hb, return_exceptions=True)
             err_detail = f"Independent verifier failed: {type(exc).__name__}: {exc}"
             task = await asyncio.to_thread(
                 self.store.transition_task,

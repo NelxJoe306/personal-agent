@@ -6,6 +6,32 @@ import { fetchArtifactBlob } from "@/lib/api";
 import type { BotAvatarShape, ConnectionInfo } from "@/lib/types";
 
 const avatarCache = new Map<string, string>();
+const avatarInFlight = new Map<string, Promise<string | null>>();
+
+function loadAvatarUrl(conn: ConnectionInfo, artifactId: string, cacheKey: string): Promise<string | null> {
+  const existing = avatarCache.get(cacheKey);
+  if (existing) {
+    return Promise.resolve(existing);
+  }
+  const pending = avatarInFlight.get(cacheKey);
+  if (pending) {
+    return pending;
+  }
+  const req = fetchArtifactBlob(conn, artifactId)
+    .then(({ blob }) => {
+      const already = avatarCache.get(cacheKey);
+      if (already) return already;
+      const created = URL.createObjectURL(blob);
+      avatarCache.set(cacheKey, created);
+      return created;
+    })
+    .catch(() => null)
+    .finally(() => {
+      avatarInFlight.delete(cacheKey);
+    });
+  avatarInFlight.set(cacheKey, req);
+  return req;
+}
 
 function useAvatarUrl(conn: ConnectionInfo | null, artifactId?: string): string | null {
   const cacheKey = conn && artifactId ? `${conn.url}|${artifactId}` : "";
@@ -22,16 +48,9 @@ function useAvatarUrl(conn: ConnectionInfo | null, artifactId?: string): string 
       return;
     }
     let active = true;
-    fetchArtifactBlob(conn, artifactId)
-      .then(({ blob }) => {
-        if (!active) return;
-        const created = URL.createObjectURL(blob);
-        avatarCache.set(cacheKey, created);
-        setUrl(created);
-      })
-      .catch(() => {
-        if (active) setUrl(null);
-      });
+    void loadAvatarUrl(conn, artifactId, cacheKey).then((resolved) => {
+      if (active) setUrl(resolved);
+    });
     return () => {
       active = false;
     };

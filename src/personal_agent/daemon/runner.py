@@ -392,6 +392,17 @@ class PersonalAgentDaemon:
                 result=str(outcome),
                 success=True,
             )
+        except asyncio.CancelledError:
+            try:
+                await asyncio.to_thread(
+                    self.store.mark_approval_executed,
+                    approval.id,
+                    result="Cancelled during execution",
+                    success=False,
+                )
+            except Exception:
+                logger.warning("Failed to mark cancelled approval %s as failed", approval.id, exc_info=True)
+            raise
         except Exception as exc:
             await asyncio.to_thread(
                 self.store.mark_approval_executed,
@@ -414,12 +425,21 @@ class PersonalAgentDaemon:
 
     async def run_forever(self, stop_event: asyncio.Event) -> None:
         self.lock.acquire()
-        # Crash recovery: since we hold the exclusive OS kernel lock, any leftover 'processing' rows are orphaned.
+        # Crash recovery: since we hold the exclusive OS kernel lock, any leftover 'processing' rows or 'executing' approvals are orphaned.
         reclaimed = await asyncio.to_thread(self.store.reclaim_stale_events, force_all_processing=True)
         if reclaimed:
             logger.info("Reclaimed %d stale processing event(s) on daemon startup.", reclaimed)
+        reclaimed_approvals = await asyncio.to_thread(
+            self.store.reclaim_stale_executing_approvals, force_all_executing=True
+        )
+        if reclaimed_approvals:
+            logger.warning(
+                "Marked %d orphaned executing approval(s) as failed on daemon startup.",
+                reclaimed_approvals,
+            )
 
         bg_tasks: list[asyncio.Task[Any]] = []
+        reported_dead: set[str] = set()
         try:
             for ingestor in self.ingestors:
                 bg_tasks.append(
@@ -437,6 +457,13 @@ class PersonalAgentDaemon:
                 )
 
             while not stop_event.is_set():
+                for t in bg_tasks:
+                    if t.done() and t.get_name() not in reported_dead:
+                        reported_dead.add(t.get_name())
+                        if not t.cancelled():
+                            exc = t.exception()
+                            if exc is not None:
+                                logger.error("Daemon background task '%s' crashed: %s", t.get_name(), exc)
                 await asyncio.to_thread(self.store.reclaim_stale_events)
                 work = await self.run_once()
                 if work == 0:

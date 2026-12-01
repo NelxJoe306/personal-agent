@@ -197,6 +197,7 @@ class BotStore:
         self._lock = threading.RLock()
         self._cache_stat: tuple[int, int] | None = None
         self._cache_payload: tuple[UserProfile, list[BotProfile]] | None = None
+        self._failed_migration_stat: tuple[int, int] | None = None
 
     def _quarantine_corrupt_file(self, reason: str) -> None:
         if not self.config_path.is_file():
@@ -307,24 +308,35 @@ class BotStore:
                 except OSError:
                     self._invalidate_cache()
             version, user, bots = self._read_raw()
+            file_stat: tuple[int, int] | None = None
+            if self.config_path.is_file():
+                try:
+                    st = self.config_path.stat()
+                    file_stat = (st.st_mtime_ns, st.st_size)
+                except OSError:
+                    file_stat = None
             dirty = not self.config_path.is_file()
             migration_ok = True
             if version < BOTS_SCHEMA_VERSION:
-                bots, migration_ok = self._migrate_v1_merge_digest_into_chief(bots)
-                if migration_ok:
-                    dirty = True
+                if file_stat is not None and file_stat == self._failed_migration_stat:
+                    migration_ok = False
+                else:
+                    bots, migration_ok = self._migrate_v1_merge_digest_into_chief(bots)
+                    if migration_ok:
+                        self._failed_migration_stat = None
+                        dirty = True
+                    else:
+                        self._failed_migration_stat = file_stat
             for bot in bots:
                 if self._ensure_bot_session(bot):
                     dirty = True
             if dirty and migration_ok:
                 self._save(user, bots)
-            elif migration_ok and self.config_path.is_file():
-                try:
-                    st = self.config_path.stat()
-                    self._cache_stat = (st.st_mtime_ns, st.st_size)
-                    self._cache_payload = (replace(user), [replace(b) for b in bots])
-                except OSError:
-                    self._invalidate_cache()
+            elif file_stat is not None:
+                self._cache_stat = file_stat
+                self._cache_payload = (replace(user), [replace(b) for b in bots])
+            else:
+                self._invalidate_cache()
             # Keep pinned bots first while preserving order
             ordered = sorted(bots, key=lambda b: (0 if b.pinned else 1))
             return user, ordered
@@ -509,10 +521,18 @@ class BotStore:
     ) -> str:
         """Deliver a background notification/digest into the push Bot's durable IM stream."""
         with self._lock:
-            target = self.get_bot(bot_id) if bot_id else self.get_push_bot()
+            user, bots = self.load()
+            target: BotProfile | None = None
+            if bot_id:
+                target = next((b for b in bots if b.id == bot_id), None)
+            else:
+                target = next((b for b in bots if b.receives_push), None) or (bots[0] if bots else None)
             if target is None:
                 return ""
+            prev_session_id = target.session_id
             self._ensure_bot_session(target)
+            if target.session_id != prev_session_id:
+                self._save(user, bots)
             lines = [f"**{title.strip()}**"]
             if body.strip():
                 lines.append("")

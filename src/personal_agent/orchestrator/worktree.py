@@ -168,15 +168,31 @@ class WorktreeManager:
             cwd=resolved,
         )
 
+        _EPHEMERAL_CACHE_PREFIXES = (
+            ".pytest_cache/",
+            ".ruff_cache/",
+            ".mypy_cache/",
+            "__pycache__/",
+        )
+        _EPHEMERAL_CACHE_NAMES = frozenset({".coverage", ".pytest_cache", ".ruff_cache", ".mypy_cache"})
+
+        def _is_ephemeral_cache_path(rel_path: str) -> bool:
+            parts = rel_path.split("/")
+            if any(p in {"__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache"} for p in parts):
+                return True
+            return rel_path.startswith(_EPHEMERAL_CACHE_PREFIXES) or parts[-1] in _EPHEMERAL_CACHE_NAMES
+
         tracked_set = {
             tok.decode("utf-8", errors="replace").replace("\\", "/")
             for tok in tracked_raw.split(b"\x00")
             if tok
         }
         untracked_set = {
-            tok.decode("utf-8", errors="replace").replace("\\", "/")
+            rel
             for tok in untracked_raw.split(b"\x00")
             if tok
+            for rel in (tok.decode("utf-8", errors="replace").replace("\\", "/"),)
+            if not _is_ephemeral_cache_path(rel)
         }
         changed_files = sorted(tracked_set | untracked_set)
 

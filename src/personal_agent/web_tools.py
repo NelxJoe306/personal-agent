@@ -465,18 +465,21 @@ def create_web_tools(
             content_type = ""
             body_bytes = bytearray()
 
-            async with asyncio.timeout(total_timeout_seconds):
-                async with httpx.AsyncClient(
-                    transport=active_transport,
-                    follow_redirects=False,
-                    trust_env=False,
-                    timeout=httpx.Timeout(WEB_TIMEOUT_SECONDS),
-                    headers={
-                        "User-Agent": USER_AGENT,
-                        "Accept": "text/html,text/plain,application/json,*/*;q=0.5",
-                    },
-                ) as client:
-                    for hop in range(MAX_WEB_REDIRECTS + 1):
+            async with httpx.AsyncClient(
+                transport=active_transport,
+                follow_redirects=False,
+                trust_env=False,
+                timeout=httpx.Timeout(WEB_TIMEOUT_SECONDS),
+                headers={
+                    "User-Agent": USER_AGENT,
+                    "Accept": "text/html,text/plain,application/json,*/*;q=0.5",
+                },
+            ) as client:
+                remaining_budget = float(total_timeout_seconds)
+                for hop in range(MAX_WEB_REDIRECTS + 1):
+                    hop_started = time.monotonic()
+                    pending_redirect: tuple[str, Any] | None = None
+                    async with asyncio.timeout(max(0.1, remaining_budget)):
                         async with client.stream("GET", final_url) as resp:
                             if resp.status_code in {301, 302, 303, 307, 308}:
                                 location = resp.headers.get("location", "").strip()
@@ -501,28 +504,33 @@ def create_web_tools(
                                     raise PermissionError(
                                         f"Refused insecure redirect downgrade from https to http: {final_url} -> {next_url}"
                                     )
-                                if permission_gate is not None and next_validated.host != prev_host:
-                                    await permission_gate.authorize(
-                                        "web_fetch", "web-fetch", {"url": next_validated.url}
+                                pending_redirect = (prev_host, next_validated)
+                            else:
+                                resp.raise_for_status()
+                                content_type = resp.headers.get("content-type", "")
+                                if not _is_supported_text_content_type(content_type):
+                                    raise ValueError(
+                                        f"Unsupported binary content-type '{content_type}' from {final_url}; "
+                                        "web_fetch only reads text/HTML/JSON."
                                     )
-                                pinned_backend.set_pin(
-                                    next_validated.host, next_validated.port, next_validated.ips
-                                )
-                                final_url = next_validated.url
-                                continue
-
-                            resp.raise_for_status()
-                            content_type = resp.headers.get("content-type", "")
-                            if not _is_supported_text_content_type(content_type):
-                                raise ValueError(
-                                    f"Unsupported binary content-type '{content_type}' from {final_url}; "
-                                    "web_fetch only reads text/HTML/JSON."
-                                )
-                            async for chunk in resp.aiter_bytes():
-                                body_bytes.extend(chunk)
-                                if len(body_bytes) > MAX_WEB_DOWNLOAD_BYTES:
-                                    break
-                            break
+                                async for chunk in resp.aiter_bytes():
+                                    body_bytes.extend(chunk)
+                                    if len(body_bytes) > MAX_WEB_DOWNLOAD_BYTES:
+                                        break
+                    remaining_budget -= time.monotonic() - hop_started
+                    if pending_redirect is not None:
+                        prev_host, next_validated = pending_redirect
+                        # Interactive cross-host redirect approval runs outside the HTTP timeout budget.
+                        if permission_gate is not None and next_validated.host != prev_host:
+                            await permission_gate.authorize(
+                                "web_fetch", "web-fetch", {"url": next_validated.url}
+                            )
+                        pinned_backend.set_pin(
+                            next_validated.host, next_validated.port, next_validated.ips
+                        )
+                        final_url = next_validated.url
+                        continue
+                    break
 
             decoded = decode_web_bytes(bytes(body_bytes[:MAX_WEB_DOWNLOAD_BYTES]), content_type)
             mime = content_type.split(";", 1)[0].strip().lower()

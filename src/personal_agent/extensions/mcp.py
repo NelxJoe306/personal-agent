@@ -470,16 +470,23 @@ class MCPManagerExtension:
     ) -> None:
         """All AsyncExitStack enter/exit calls happen exclusively inside this task."""
         stack: AsyncExitStack | None = None
+        active_fut: asyncio.Future[Any] | None = None
         try:
             while True:
                 cmd, fut = await queue.get()
+                active_fut = fut
                 if cmd == "reload":
                     try:
                         if stack is not None:
                             self.tools = []
                             self._raw_tools = []
-                            await stack.aclose()
+                            old_stack = stack
                             stack = None
+                            try:
+                                await old_stack.aclose()
+                            except Exception as close_exc:
+                                logger.warning("Error closing prior MCP exit stack during reload: %s", close_exc)
+                                self.statuses = []
                         configs, diagnostics = load_mcp_configs(self.config_path)
                         new_diagnostics = list(diagnostics)
                         new_statuses: list[MCPServerStatus] = []
@@ -570,13 +577,23 @@ class MCPManagerExtension:
                             fut.set_exception(exc)
                     break
         finally:
+            if active_fut is not None and not active_fut.done():
+                active_fut.set_exception(RuntimeError("MCP manager closed before completing command"))
             if stack is not None:
                 try:
                     await stack.aclose()
                 except Exception:
                     pass
+            while not queue.empty():
+                try:
+                    _pending_cmd, pending_fut = queue.get_nowait()
+                    if not pending_fut.done():
+                        pending_fut.set_exception(RuntimeError("MCP manager closed before completing queued command"))
+                except asyncio.QueueEmpty:
+                    break
             self.tools = []
             self._raw_tools = []
+            self.statuses = []
             self._initialized = False
 
     def tools_for_gate(self, permission_gate: Any | None) -> list[Tool]:

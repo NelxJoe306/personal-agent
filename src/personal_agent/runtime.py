@@ -18,6 +18,7 @@ from pi_python import (
     Hooks,
     Message,
     SystemMessage,
+    ToolResultMessage,
     UserMessage,
 )
 
@@ -1149,32 +1150,49 @@ class AgentRuntime(_RuntimeMemoryAndFilesMixin):
             resolved_model=self._resolved_model,
         )
         started = time.perf_counter()
-        state_start_len = len(agent.state.messages)
+        raw_state_msgs = getattr(agent, "_messages", None)
+        state_start_len = len(raw_state_msgs) if isinstance(raw_state_msgs, list) else len(agent.state.messages)
         flushed_count = 0
         persisted: list[Any] = []
         replaced_expanded_user = False
 
-        def _normalize_batch(batch: list[Any]) -> list[Any]:
-            nonlocal replaced_expanded_user
+        def _normalize_batch(batch: list[Any]) -> tuple[list[Any], bool]:
             if expanded_kind is not None and expanded_text != text and not replaced_expanded_user:
                 out = list(batch)
                 for idx, msg in enumerate(out):
                     if isinstance(msg, UserMessage) and msg.content == expanded_text:
                         out[idx] = replace(msg, content=text)
-                        replaced_expanded_user = True
-                        break
-                return out
-            return batch
+                        return out, True
+                return out, False
+            return batch, False
+
+        def _is_tool_call_balanced(batch: list[Any]) -> bool:
+            pending_ids: set[str] = set()
+            for msg in batch:
+                if isinstance(msg, AssistantMessage):
+                    for block in getattr(msg, "content", ()):
+                        if getattr(block, "type", "") == "tool_call":
+                            cid = str(getattr(block, "id", "") or "")
+                            if cid:
+                                pending_ids.add(cid)
+                elif isinstance(msg, ToolResultMessage):
+                    cid = str(getattr(msg, "call_id", None) or getattr(msg, "tool_call_id", None) or "")
+                    pending_ids.discard(cid)
+            return not pending_ids
 
         def _flush_step(ev: Event) -> None:
-            nonlocal flushed_count
-            if ev.type != "message_end":
+            nonlocal flushed_count, replaced_expanded_user
+            if ev.type != "turn_end":
                 return
-            state_msgs = agent.state.messages
+            live_msgs = getattr(agent, "_messages", None)
+            state_msgs = live_msgs if isinstance(live_msgs, list) else agent.state.messages
             start_idx = state_start_len + flushed_count
             if len(state_msgs) <= start_idx:
                 return
-            batch = _normalize_batch(list(state_msgs[start_idx:]))
+            raw_slice = list(state_msgs[start_idx:])
+            if not _is_tool_call_balanced(raw_slice):
+                return
+            batch, did_replace = _normalize_batch(raw_slice)
             if not batch:
                 return
             try:
@@ -1187,6 +1205,8 @@ class AgentRuntime(_RuntimeMemoryAndFilesMixin):
             except Exception as exc:
                 logger.warning("Incremental ledger flush failed (will retry at turn end): %s", exc)
                 return
+            if did_replace:
+                replaced_expanded_user = True
             flushed_count += len(batch)
             persisted.extend(recs)
             for rec in reversed(recs):
@@ -1197,58 +1217,71 @@ class AgentRuntime(_RuntimeMemoryAndFilesMixin):
                 self._window_message_ids.extend(r.id for r in recs)
 
         unsub_flush = agent.subscribe(_flush_step)
+        result: Any = None
+        new_messages: list[Any] = []
         try:
             result = await agent.prompt(expanded_text)
+            new_messages = list(getattr(result, "messages", None) or [])
+            remaining_raw = new_messages[flushed_count:] if len(new_messages) > flushed_count else []
+            if remaining_raw:
+                remaining, did_replace = _normalize_batch(remaining_raw)
+                if remaining:
+                    tail_recs = self.store.append_messages(
+                        target_session_id,
+                        remaining,
+                        source_binding_ids=self.harness.source_binding_ids,
+                        enqueue_memory_distill=False,
+                    )
+                    if did_replace:
+                        replaced_expanded_user = True
+                    flushed_count += len(remaining)
+                    persisted.extend(tail_recs)
+                    for rec in reversed(tail_recs):
+                        if rec.role == "assistant":
+                            self.last_persisted_assistant_id = rec.id
+                            break
+                    if self.session.id == target_session_id:
+                        self._window_message_ids.extend(r.id for r in tail_recs)
         finally:
             unsub_flush()
-        elapsed_ms = int((time.perf_counter() - started) * 1000)
-        if self.session.id == target_session_id:
-            self._model_calls += 1
-            self._total_duration_ms += elapsed_ms
-
-        new_messages = list(getattr(result, "messages", None) or [])
-        remaining = _normalize_batch(new_messages[flushed_count:]) if len(new_messages) > flushed_count else []
-        if remaining:
-            tail_recs = self.store.append_messages(
-                target_session_id,
-                remaining,
-                source_binding_ids=self.harness.source_binding_ids,
-                enqueue_memory_distill=False,
-            )
-            persisted.extend(tail_recs)
-            for rec in reversed(tail_recs):
-                if rec.role == "assistant":
-                    self.last_persisted_assistant_id = rec.id
-                    break
+            elapsed_ms = int((time.perf_counter() - started) * 1000)
             if self.session.id == target_session_id:
-                self._window_message_ids.extend(r.id for r in tail_recs)
-
-        if persisted:
-            allow_distill = self.effective_tool_role != "router"
-            if allow_distill:
-                try:
-                    self.store.enqueue_memory_job(target_session_id, [r.id for r in persisted])
-                except Exception as exc:
-                    logger.warning("Failed to enqueue memory distill job: %s", exc)
-                try:
-                    self.background_queue.enqueue(
-                        {"kind": "memory_distill", "session_id": target_session_id}
-                    )
-                except QueueFullError:
-                    logger.debug("Background queue full; memory job remains durable in SQLite")
-                self._schedule_background_distill()
-            if self.session.id == target_session_id:
-                refreshed = self.store.get_session(target_session_id)
-                if refreshed is not None:
-                    self.session = refreshed
-        try:
-            if agent is not self._agent or self.session.id != target_session_id:
-                return result
-            self._sync_resolved_model_from_messages(
-                new_messages, target_session_id=target_session_id
-            )
-        except Exception as exc:
-            logger.warning("Failed to sync resolved model after prompt: %s", exc)
+                self._model_calls += 1
+                self._total_duration_ms += elapsed_ms
+            if persisted:
+                allow_distill = self.effective_tool_role != "router"
+                if allow_distill:
+                    try:
+                        self.store.enqueue_memory_job(target_session_id, [r.id for r in persisted])
+                    except Exception as exc:
+                        logger.warning("Failed to enqueue memory distill job: %s", exc)
+                    try:
+                        self.background_queue.enqueue(
+                            {"kind": "memory_distill", "session_id": target_session_id}
+                        )
+                    except QueueFullError:
+                        logger.debug("Background queue full; memory job remains durable in SQLite")
+                    self._schedule_background_distill()
+                if self.session.id == target_session_id:
+                    try:
+                        refreshed = self.store.get_session(target_session_id)
+                        if refreshed is not None:
+                            self.session = refreshed
+                    except Exception as exc:
+                        logger.warning("Failed to refresh session after prompt: %s", exc)
+            try:
+                if agent is self._agent and self.session.id == target_session_id:
+                    sync_msgs = new_messages
+                    if not sync_msgs and persisted:
+                        live_msgs = getattr(agent, "_messages", None)
+                        if isinstance(live_msgs, list) and len(live_msgs) > state_start_len:
+                            sync_msgs = list(live_msgs[state_start_len:])
+                    if sync_msgs:
+                        self._sync_resolved_model_from_messages(
+                            sync_msgs, target_session_id=target_session_id
+                        )
+            except Exception as exc:
+                logger.warning("Failed to sync resolved model after prompt: %s", exc)
         return result
 
     @staticmethod

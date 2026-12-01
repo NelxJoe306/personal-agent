@@ -360,6 +360,9 @@ export async function subscribeGlobalEvents(
         headers: authHeaders(conn),
         signal,
       });
+      if (resp.status === 401 || resp.status === 403) {
+        break;
+      }
       if (resp.ok && resp.body) {
         reader = resp.body.getReader();
         const decoder = new TextDecoder("utf-8");

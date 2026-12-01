@@ -108,7 +108,11 @@ class BotPool:
         self._chat_busy = chat_busy
         self.slots: dict[str, BotSlot] = {}
         self._primary_owner_bot_id: str | None = None
+        self._global_active_profile: str = primary_runtime.config.active_profile or ""
         self._lock = asyncio.Lock()
+
+    def record_global_active_profile(self, profile_name: str | None) -> None:
+        self._global_active_profile = (profile_name or "").strip()
 
     def is_primary_busy(self) -> bool:
         if self._chat_busy[0]:
@@ -132,6 +136,10 @@ class BotPool:
                 slot = BotSlot(bot_id=bot.id, runtime=self._runtime, owns_runtime=False)
                 self.slots[bot.id] = slot
                 return slot
+            child_mail_kwargs: dict[str, Any] = {"mail_store": self._runtime.mail_store}
+            if getattr(self._runtime, "_mail_config_injected", False):
+                child_mail_kwargs["mail_config"] = self._runtime.mail_config
+                child_mail_kwargs["mail_adapters"] = self._runtime.get_mail_adapters()
             child = AgentRuntime(
                 cwd=self._runtime.cwd,
                 paths=self._runtime.paths,
@@ -145,9 +153,7 @@ class BotPool:
                 auto_start_orchestrator=False,
                 on_orchestrator_task_ready=lambda _tid: self._runtime.ensure_orchestrator_running(),
                 restore_model=False,
-                mail_store=self._runtime.mail_store,
-                mail_config=self._runtime.mail_config,
-                mail_adapters=self._runtime.get_mail_adapters(),
+                **child_mail_kwargs,
             )
             child.set_approval_handler(self._broker.make_handler(bot.id))
             child.set_active_bot_persona(bot.name, bot.persona)
@@ -165,9 +171,18 @@ class BotPool:
             if rt.permissions.mode != self._runtime.permissions.mode:
                 rt.set_permission_mode(self._runtime.permissions.mode, persist=False)
             # Always work on an isolated copy of AppConfig so per-Bot overrides never mutate global config
-            rt.config = deepcopy(self._runtime.config)
+            isolated_cfg = deepcopy(self._runtime.config)
+            if self._global_active_profile and self._global_active_profile in isolated_cfg.profiles:
+                isolated_cfg.active_profile = self._global_active_profile
+            rt.config = isolated_cfg
         if bot is not None:
             rt.set_active_bot_persona(bot.name, bot.persona)
+
+        global_default = (
+            self._global_active_profile
+            if self._global_active_profile and self._global_active_profile in self._runtime.config.profiles
+            else (self._runtime.config.active_profile or "")
+        )
 
         # Determine target profile/model for this slot without persisting local Bot overrides globally
         pref_prof = (bot.preferred_profile if bot is not None else "") or ""
@@ -178,7 +193,7 @@ class BotPool:
             desired_model = pref_model or target_prof.model
             desired_thinking = target_prof.thinking_level
         else:
-            target_name = self._runtime.config.active_profile or ""
+            target_name = global_default
             target_prof = rt.config.profiles.get(target_name) if target_name else None
             desired_model = target_prof.model if target_prof is not None else ""
             desired_thinking = target_prof.thinking_level if target_prof is not None else rt._thinking_level
@@ -189,8 +204,7 @@ class BotPool:
                 or (desired_model and rt.active_model_name != desired_model)
                 or rt._thinking_level != desired_thinking
             )
-            # Only apply non-persisting local switch when this slot is isolated OR explicitly using a Bot override
-            if need_switch and (rt is not self._runtime or bool(pref_prof)):
+            if need_switch:
                 try:
                     await rt.select_profile(
                         target_name,

@@ -97,7 +97,22 @@ function TypingDots() {
   );
 }
 
-export function MessageTurn({
+const REMARK_PLUGINS = [remarkGfm];
+const MARKDOWN_COMPONENTS: React.ComponentProps<typeof ReactMarkdown>["components"] = {
+  pre: ({ children }) => <CodeBlock>{children}</CodeBlock>,
+  table: ({ children }) => (
+    <div className="my-2 overflow-x-auto rounded-lg border border-[#22303c]">
+      <table>{children}</table>
+    </div>
+  ),
+  a: ({ href, children }) => (
+    <a href={href} target="_blank" rel="noreferrer">
+      {children}
+    </a>
+  ),
+};
+
+export const MessageTurn = React.memo(function MessageTurn({
   turn,
   conn,
   bot,
@@ -272,20 +287,8 @@ export function MessageTurn({
             {turn.assistantText && (
               <div className="pa-markdown">
                 <ReactMarkdown
-                  remarkPlugins={[remarkGfm]}
-                  components={{
-                    pre: ({ children }) => <CodeBlock>{children}</CodeBlock>,
-                    table: ({ children }) => (
-                      <div className="my-2 overflow-x-auto rounded-lg border border-[#22303c]">
-                        <table>{children}</table>
-                      </div>
-                    ),
-                    a: ({ href, children }) => (
-                      <a href={href} target="_blank" rel="noreferrer">
-                        {children}
-                      </a>
-                    ),
-                  }}
+                  remarkPlugins={REMARK_PLUGINS}
+                  components={MARKDOWN_COMPONENTS}
                 >
                   {turn.assistantText}
                 </ReactMarkdown>
@@ -358,4 +361,4 @@ export function MessageTurn({
       </div>
     </div>
   );
-}
+});

@@ -78,15 +78,15 @@ class SQLiteSessionStore(_FileAndAuditMixin, _SemanticMemoryMixin):
         conn = sqlite3.connect(str(self.db_path), timeout=15.0, isolation_level=None)
         conn.row_factory = sqlite3.Row
         try:
-            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("PRAGMA busy_timeout=15000;")
             conn.execute("PRAGMA foreign_keys=ON;")
-            conn.execute("PRAGMA busy_timeout=5000;")
             yield conn
         finally:
             conn.close()
 
     def _init_schema(self) -> None:
         with self._connect() as conn:
+            conn.execute("PRAGMA journal_mode=WAL;")
             init_sqlite_schema(conn, index_semantic_fn=self._index_semantic_structures)
 
     def schema_version(self) -> int:
@@ -276,9 +276,17 @@ class SQLiteSessionStore(_FileAndAuditMixin, _SemanticMemoryMixin):
         )
         if not filtered:
             return []
+        from ..permissions import redact_structured_fields
+
         envelope = json.loads(encode_messages(filtered))
         schema_ver = envelope.get("schema_version")
         serialized_items: list[dict[str, Any]] = list(envelope["messages"])
+        for item_dict in serialized_items:
+            content_blocks = item_dict.get("content")
+            if isinstance(content_blocks, list):
+                for block in content_blocks:
+                    if isinstance(block, dict) and block.get("type") == "tool_call" and isinstance(block.get("arguments"), dict):
+                        block["arguments"] = redact_structured_fields(block["arguments"])
 
         sources = tuple(dict.fromkeys(source_binding_ids))
         now = _utc_now()
@@ -504,7 +512,12 @@ class SQLiteSessionStore(_FileAndAuditMixin, _SemanticMemoryMixin):
         sess_params.extend(workspace_params)
 
         match_expr = _fts_trigram_expr(terms)
-        short_terms = [t for t in terms if len(t) < 3]
+        _SHORT_STOPWORDS = frozenset(
+            {"a", "an", "as", "at", "be", "by", "do", "he", "if", "in", "is", "it", "me", "my", "no", "of", "on", "or", "so", "to", "up", "us", "we"}
+        )
+        short_terms = [
+            t for t in terms if len(t) < 3 and (not match_expr or t.lower() not in _SHORT_STOPWORDS)
+        ]
         rows: list[sqlite3.Row] = []
         with self._connect() as conn:
             if match_expr and not short_terms:

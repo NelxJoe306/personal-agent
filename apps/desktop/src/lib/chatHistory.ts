@@ -100,6 +100,7 @@ export function storedMessagesToTurns(
   let seq = 0;
 
   let turnDurationMs = 0;
+  let turnModelCalls = 0;
   let turnToolCalls = 0;
   let turnInTok = 0;
   let turnOutTok = 0;
@@ -113,6 +114,7 @@ export function storedMessagesToTurns(
 
   const resetAcc = () => {
     turnDurationMs = 0;
+    turnModelCalls = 0;
     turnToolCalls = 0;
     turnInTok = 0;
     turnOutTok = 0;
@@ -135,7 +137,7 @@ export function storedMessagesToTurns(
         totalPrompt > 0 ? Math.round((turnCacheRead / totalPrompt) * 1000) / 10 : -1;
       current.telemetry = {
         duration_ms: turnDurationMs,
-        model_calls: seq,
+        model_calls: Math.max(1, turnModelCalls),
         estimated_tokens: turnLastTotalTok || turnInTok + turnOutTok + turnCacheRead + turnCacheWrite,
         context_window: defaultContextWindow,
         tool_calls: turnToolCalls,
@@ -211,6 +213,7 @@ export function storedMessagesToTurns(
         });
         continue;
       }
+      turnModelCalls += 1;
       if (m.text) {
         current.assistantText = current.assistantText
           ? `${current.assistantText}\n\n${m.text}`

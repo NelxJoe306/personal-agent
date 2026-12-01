@@ -467,9 +467,23 @@ def read_rich_document(
             return None
         if blobs is not None:
             try:
+                import os
+                import tempfile
+
                 dest = blobs._resolve_key(cached_key)
                 dest.parent.mkdir(parents=True, exist_ok=True)
-                dest.write_text(markdown_text, encoding="utf-8")
+                fd, tmp_name = tempfile.mkstemp(prefix=f".{dest.name}-", dir=dest.parent)
+                try:
+                    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                        handle.write(markdown_text)
+                        handle.flush()
+                    os.replace(tmp_name, dest)
+                finally:
+                    if os.path.exists(tmp_name):
+                        try:
+                            os.unlink(tmp_name)
+                        except OSError:
+                            pass
             except Exception:
                 pass
 

@@ -103,7 +103,11 @@ class EgoLiteBrowserAdapter:
                 return found
             # Check versioned subdirs under Application/ (e.g. 0.6.4.22/)
             if directory.is_dir():
-                for child in sorted(directory.iterdir(), reverse=True):
+                try:
+                    children = sorted(directory.iterdir(), reverse=True)
+                except OSError:
+                    children = []
+                for child in children:
                     found = _find_binary_in_dir(child)
                     if found is not None:
                         return found

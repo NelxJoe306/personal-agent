@@ -117,7 +117,12 @@ function resolveStaticAssetPath(outDir, requestUrl) {
     if (real !== rootReal && !real.startsWith(rootReal + path.sep)) {
       return null;
     }
-    const stat = fs.statSync(real);
+    let stat;
+    try {
+      stat = fs.statSync(real);
+    } catch {
+      return null;
+    }
     if (stat.isFile()) {
       const ext = path.extname(real).toLowerCase();
       return {

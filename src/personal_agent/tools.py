@@ -92,8 +92,11 @@ def _write_bytes_atomically(
             staging.unlink(missing_ok=True)
 
 
-def _text_file_bytes(text: str) -> bytes:
-    return text.replace("\n", os.linesep).encode("utf-8")
+def _text_file_bytes(text: str, *, preserve_crlf: bool = False) -> bytes:
+    normalized = text.replace("\r\n", "\n")
+    if preserve_crlf:
+        normalized = normalized.replace("\n", "\r\n")
+    return normalized.encode("utf-8")
 
 
 class WorkspaceUndoStack:
@@ -291,14 +294,95 @@ def _truncate(text: str, limit: int, *, tail: bool = False) -> str:
     return f"{text[:limit]}\n... [truncated {omitted} trailing chars] ..."
 
 
-_POTENTIAL_REDOS_RE = re.compile(r"\([^)]*[+*?{][^)]*\)[+*?{]|\\[1-9]")
+def _is_potential_redos(pattern: str) -> bool:
+    """AST-based check for regexes that could cause catastrophic/polynomial backtracking.
+
+    Raises re.error on invalid syntax so callers report regex syntax errors immediately.
+    Fail-closed (returns True -> run in killable subprocess) for atomic groups, possessive
+    repeats, backreferences, lookarounds, any ANY-repeat (.*, .+ ), nested repeats, repeats
+    containing alternation, or patterns with >= 2 multi-repeats (including large bounded ranges
+    like \\d{1,100}\\d{1,100}). Only literal/simple patterns with at most one non-ANY repeat
+    stay on the in-thread fast path.
+    """
+    if len(pattern) > 160:
+        return True
+    try:
+        parser = getattr(re, "_parser", None)
+        if parser is None:
+            import sre_parse as parser  # type: ignore[no-redef]
+        parsed = parser.parse(pattern)
+    except re.error:
+        raise
+    except Exception:
+        return True
+
+    op_repeats = {parser.MAX_REPEAT, parser.MIN_REPEAT}
+    if hasattr(parser, "POSSESSIVE_REPEAT"):
+        op_repeats.add(parser.POSSESSIVE_REPEAT)
+    op_subpattern = parser.SUBPATTERN
+    op_branch = parser.BRANCH
+    op_any = parser.ANY
+    op_unsafe = {
+        parser.GROUPREF,
+        parser.GROUPREF_EXISTS,
+        parser.ASSERT,
+        parser.ASSERT_NOT,
+    }
+    for extra in ("GROUPREF_IGNORE", "ATOMIC_GROUP", "POSSESSIVE_REPEAT"):
+        if hasattr(parser, extra):
+            op_unsafe.add(getattr(parser, extra))
+
+    def _contains_any(seq: Any) -> bool:
+        for op, av in seq:
+            if op == op_any:
+                return True
+            if op == op_subpattern and _contains_any(av[3]):
+                return True
+            if op == op_branch and any(_contains_any(br) for br in av[1]):
+                return True
+            if op in op_repeats and _contains_any(av[2]):
+                return True
+        return False
+
+    multi_repeat_count = 0
+
+    def _walk(seq: Any, *, in_repeat: bool) -> bool:
+        nonlocal multi_repeat_count
+        for op, av in seq:
+            if op in op_unsafe:
+                return True
+            if op in op_repeats:
+                _min_r, max_r, sub = av
+                is_multi = max_r > 1
+                if in_repeat and is_multi:
+                    return True
+                if is_multi:
+                    if _contains_any(sub):
+                        return True
+                    multi_repeat_count += 1
+                    if multi_repeat_count >= 2:
+                        return True
+                if _walk(sub, in_repeat=in_repeat or is_multi):
+                    return True
+            elif op == op_subpattern:
+                if _walk(av[3], in_repeat=in_repeat):
+                    return True
+            elif op == op_branch:
+                if in_repeat:
+                    return True
+                for br in av[1]:
+                    if _walk(br, in_repeat=in_repeat):
+                        return True
+        return False
+
+    return _walk(parsed, in_repeat=False)
 
 
 async def _run_grep(query: dict[str, Any]) -> str:
-    # Simple non-nested patterns run fast in-thread (~5ms vs ~900ms Windows Python cold-start).
+    # Simple linear patterns run fast in-thread (~5ms vs ~900ms Windows Python cold-start).
     # Potentially backtracking/ReDoS patterns run in an isolated killable subprocess.
     pat = str(query.get("pattern", ""))
-    if len(pat) <= 160 and not _POTENTIAL_REDOS_RE.search(pat):
+    if not _is_potential_redos(pat):
         try:
             return await asyncio.wait_for(
                 asyncio.to_thread(grep_workspace, **query),
@@ -309,7 +393,17 @@ async def _run_grep(query: dict[str, Any]) -> str:
 
     # A timed-out re.search can hold the GIL. A process can be terminated without
     # leaving a blocked thread or freezing the event loop.
-    runner = "import sys; sys.path.insert(0, sys.argv[1]); from personal_agent.workspace_search import main; main()"
+    # Prefer importing from the installed package directly (works for both wheel & editable installs),
+    # falling back to sys.argv[1] only for un-installed source-tree runs.
+    runner = (
+        "import sys\n"
+        "try:\n"
+        "    from personal_agent.workspace_search import main\n"
+        "except ImportError:\n"
+        "    sys.path.insert(0, sys.argv[1])\n"
+        "    from personal_agent.workspace_search import main\n"
+        "main()\n"
+    )
     proc = await asyncio.create_subprocess_exec(
         sys.executable, "-I", "-B", "-c", runner, str(Path(__file__).resolve().parents[1]),
         stdin=asyncio.subprocess.PIPE,

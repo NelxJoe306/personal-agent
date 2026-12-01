@@ -153,6 +153,7 @@ export function ChatWorkspace() {
 
   // Revoke any draft object URLs on unmount
   const pendingUrlsRef = useRef<Set<string>>(new Set());
+  const selectSeqRef = useRef<number>(0);
   useEffect(() => {
     const urls = pendingUrlsRef.current;
     return () => {
@@ -299,11 +300,13 @@ export function ChatWorkspace() {
   const handleSelectBot = useCallback(
     async (botId: string) => {
       if (!conn) return;
+      const reqSeq = ++selectSeqRef.current;
       try {
         setActionError("");
         setSelectionPopup(null);
         setQuotedDraft("");
         const res = await activateBot(conn, botId);
+        if (selectSeqRef.current !== reqSeq) return;
         setActiveBotId(botId);
         setUnreadByBot((prev) => {
           if (!prev[botId]) return prev;
@@ -377,6 +380,22 @@ export function ChatWorkspace() {
       conn,
       (frame) => {
         const d = frame.data;
+        if (frame.event === "ready") {
+          listBots(conn)
+            .then((bRes) => {
+              setBots(bRes.bots);
+              const nextBusy: Record<string, boolean> = {};
+              const nextStatus: Record<string, string> = {};
+              for (const b of bRes.bots) {
+                nextBusy[b.id] = Boolean(b.busy);
+                nextStatus[b.id] = b.busy ? b.live_status || "思考中..." : "";
+              }
+              setBusyByBot(nextBusy);
+              setLiveStatusByBot(nextStatus);
+            })
+            .catch(() => {});
+          return;
+        }
         if (frame.event === "webhook_delivery" || frame.event === "notification") {
           const title = String(d.title || "新消息推送");
           const body = String(d.body || d.event_type || "");
@@ -553,13 +572,17 @@ export function ChatWorkspace() {
               ...prev,
               [botId]: (prev[botId] || 0) + 1,
             }));
+            listBots(conn)
+              .then((bRes) => setBots(bRes.bots))
+              .catch(() => {});
+          } else {
+            Promise.all([fetchStatus(conn), listBots(conn)])
+              .then(([st, bRes]) => {
+                setStatus(st);
+                setBots(bRes.bots);
+              })
+              .catch(() => {});
           }
-          Promise.all([fetchStatus(conn), listBots(conn)])
-            .then(([st, bRes]) => {
-              setStatus(st);
-              setBots(bRes.bots);
-            })
-            .catch(() => {});
         } else if (frame.event === "bot_error") {
           needBreakAfterToolRef.current[botId] = false;
           setBusyByBot((prev) => ({ ...prev, [botId]: false }));
@@ -1536,7 +1559,7 @@ export function ChatWorkspace() {
         status={status}
         models={models}
         userProfile={userProfile}
-        busy={false}
+        busy={Object.values(busyByBot).some(Boolean)}
         onClose={() => setSettingsOpen(false)}
         onModeChange={handleModeChange}
         onSelectModel={handleSelectModel}
