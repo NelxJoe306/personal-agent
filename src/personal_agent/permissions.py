@@ -41,7 +41,8 @@ _SAFE_READONLY_SHELL_RE: tuple[re.Pattern[str], ...] = (
     re.compile(r"^(?:ls|dir)(?:\s+-[A-Za-z0-9]+)*(?:\s+[A-Za-z0-9_.\-/\\]+)?$", re.IGNORECASE),
     re.compile(r"^(?:which|where)\s+[A-Za-z0-9_.\-]+$", re.IGNORECASE),
     re.compile(r"^git\s+status(?:\s+(?:--short|--porcelain(?:=v[12])?|-sb|-s|-b))*$", re.IGNORECASE),
-    re.compile(r"^git\s+log\s+--oneline(?:\s+-[1-9][0-9]*)?$", re.IGNORECASE),
+    re.compile(r"^git\s+log\s+--oneline(?:\s+(?:-n\s+)?-?[1-9][0-9]*)?$", re.IGNORECASE),
+    re.compile(r"^git\s+diff\s+(?:--stat|--name-only|--name-status)(?:\s+(?:--cached|--staged))?$", re.IGNORECASE),
     re.compile(r"^git\s+rev-parse(?:\s+(?:--short|--show-toplevel|--is-inside-work-tree|HEAD|[0-9a-f]{7,64}))*$", re.IGNORECASE),
     re.compile(r"^git\s+branch(?:\s+(?:--show-current|-a|--all|-r|--remotes|--list))*$", re.IGNORECASE),
     re.compile(r"^(?:python|python3|uv|node|npm|git)\s+--version$", re.IGNORECASE),
@@ -168,7 +169,7 @@ _HARD_DENY_SEGMENT_PATTERNS: tuple[re.Pattern[str], ...] = (
         re.IGNORECASE,
     ),
     re.compile(r"^find\s+/(?:\s|$)[^\n]*-delete\b", re.IGNORECASE),
-    re.compile(r"^(?:del|erase|rd|rmdir)\s+/[sqf\s]+(?:[a-z]:\\|/)", re.IGNORECASE),
+    re.compile(r"^(?:del|erase|rd|rmdir)\s+(?:/[a-z]+\s+)+(?:[a-z]:\\|/(?:\*|\s|$))", re.IGNORECASE),
     re.compile(r"^remove-item\b[^\n]*-recurse[^\n]*-force[^\n]*(?:[a-z]:\\|/)", re.IGNORECASE),
     re.compile(r"^(?:mkfs(?:\.[a-z0-9]+)?|format\s+[a-z]:|diskpart|shutdown\b|reboot\b)", re.IGNORECASE),
     re.compile(r"^dd\b[^\n]*\bof=/dev/", re.IGNORECASE),
@@ -324,6 +325,14 @@ def _has_sensitive_shell_path(token: str) -> bool:
         redir = token.split("<", 1)[1]
         if redir:
             candidates.append(redir)
+    if ">" in token:
+        out_redir = token.rsplit(">", 1)[1]
+        if out_redir:
+            candidates.append(out_redir)
+    if token.startswith("-") and "@" in token:
+        at_rhs = token.split("@", 1)[1]
+        if at_rhs:
+            candidates.append(at_rhs)
     for raw in candidates:
         stripped = raw.lstrip("@<>")
         for value in (raw, stripped):
@@ -406,7 +415,7 @@ def _is_hard_denied_shell(command: str) -> str | None:
         if _is_win_privilege_subcommand(cmd_head, tokens[1:]):
             return "privilege escalation denied"
         if (
-            ("<" in tokens[0] and _has_sensitive_shell_path(tokens[0]))
+            (("<" in tokens[0] or ">" in tokens[0]) and _has_sensitive_shell_path(tokens[0]))
             or any(_has_sensitive_shell_path(arg) for arg in tokens[1:])
         ):
             return "hard-denied sensitive credential or agent state path"

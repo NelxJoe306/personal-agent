@@ -63,6 +63,19 @@ def iter_workspace_files(root: Path, workspace: Path, private_dir: Path | None) 
             yield resolved, rel
 
 
+def glob_matches(rel_path: str, pattern: str) -> bool:
+    """Match POSIX relative path against a glob pattern, allowing '**/' to match zero directories."""
+    if fnmatch.fnmatchcase(rel_path, pattern):
+        return True
+    if "**/" in pattern:
+        collapsed = pattern
+        while "**/" in collapsed:
+            collapsed = collapsed.replace("**/", "", 1)
+            if fnmatch.fnmatchcase(rel_path, collapsed):
+                return True
+    return False
+
+
 def grep_workspace(
     *,
     root: str,
@@ -83,7 +96,7 @@ def grep_workspace(
         if file_number > max_files:
             notice = f"Search reached the {max_files}-file limit. Narrow the search path."
             return "\n".join([*hits, notice])
-        if norm_glob and not (fnmatch.fnmatchcase(rel, norm_glob) or fnmatch.fnmatchcase(path.name, norm_glob)):
+        if norm_glob and not (glob_matches(rel, norm_glob) or fnmatch.fnmatchcase(path.name, norm_glob)):
             continue
         try:
             info = path.stat()

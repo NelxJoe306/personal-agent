@@ -782,7 +782,7 @@ class AgentRuntime(_RuntimeMemoryAndFilesMixin):
             tools=self._tools,
             messages=list(messages) if messages else None,
             hooks=Hooks(transform_context=self._transform_context),
-            limits=self.timeouts.to_run_limits(max_model_requests=25, max_tool_calls=50),
+            limits=self.timeouts.to_run_limits(),
         )
         for listener in self._listeners:
             self._unsubscribes.append(self._agent.subscribe(listener))
@@ -1149,32 +1149,87 @@ class AgentRuntime(_RuntimeMemoryAndFilesMixin):
             resolved_model=self._resolved_model,
         )
         started = time.perf_counter()
-        result = await agent.prompt(expanded_text)
+        state_start_len = len(agent.state.messages)
+        flushed_count = 0
+        persisted: list[Any] = []
+        replaced_expanded_user = False
+
+        def _normalize_batch(batch: list[Any]) -> list[Any]:
+            nonlocal replaced_expanded_user
+            if expanded_kind is not None and expanded_text != text and not replaced_expanded_user:
+                out = list(batch)
+                for idx, msg in enumerate(out):
+                    if isinstance(msg, UserMessage) and msg.content == expanded_text:
+                        out[idx] = replace(msg, content=text)
+                        replaced_expanded_user = True
+                        break
+                return out
+            return batch
+
+        def _flush_step(ev: Event) -> None:
+            nonlocal flushed_count
+            if ev.type != "message_end":
+                return
+            state_msgs = agent.state.messages
+            start_idx = state_start_len + flushed_count
+            if len(state_msgs) <= start_idx:
+                return
+            batch = _normalize_batch(list(state_msgs[start_idx:]))
+            if not batch:
+                return
+            try:
+                recs = self.store.append_messages(
+                    target_session_id,
+                    batch,
+                    source_binding_ids=self.harness.source_binding_ids,
+                    enqueue_memory_distill=False,
+                )
+            except Exception as exc:
+                logger.warning("Incremental ledger flush failed (will retry at turn end): %s", exc)
+                return
+            flushed_count += len(batch)
+            persisted.extend(recs)
+            for rec in reversed(recs):
+                if rec.role == "assistant":
+                    self.last_persisted_assistant_id = rec.id
+                    break
+            if self.session.id == target_session_id:
+                self._window_message_ids.extend(r.id for r in recs)
+
+        unsub_flush = agent.subscribe(_flush_step)
+        try:
+            result = await agent.prompt(expanded_text)
+        finally:
+            unsub_flush()
         elapsed_ms = int((time.perf_counter() - started) * 1000)
         if self.session.id == target_session_id:
             self._model_calls += 1
             self._total_duration_ms += elapsed_ms
 
         new_messages = list(getattr(result, "messages", None) or [])
-        if expanded_kind is not None and expanded_text != text:
-            # Persist only the raw `/skill:...` or `/<prompt>` command in the ledger & indexes;
-            # `_transform_context` re-expands it before model calls (including after --resume or reload).
-            for idx, msg in enumerate(new_messages):
-                if isinstance(msg, UserMessage) and msg.content == expanded_text:
-                    new_messages[idx] = replace(msg, content=text)
-                    break
-        if new_messages:
-            allow_distill = self.effective_tool_role != "router"
-            persisted = self.store.append_messages(
-                target_session_id, new_messages,
+        remaining = _normalize_batch(new_messages[flushed_count:]) if len(new_messages) > flushed_count else []
+        if remaining:
+            tail_recs = self.store.append_messages(
+                target_session_id,
+                remaining,
                 source_binding_ids=self.harness.source_binding_ids,
-                enqueue_memory_distill=allow_distill,
+                enqueue_memory_distill=False,
             )
-            for rec in reversed(persisted):
+            persisted.extend(tail_recs)
+            for rec in reversed(tail_recs):
                 if rec.role == "assistant":
                     self.last_persisted_assistant_id = rec.id
                     break
-            if persisted and allow_distill:
+            if self.session.id == target_session_id:
+                self._window_message_ids.extend(r.id for r in tail_recs)
+
+        if persisted:
+            allow_distill = self.effective_tool_role != "router"
+            if allow_distill:
+                try:
+                    self.store.enqueue_memory_job(target_session_id, [r.id for r in persisted])
+                except Exception as exc:
+                    logger.warning("Failed to enqueue memory distill job: %s", exc)
                 try:
                     self.background_queue.enqueue(
                         {"kind": "memory_distill", "session_id": target_session_id}
@@ -1183,7 +1238,6 @@ class AgentRuntime(_RuntimeMemoryAndFilesMixin):
                     logger.debug("Background queue full; memory job remains durable in SQLite")
                 self._schedule_background_distill()
             if self.session.id == target_session_id:
-                self._window_message_ids.extend(r.id for r in persisted)
                 refreshed = self.store.get_session(target_session_id)
                 if refreshed is not None:
                     self.session = refreshed

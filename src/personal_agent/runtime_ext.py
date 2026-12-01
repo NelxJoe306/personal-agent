@@ -41,8 +41,8 @@ class RuntimeTimeouts:
     def to_run_limits(
         self,
         *,
-        max_model_requests: int = 25,
-        max_tool_calls: int = 50,
+        max_model_requests: int | None = None,
+        max_tool_calls: int | None = None,
     ) -> RunLimits:
         return RunLimits(
             max_model_requests=max_model_requests,

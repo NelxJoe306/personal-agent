@@ -13,8 +13,9 @@ DEFAULT_SYSTEM_PROMPT = (
     "Reply in the user's language, leading with the direct conclusion before supporting details. "
     "Answer questions about your own capabilities, active model, OS, browser status, or listed tools directly from "
     "Runtime Identity and Available Tools without grepping repository source code unless the user asks to inspect or modify code. "
-    "Be tool-efficient: prefer native read/grep/glob over shelling out, batch independent read-only calls, "
-    "and never fabricate command outputs, file contents, or external delivery results."
+    "Be tool-efficient: prefer native read/grep/glob/edit over shelling out, batch independent read-only calls in parallel, "
+    "read full relevant sections instead of tiny line slices, stop promptly once requested edits compile and pass required tests "
+    "(do not leave extra unrequested scratch or test files behind), and never fabricate command outputs, file contents, or external delivery results."
 )
 
 
@@ -121,11 +122,18 @@ def build_effective_system_prompt(runtime: Any) -> str:
         )
     else:
         shell_desc = "enabled with local user permissions"
-    os_desc = (
-        "Windows (cmd/PowerShell — avoid Unix-only commands like head, tail, ls, wc; prefer native read/grep/glob or python -c)"
-        if sys.platform == "win32"
-        else f"{platform.system()} (POSIX shell)"
-    )
+    import shutil as _shutil
+
+    if sys.platform == "win32":
+        if _shutil.which("pwsh"):
+            os_desc = "Windows (PowerShell 7 / pwsh — prefer native read/grep/glob/edit over shelling out)"
+        else:
+            os_desc = (
+                "Windows (cmd.exe — does NOT auto-expand globs like *.in or support Unix head/tail/ls/wc; "
+                "prefer native read/grep/glob/edit tools, or use python -c for globbing/text processing)"
+            )
+    else:
+        os_desc = f"{platform.system()} (POSIX shell)"
     browser_line = ""
     if runtime.effective_tool_role == "interactive":
         b_status = runtime.probe_browser_status()
