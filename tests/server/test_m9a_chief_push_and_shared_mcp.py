@@ -310,3 +310,32 @@ async def test_shared_mcp_pool_per_bot_permission_gates_and_safe_child_teardown(
 
     # Closing primary runtime tears down the shared pool exactly once
     assert close_count == 1
+
+
+def test_bot_identity_overrides_legacy_nickname_in_shared_memory(
+    tmp_path: Path,
+    agent_paths: AgentPaths,
+) -> None:
+    agent_paths.memory_md_path.parent.mkdir(parents=True, exist_ok=True)
+    agent_paths.memory_md_path.write_text(
+        "# User Preferences (MEMORY.md)\n\n- 用户希望称呼我为「大肥鱼」（用户指定的助手昵称）\n",
+        encoding="utf-8",
+    )
+    rt = AgentRuntime(
+        cwd=tmp_path,
+        paths=agent_paths,
+        provider=ScriptedProvider([]),
+        model="mock",
+    )
+    rt.set_active_bot_persona("test", "")
+    from pi_python import UserMessage
+
+    ctx_msgs = rt._transform_context([UserMessage("你好")])
+    sys_text = str(ctx_msgs[0].content)
+    assert "Active Bot Identity (AUTHORITATIVE" in sys_text
+    assert "- Your Name: test" in sys_text
+    assert "Shared User Memory (MEMORY.md" in sys_text
+    assert '[Active Bot Identity Reminder: You are currently "test".' in sys_text
+    # Closing identity reminder appears AFTER MEMORY.md so recency bias reinforces current Bot name
+    assert sys_text.index("大肥鱼") < sys_text.index('[Active Bot Identity Reminder: You are currently "test".')
+

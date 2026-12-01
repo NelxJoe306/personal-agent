@@ -1,8 +1,18 @@
 "use client";
 
 import React from "react";
-import { Paperclip, Quote, Send, Square, Upload, X } from "lucide-react";
-import type { AttachedFile } from "@/lib/types";
+import {
+  FileText,
+  Image as ImageIcon,
+  Paperclip,
+  Quote,
+  Send,
+  ShieldAlert,
+  Square,
+  Upload,
+  X,
+} from "lucide-react";
+import type { AttachedFile, PendingAttachment } from "@/lib/types";
 
 interface ChatComposerProps {
   botName: string;
@@ -11,8 +21,10 @@ interface ChatComposerProps {
   onInputChange: (val: string) => void;
   quotedDraft: string;
   onClearQuote: () => void;
-  attachedFiles: AttachedFile[];
-  onRevokeFile: (bindingId: string) => void;
+  pendingAttachments: PendingAttachment[];
+  onRemovePendingAttachment: (att: PendingAttachment) => void;
+  sessionFiles: AttachedFile[];
+  onRevokeSessionFile: (bindingId: string, filename: string) => void;
   attachOpen: boolean;
   onToggleAttachOpen: () => void;
   onCloseAttach: () => void;
@@ -28,6 +40,12 @@ interface ChatComposerProps {
   filePickerRef: React.RefObject<HTMLInputElement | null>;
 }
 
+function isImageAttachment(att: PendingAttachment): boolean {
+  if (att.previewUrl) return true;
+  if (att.mime && att.mime.startsWith("image/")) return true;
+  return /\.(png|jpe?g|webp|gif)$/i.test(att.filename);
+}
+
 export function ChatComposer({
   botName,
   activeBotBusy,
@@ -35,8 +53,10 @@ export function ChatComposer({
   onInputChange,
   quotedDraft,
   onClearQuote,
-  attachedFiles,
-  onRevokeFile,
+  pendingAttachments,
+  onRemovePendingAttachment,
+  sessionFiles,
+  onRevokeSessionFile,
   attachOpen,
   onToggleAttachOpen,
   onCloseAttach,
@@ -51,6 +71,8 @@ export function ChatComposer({
   textareaRef,
   filePickerRef,
 }: ChatComposerProps) {
+  const canSend = Boolean(input.trim()) || pendingAttachments.length > 0;
+
   return (
     <footer className="shrink-0 border-t border-[#22303c] bg-[#17212b] px-4 py-2.5">
       <div className="mx-auto max-w-3xl">
@@ -75,87 +97,141 @@ export function ChatComposer({
           </div>
         )}
 
-        {attachedFiles.length > 0 && (
-          <div className="mb-2 flex flex-wrap gap-1.5">
-            {attachedFiles.map((f) => (
-              <span
-                key={f.id}
-                className="inline-flex items-center gap-1.5 rounded-full border border-[#22303c] bg-[#0e1621] px-2.5 py-0.5 text-[11px] text-[#6ab2f2]"
-              >
-                <span>
-                  {f.filename} v{f.version}
-                </span>
-                <button
-                  type="button"
-                  onClick={() => onRevokeFile(f.id)}
-                  className="text-slate-400 hover:text-rose-300"
-                  title="撤销该文件绑定"
+        {/* Pending Unsent Attachments for THIS message (cleared immediately on send) */}
+        {pendingAttachments.length > 0 && (
+          <div className="mb-2 flex flex-wrap items-center gap-2">
+            {pendingAttachments.map((att) => {
+              const isImg = isImageAttachment(att);
+              return (
+                <div
+                  key={att.id}
+                  className="group relative flex items-center gap-2 rounded-xl border border-[#2d4054] bg-[#0e1621] p-1.5 pr-7 text-xs text-slate-200 shadow-sm"
                 >
-                  <X className="h-3 w-3" />
-                </button>
-              </span>
-            ))}
+                  {isImg && att.previewUrl ? (
+                    // eslint-disable-next-line @next/next/no-img-element
+                    <img
+                      src={att.previewUrl}
+                      alt={att.filename}
+                      className="h-11 w-11 rounded-lg object-cover ring-1 ring-white/10"
+                    />
+                  ) : isImg ? (
+                    <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-[#17212b] text-[#6ab2f2]">
+                      <ImageIcon className="h-4 w-4" />
+                    </div>
+                  ) : (
+                    <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-[#17212b] text-[#6ab2f2]">
+                      <FileText className="h-4 w-4" />
+                    </div>
+                  )}
+                  <div className="min-w-0 max-w-[160px]">
+                    <div className="truncate text-[11.5px] font-medium text-slate-100">
+                      {att.filename}
+                    </div>
+                    <div className="text-[10px] text-[#6c7f92]">待随本条消息发送</div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => onRemovePendingAttachment(att)}
+                    className="absolute right-1.5 top-1.5 rounded-full p-0.5 text-slate-400 transition hover:bg-white/10 hover:text-rose-300"
+                    title="移除待发送附件（不影响历史对话）"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              );
+            })}
           </div>
         )}
 
         {attachOpen && (
-          <form
-            onSubmit={onAttachSubmit}
-            className="mb-2 flex items-center gap-2 rounded-xl border border-[#22303c] bg-[#0e1621] p-2"
-          >
-            <input
-              ref={filePickerRef}
-              type="file"
-              multiple
-              className="hidden"
-              onChange={(e) => {
-                const chosen = Array.from(e.target.files || []);
-                e.target.value = "";
-                if (chosen.length > 0) onUploadFiles(chosen);
-              }}
-            />
-            <button
-              type="button"
-              disabled={attachSubmitting}
-              onClick={() => filePickerRef.current?.click()}
-              className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-[#22303c] bg-[#17212b] px-2.5 py-1 text-xs text-[#6ab2f2] transition hover:border-[#5288c1]/60"
-            >
-              <Upload className="h-3.5 w-3.5" />
-              选本地文件
-            </button>
-            <input
-              type="text"
-              autoFocus
-              value={attachPathInput}
-              onChange={(e) => onAttachPathChange(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Escape") onCloseAttach();
-              }}
-              placeholder="或输入工作区内相对路径；也支持直接拖拽/Ctrl+V 贴图"
-              className="flex-1 bg-transparent px-2 text-xs text-white placeholder-[#6c7f92] outline-none"
-            />
-            <button
-              type="submit"
-              disabled={attachSubmitting || !attachPathInput.trim()}
-              className="rounded-lg bg-[#2b5278] px-3 py-1 text-xs font-medium text-white hover:bg-[#386996] disabled:opacity-40"
-            >
-              {attachSubmitting ? "处理中..." : "附加"}
-            </button>
-            <button
-              type="button"
-              onClick={onCloseAttach}
-              className="rounded-lg p-1 text-[#8ea1b5] hover:bg-white/[0.06] hover:text-white"
-            >
-              <X className="h-3.5 w-3.5" />
-            </button>
-          </form>
+          <div className="mb-2 space-y-2 rounded-xl border border-[#22303c] bg-[#0e1621] p-2.5">
+            <form onSubmit={onAttachSubmit} className="flex items-center gap-2">
+              <input
+                ref={filePickerRef}
+                type="file"
+                multiple
+                className="hidden"
+                onChange={(e) => {
+                  const chosen = Array.from(e.target.files || []);
+                  e.target.value = "";
+                  if (chosen.length > 0) onUploadFiles(chosen);
+                }}
+              />
+              <button
+                type="button"
+                disabled={attachSubmitting}
+                onClick={() => filePickerRef.current?.click()}
+                className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-[#22303c] bg-[#17212b] px-2.5 py-1 text-xs text-[#6ab2f2] transition hover:border-[#5288c1]/60"
+              >
+                <Upload className="h-3.5 w-3.5" />
+                选本地文件
+              </button>
+              <input
+                type="text"
+                autoFocus
+                value={attachPathInput}
+                onChange={(e) => onAttachPathChange(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Escape") onCloseAttach();
+                }}
+                placeholder="或输入工作区内相对路径；也支持直接拖拽/Ctrl+V 贴图"
+                className="flex-1 bg-transparent px-2 text-xs text-white placeholder-[#6c7f92] outline-none"
+              />
+              <button
+                type="submit"
+                disabled={attachSubmitting || !attachPathInput.trim()}
+                className="rounded-lg bg-[#2b5278] px-3 py-1 text-xs font-medium text-white hover:bg-[#386996] disabled:opacity-40"
+              >
+                {attachSubmitting ? "处理中..." : "附加"}
+              </button>
+              <button
+                type="button"
+                onClick={onCloseAttach}
+                className="rounded-lg p-1 text-[#8ea1b5] hover:bg-white/[0.06] hover:text-white"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </form>
+
+            {/* Separate privacy-revocation manager for already-sent session files */}
+            {sessionFiles.length > 0 && (
+              <div className="border-t border-[#22303c] pt-2">
+                <div className="mb-1.5 flex items-center gap-1.5 text-[11px] text-[#8ea1b5]">
+                  <ShieldAlert className="h-3.5 w-3.5 text-amber-400/90" />
+                  <span>
+                    本会话历史已共享文件（{sessionFiles.length}）· 撤回会同时脱敏抹除引用该文件的历史回复
+                  </span>
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {sessionFiles.map((f) => (
+                    <span
+                      key={f.id}
+                      className="inline-flex items-center gap-1.5 rounded-full border border-[#22303c] bg-[#17212b] px-2.5 py-0.5 text-[11px] text-slate-300"
+                    >
+                      <span className="max-w-[180px] truncate">
+                        {f.filename} v{f.version}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => onRevokeSessionFile(f.id, f.filename)}
+                        className="text-amber-300/80 transition hover:text-rose-400"
+                        title="隐私撤回：抹除上下文与历史回复中该文件的引用"
+                      >
+                        撤回
+                      </button>
+                    </span>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
         )}
 
         <div className="flex items-end gap-2">
           <button
             type="button"
             onClick={onToggleAttachOpen}
-            className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-full transition ${
+            className={`relative flex h-10 w-10 shrink-0 items-center justify-center rounded-full transition ${
               attachOpen
                 ? "bg-[#2b5278] text-white"
                 : "text-[#8ea1b5] hover:bg-white/[0.06] hover:text-white"
@@ -163,6 +239,9 @@ export function ChatComposer({
             title="附加文件或上传图片（支持拖拽 & Ctrl+V 贴图）"
           >
             <Paperclip className="h-5 w-5" />
+            {sessionFiles.length > 0 && !attachOpen && (
+              <span className="absolute right-1.5 top-1.5 h-2 w-2 rounded-full bg-[#5288c1]" />
+            )}
           </button>
 
           <textarea
@@ -179,13 +258,15 @@ export function ChatComposer({
                 e.keyCode !== 229
               ) {
                 e.preventDefault();
-                onSend();
+                if (canSend) onSend();
               }
             }}
             placeholder={
               activeBotBusy
                 ? `${botName} 回复中，直接发消息可中途插话合并...`
-                : `发消息给 ${botName}... (Enter 发送，Shift+Enter 换行，划选文字可引用)`
+                : pendingAttachments.length > 0
+                  ? `补充说明（可直接按 Enter 发送 ${pendingAttachments.length} 个附件）...`
+                  : `发消息给 ${botName}... (Enter 发送，Shift+Enter 换行，划选文字可引用)`
             }
             className="max-h-40 min-h-[40px] flex-1 resize-none rounded-2xl border border-[#22303c] bg-[#0e1621] px-4 py-2.5 text-[14px] leading-snug text-white placeholder-[#6c7f92] outline-none transition focus:border-[#5288c1]"
           />
@@ -203,7 +284,7 @@ export function ChatComposer({
           <button
             type="button"
             onClick={onSend}
-            disabled={!input.trim()}
+            disabled={!canSend}
             className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-[#2b5278] text-white transition hover:bg-[#386996] disabled:opacity-40"
             title={activeBotBusy ? "中途插话发送（不中断当前回复）" : "发送"}
           >

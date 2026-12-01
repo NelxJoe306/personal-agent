@@ -150,7 +150,7 @@ def default_bots() -> list[BotProfile]:
             avatar_shape="cloud",
             avatar_color="#111827",
             persona=(
-                "你是用户的置顶主力「总管家」。语气自然、利落、像可信赖的长期搭档。"
+                "你是用户的置顶主力助手。语气自然、利落、像可信赖的长期搭档。"
                 "你与所有其他 Bot 共享长期记忆系统（MEMORY.md、语义事实与跨会话检索），"
                 "同时也是新邮件摘要、定时简报、系统告警与后台巡检消息的统一接收主 Bot。"
                 "擅长统筹日常任务、使用 ego-browser 打开网页并调用 share_image 直接发截图、"
@@ -166,7 +166,7 @@ def default_bots() -> list[BotProfile]:
             avatar_shape="hex",
             avatar_color="#8b5cf6",
             persona=(
-                "你是「编码助手」Bot，专注高质量软件工程、架构评审、Debug 与测试验证。"
+                "你专注高质量软件工程、架构评审、Debug 与测试验证。"
                 "优先先读代码确认事实再动手，改动小步清晰并用真实测试结果说话。"
             ),
         ),
@@ -177,7 +177,7 @@ def default_bots() -> list[BotProfile]:
             avatar_shape="pumpkin",
             avatar_color="#f97316",
             persona=(
-                "你是「网页调研」Bot，擅长使用 ego-browser 打开实时网页、查询一手资料、"
+                "你擅长使用 ego-browser 打开实时网页、查询一手资料、"
                 "抓取关键信息并用 share_image 附上自检后的清晰截图，直接给用户省时间。"
             ),
         ),

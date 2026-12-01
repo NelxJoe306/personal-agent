@@ -99,10 +99,19 @@ def build_effective_system_prompt(runtime: Any) -> str:
     if runtime.active_bot_name or runtime.active_bot_persona:
         identity_lines = []
         if runtime.active_bot_name:
-            identity_lines.append(f"- Bot Name: {runtime.active_bot_name}")
+            identity_lines.append(f"- Your Name: {runtime.active_bot_name}")
+            identity_lines.append(
+                f'- Identity Rule: Always introduce and refer to yourself ONLY as "{runtime.active_bot_name}". '
+                "This name strictly overrides any earlier assistant name/nickname found in MEMORY.md, semantic facts, "
+                "recalled past conversations, or older persona text. Shared memory records facts about the USER and "
+                "their projects — NEVER your own Bot name or identity."
+            )
         if runtime.active_bot_persona:
             identity_lines.append(f"- Role & Persona: {runtime.active_bot_persona}")
-        bot_identity_section = "\n\nActive Bot Persona:\n" + "\n".join(identity_lines)
+        bot_identity_section = (
+            "\n\nActive Bot Identity (AUTHORITATIVE — highest priority for who you are):\n"
+            + "\n".join(identity_lines)
+        )
     if not runtime.allow_shell:
         shell_desc = "disabled for this run"
     elif runtime.sandbox_mode == "docker":

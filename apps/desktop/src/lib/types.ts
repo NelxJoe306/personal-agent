@@ -149,9 +149,25 @@ export interface AttachedFile {
   filename: string;
   version: number;
   artifact_id: string;
+  mime?: string;
   size_bytes: number;
   sha256: string;
   status: string;
+}
+
+export interface UserAttachmentRef {
+  filename: string;
+  artifact_id: string;
+  mime?: string;
+}
+
+export interface PendingAttachment {
+  id: string;
+  filename: string;
+  version: number;
+  artifact_id: string;
+  mime?: string;
+  previewUrl?: string;
 }
 
 export interface ApprovalPayload {
@@ -186,6 +202,7 @@ export interface TurnTelemetry {
 export interface SteeredInterjection {
   text: string;
   quote?: string;
+  attachments?: UserAttachmentRef[];
   timestamp: number;
 }
 
@@ -193,6 +210,7 @@ export interface ChatTurn {
   id: string;
   userText: string;
   userQuote?: string;
+  userAttachments?: UserAttachmentRef[];
   userTimestamp: number;
   steeredMessages?: SteeredInterjection[];
   assistantText: string;
