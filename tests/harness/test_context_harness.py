@@ -244,7 +244,9 @@ async def test_m2a_e2e_cross_session_recall_and_active_revocation(tmp_path: Path
         sys_after_revoke = provider.captured_calls[-1][0]
         assert isinstance(sys_after_revoke, SystemMessage)
         sys_text_after = str(sys_after_revoke.content)
-        ref_after = str(provider.captured_calls[-1][1].content)
+        # Dynamic references sit right before the latest UserMessage (preserving prior turn prefix for KV cache)
+        ref_after = str(provider.captured_calls[-1][-2].content)
+        assert ref_after.startswith("Reference material")
 
         # Must KEEP permanent preference and tool/message-evidenced deploy progress
         assert "uv" in sys_text_after
@@ -613,3 +615,72 @@ def test_ledger_recall_preserves_preview_beyond_100_chars(tmp_path: Path) -> Non
         "",
     )
     assert "SHA256-GLX-904" in ref_block
+
+
+def test_references_placed_before_latest_user_message_preserves_kv_prefix_cache_and_tool_adjacency(
+    tmp_path: Path,
+) -> None:
+    """Dynamic per-turn references must sit right before the latest UserMessage so prior history stays KV-cacheable."""
+    from pi_python import AssistantMessage, TextContent, ToolCall, ToolResultMessage, validate_history
+
+    paths = AgentPaths(home=tmp_path / "agent_home")
+    store = SQLiteSessionStore(paths.database_path, workspace=tmp_path)
+    blobs = LocalBlobStore(paths.blobs_dir)
+    harness = ContextHarness(
+        store=store,
+        blobs=blobs,
+        memory_md_path=paths.memory_md_path,
+        topics_dir=paths.topics_dir,
+        context_window=20_000,
+    )
+    prior_sess = store.create_session(tmp_path, title="Archive")
+    store.append_messages(
+        prior_sess.id,
+        [
+            UserMessage("Archive alpha: gateway telemetry listens on port 28471."),
+            UserMessage("Archive beta: shard migration digest tag is SHA256-GLX-904."),
+        ],
+    )
+
+    cur_sess = store.create_session(tmp_path, title="LongLive")
+    shared_history = [
+        UserMessage("Let's inspect the build logs."),
+        AssistantMessage.text("Logs look clean across 50 modules."),
+        UserMessage("Check integration suite status."),
+        AssistantMessage.text("All 298 tests passed."),
+    ]
+
+    built_q1 = harness.build_context(
+        [*shared_history, UserMessage("What port does gateway telemetry listen on?")],
+        base_system_prompt="base",
+        session_id=cur_sess.id,
+    )
+    built_q2 = harness.build_context(
+        [*shared_history, UserMessage("What is the shard migration digest tag?")],
+        base_system_prompt="base",
+        session_id=cur_sess.id,
+    )
+
+    # Prefix [system, *shared_history] (first 5 messages) MUST be identical across both queries!
+    assert len(built_q1) == 7 and len(built_q2) == 7
+    assert [m.content for m in built_q1[:5]] == [m.content for m in built_q2[:5]]
+    assert isinstance(built_q1[5], UserMessage) and str(built_q1[5].content).startswith("Reference material")
+    assert "28471" in str(built_q1[5].content)
+    assert isinstance(built_q2[5], UserMessage) and str(built_q2[5].content).startswith("Reference material")
+    assert "SHA256-GLX-904" in str(built_q2[5].content)
+
+    # Inside a tool loop, references must stay BEFORE the turn's UserMessage (never splitting tool_call -> tool_result)
+    tool_history = [
+        *shared_history,
+        UserMessage("Verify gateway telemetry port."),
+        AssistantMessage(content=[ToolCall(id="tc_1", name="read", arguments={"path": "a.py"})]),
+        ToolResultMessage(call_id="tc_1", name="read", content=[TextContent(text="ok")], is_error=False),
+    ]
+    built_tool = harness.build_context(
+        tool_history,
+        base_system_prompt="base",
+        session_id=cur_sess.id,
+    )
+    validate_history(built_tool)
+    assert isinstance(built_tool[5], UserMessage) and str(built_tool[5].content).startswith("Reference material")
+    assert isinstance(built_tool[6], UserMessage) and "Verify gateway telemetry port." in str(built_tool[6].content)
