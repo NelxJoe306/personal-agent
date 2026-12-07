@@ -17,3 +17,4 @@ apps/desktop/out/
 apps/desktop/dist/
 apps/desktop/next-env.d.ts
 apps/desktop/tsconfig.tsbuildinfo
+code_review.md
