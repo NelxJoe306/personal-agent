@@ -727,7 +727,18 @@ class ContextHarness:
         )
         self.last_recalled_ids = tuple(recalled_ids)
         self.last_recalled_channels = recalled_channels
-        return [system, *references, *trimmed_history]
+        if not references:
+            return [system, *trimmed_history]
+        # Place per-turn dynamic references right before the latest UserMessage so the long
+        # [system, *prior_turns] prefix stays byte-identical across turns (preserving KV Prefix Cache)
+        # while keeping AssistantMessage(tool_calls) -> ToolResultMessage adjacency intact.
+        last_user_idx = next(
+            (i for i in range(len(trimmed_history) - 1, -1, -1) if isinstance(trimmed_history[i], UserMessage)),
+            None,
+        )
+        if last_user_idx is None:
+            return [system, *references, *trimmed_history]
+        return [system, *trimmed_history[:last_user_idx], *references, *trimmed_history[last_user_idx:]]
 
     @staticmethod
     def _format_active_files(active_files: Sequence[FileBindingRecord]) -> str:
