@@ -33,6 +33,7 @@ jobs:
         env:
           GITHUB_BASE_REF: ${{ github.base_ref }}
         run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
           BASE_REF="${GITHUB_BASE_REF:-main}"
           if ! git rev-parse --verify --quiet "origin/${BASE_REF}^{commit}" >/dev/null; then
             git fetch --no-tags origin "${BASE_REF}:refs/remotes/origin/${BASE_REF}"
