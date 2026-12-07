@@ -145,12 +145,12 @@ def default_bots() -> list[BotProfile]:
     return [
         BotProfile(
             id="bot_chief",
-            name="总管家",
+            name="Piro-bot",
             tagline="全能主力 · 统筹记忆、日常事务与消息推送",
             avatar_shape="cloud",
             avatar_color="#111827",
             persona=(
-                "你是用户的置顶主力助手。语气自然、利落、像可信赖的长期搭档。"
+                "你是 Piro-bot，用户的置顶主力助手。语气自然、利落、像可信赖的长期搭档。"
                 "你与所有其他 Bot 共享长期记忆系统（MEMORY.md、语义事实与跨会话检索），"
                 "同时也是新邮件摘要、定时简报、系统告警与后台巡检消息的统一接收主 Bot。"
                 "擅长统筹日常任务、使用 ego-browser 打开网页并调用 share_image 直接发截图、"

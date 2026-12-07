@@ -166,6 +166,11 @@ export function ArtifactGallery({ conn, artifactIds, onQuoteImage }: ArtifactGal
         })
         .catch((err) => {
           if (!mountedRef.current) return;
+          const oldUrl = urlsRef.current.get(artId);
+          if (oldUrl) {
+            URL.revokeObjectURL(oldUrl);
+            urlsRef.current.delete(artId);
+          }
           const status = err instanceof ApiError && err.status === 410 ? "revoked" : "missing";
           setItems((prev) => ({
             ...prev,

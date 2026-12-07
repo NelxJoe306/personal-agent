@@ -260,6 +260,7 @@ class ContextHarness:
         self.last_recalled_ids: tuple[str, ...] = ()
         self.last_recalled_channels: dict[str, tuple[str, ...]] = {}
         self.source_binding_ids: set[str] = set()
+        self._fact_vec_cache: dict[tuple[str, str], list[float]] = {}
 
     def begin_turn(self) -> None:
         self.source_binding_ids.clear()
@@ -569,7 +570,14 @@ class ContextHarness:
         q_vec = embed_text(query)
         scored: list[tuple[float, SemanticFactRecord]] = []
         for fact in facts:
-            sim = cosine_similarity(q_vec, embed_text(fact.fact_text))
+            key = (fact.id, fact.fact_text)
+            f_vec = self._fact_vec_cache.get(key)
+            if f_vec is None:
+                if len(self._fact_vec_cache) >= 2000:
+                    self._fact_vec_cache.clear()
+                f_vec = embed_text(fact.fact_text)
+                self._fact_vec_cache[key] = f_vec
+            sim = cosine_similarity(q_vec, f_vec)
             if sim >= 0.35:
                 scored.append((sim, fact))
         scored.sort(key=lambda item: (item[0], item[1].created_at), reverse=True)

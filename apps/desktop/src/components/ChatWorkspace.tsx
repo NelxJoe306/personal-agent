@@ -882,7 +882,36 @@ export function ChatWorkspace() {
         bot_id: targetBotId,
         message: wireMessage,
       });
-      if (res.turn_id && res.turn_id !== tempId) {
+      if (res.status === "steered" && res.turn_id) {
+        // Server was already running a turn for this Bot; fold the optimistic bubble into that turn's steeredMessages
+        // instead of renaming tempId to a duplicate turn_id.
+        const steerItem = {
+          text: rawText,
+          quote: quote || undefined,
+          attachments: userAttachments.length > 0 ? userAttachments : undefined,
+          timestamp: nowMs,
+        };
+        setTurnsByBot((prev) => {
+          const list = prev[targetBotId] || [];
+          const hasTarget = list.some((t) => t.id === res.turn_id);
+          if (!hasTarget) {
+            return {
+              ...prev,
+              [targetBotId]: list.map((t) => (t.id === tempId ? { ...t, id: res.turn_id } : t)),
+            };
+          }
+          return {
+            ...prev,
+            [targetBotId]: list
+              .filter((t) => t.id !== tempId)
+              .map((t) =>
+                t.id === res.turn_id
+                  ? { ...t, steeredMessages: [...(t.steeredMessages || []), steerItem] }
+                  : t
+              ),
+          };
+        });
+      } else if (res.turn_id && res.turn_id !== tempId) {
         setTurnsByBot((prev) => ({
           ...prev,
           [targetBotId]: (prev[targetBotId] || []).map((t) =>
@@ -1198,7 +1227,7 @@ export function ChatWorkspace() {
               <Bot className="h-5 w-5" />
             </div>
             <div>
-              <h1 className="text-base font-semibold text-white">Personal Agent Desktop</h1>
+              <h1 className="text-base font-semibold text-white">Piro-bot Desktop</h1>
               <p className="text-xs text-[#8ea1b5]">连接到本机 `personal-agent --serve` 无头内核</p>
             </div>
           </div>

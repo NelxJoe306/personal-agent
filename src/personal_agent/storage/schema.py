@@ -331,6 +331,14 @@ def init_sqlite_schema(
                     full_text,
                     str(urow["created_at"]),
                 )
+            else:
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO ledger_embeddings(message_id, session_id, vector_json, updated_at)
+                    VALUES (?, ?, '[]', ?);
+                    """,
+                    (str(urow["id"]), str(urow["session_id"]), str(urow["created_at"])),
+                )
 
         conn.execute(
             "INSERT OR REPLACE INTO schema_meta(key, value) VALUES ('schema_version', ?);",
