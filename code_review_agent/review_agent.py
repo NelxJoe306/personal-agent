@@ -1,462 +1,128 @@
-"""Automated read-only AI code review agent powered by the Google Antigravity SDK.
-
-Reviews only the current branch diff (``<base_ref>...HEAD``) using self-contained
-skills from ``code_review_agent/skills/``, a default-deny tool policy
-(``policy.deny_all()``), and a strict pre-tool hook that restricts ``run_command``
-to safe read-only ``git`` commands. Writes structured Markdown findings to
-``code_review.md``.
-"""
+"""Automated read-only AI code review agent powered by the Google Antigravity SDK."""
 
 from __future__ import annotations
 
 import argparse
 import asyncio
 from collections.abc import Mapping, Sequence
-import json
 import os
 from pathlib import Path
-import re
 import shlex
 import subprocess
 import sys
 from typing import Any, Literal
 
-from google.antigravity import (
-    Agent,
-    AgentBehavior,
-    BuiltinTools,
-    CapabilitiesConfig,
-    LocalAgentConfig,
-    types,
-)
+from google.antigravity import Agent, AgentBehavior, BuiltinTools, CapabilitiesConfig, LocalAgentConfig, types
 from google.antigravity.hooks import hooks, policy
 from pydantic import BaseModel, Field, ValidationError
 
-DEFAULT_OUTPUT_FILENAME = "code_review.md"
 DEFAULT_SKILLS_DIR = Path(__file__).resolve().parent / "skills"
-SKILL_LOOKUP_TOOL_NAME = "skill_lookup"
+READ_ONLY_TOOLS = (BuiltinTools.VIEW_FILE, BuiltinTools.LIST_DIR, BuiltinTools.SEARCH_DIR, BuiltinTools.FIND_FILE)
+ENABLED_TOOLS = (*READ_ONLY_TOOLS, BuiltinTools.RUN_COMMAND, BuiltinTools.FINISH)
+ALLOWED_TOOL_NAMES = frozenset({*(t.value for t in ENABLED_TOOLS), "skill_lookup"})
 
-# Read-only builtin file inspection tools exposed to the review agent.
-READ_ONLY_FILE_TOOLS: tuple[BuiltinTools, ...] = (
-    BuiltinTools.VIEW_FILE,
-    BuiltinTools.LIST_DIR,
-    BuiltinTools.SEARCH_DIR,
-    BuiltinTools.FIND_FILE,
-)
-
-# Exact builtin tools enabled in CapabilitiesConfig (write/network/subagent tools
-# are stripped from the model context completely).
-ENABLED_BUILTIN_TOOLS: tuple[BuiltinTools, ...] = (
-    *READ_ONLY_FILE_TOOLS,
-    BuiltinTools.RUN_COMMAND,
-    BuiltinTools.FINISH,
-)
-
-# Exact tool names allowed by the default-deny policy and pre-tool hook.
-ALLOWED_TOOL_NAMES: frozenset[str] = frozenset(
-    {*(tool.value for tool in ENABLED_BUILTIN_TOOLS), SKILL_LOOKUP_TOOL_NAME}
-)
-
-# Read-only git subcommands permitted through run_command.
-ALLOWED_GIT_SUBCOMMANDS: frozenset[str] = frozenset(
-    {
-        "diff",
-        "log",
-        "status",
-        "show",
-        "rev-parse",
-        "merge-base",
-        "branch",
-        "ls-files",
-    }
-)
-
-# Safe global flags permitted before the git subcommand.
-# Notably excludes -c, --config, --config-env, --exec-path, --git-dir, -C, etc.
-ALLOWED_GIT_GLOBAL_FLAGS: frozenset[str] = frozenset(
-    {"--no-pager", "-P", "--no-optional-locks"}
-)
-
-# Safe read-only flags permitted for `git branch` (positional args are blocked so
-# `git branch <name>` cannot create branches).
-ALLOWED_GIT_BRANCH_FLAGS: frozenset[str] = frozenset(
-    {
-        "-a",
-        "--all",
-        "-r",
-        "--remotes",
-        "-l",
-        "--list",
-        "-v",
-        "-vv",
-        "--verbose",
-        "--show-current",
-        "--merged",
-        "--no-merged",
-        "--contains",
-        "--no-contains",
-        "--abbrev",
-        "--no-abbrev",
-        "--color",
-        "--no-color",
-        "--column",
-        "--no-column",
-    }
-)
-
-ALLOWED_GIT_BRANCH_FLAG_PREFIXES: tuple[str, ...] = (
-    "--sort=",
-    "--format=",
-    "--color=",
-    "--abbrev=",
-    "--column=",
-)
-
-# Shell metacharacters / control characters rejected anywhere in run_command.
-# Includes bare "$" to prevent shell variable expansion ($GEMINI_API_KEY,
-# $env:GEMINI_API_KEY), command substitution ($(...)), parameter expansion
-# (${...}), and ANSI-C quoting ($'...').
-BLOCKED_SHELL_METACHARS: tuple[str, ...] = (
-    "&&",
-    "||",
-    ";",
-    "|",
-    "&",
-    "$",
-    "`",
-    ">",
-    "<",
-    "\n",
-    "\r",
-    "\x00",
-)
-
-# Flags that can write files, invoke external programs, or read outside the repo.
-BLOCKED_GIT_SUBCOMMAND_FLAGS: frozenset[str] = frozenset(
-    {
-        "--output",
-        "--ext-diff",
-        "--textconv",
-        "--no-index",
-    }
-)
-
-BLOCKED_GIT_SUBCOMMAND_FLAG_PREFIXES: tuple[str, ...] = ("--output=",)
-
-_COMMAND_ARG_KEYS: tuple[str, ...] = (
-    "CommandLine",
-    "command_line",
-    "command",
-    "cmd",
-)
-
-_SEVERITY_ORDER: dict[str, int] = {
-    "Critical": 0,
-    "Required": 1,
-    "Optional": 2,
-    "Nit": 3,
-    "FYI": 4,
-}
-
-_SEVERITY_EMOJI: dict[str, str] = {
-    "Critical": "🔴",
-    "Required": "🟠",
-    "Optional": "🟡",
-    "Nit": "🔵",
-    "FYI": "ℹ️",
-}
+ALLOWED_GIT_SUBCOMMANDS = frozenset({"diff", "log", "status", "show", "rev-parse", "merge-base", "branch", "ls-files"})
+ALLOWED_GIT_GLOBAL_FLAGS = frozenset({"--no-pager", "-P", "--no-optional-locks"})
+ALLOWED_BRANCH_FLAGS = frozenset({"-a", "--all", "-r", "--remotes", "-l", "--list", "-v", "-vv", "--verbose", "--show-current"})
+BLOCKED_SUBCOMMAND_FLAGS = frozenset({"--output", "--ext-diff", "--textconv", "--no-index"})
+# Blocks chaining, pipes, redirects, and shell/env expansion ($VAR, $(...), ${...}, $'...').
+BLOCKED_SHELL_CHARS = frozenset({";", "|", "&", "$", "`", ">", "<", "\n", "\r", "\x00"})
+_SEVERITY_RANK = {"Critical": 0, "Required": 1, "Optional": 2, "Nit": 3, "FYI": 4}
 
 
 class ReviewFinding(BaseModel):
-    """A single actionable code review finding."""
-
-    severity: Literal["Critical", "Required", "Optional", "Nit", "FYI"] = Field(
-        description="Severity level of the finding."
-    )
-    category: Literal[
-        "Correctness",
-        "Security",
-        "Architecture",
-        "Performance",
-        "Readability",
-        "Testing",
-    ] = Field(description="Review axis/category of the finding.")
-    file_path: str = Field(
-        description="Repository-relative file path where the issue occurs."
-    )
-    line: str = Field(
-        default="",
-        description="Optional line number or line range (e.g. '42' or '42-55').",
-    )
-    title: str = Field(description="Concise one-line title of the finding.")
-    description: str = Field(
-        description="Clear technical explanation of the issue and its impact."
-    )
-    suggestion: str = Field(
-        default="",
-        description="Concrete recommended fix or structural remedy.",
-    )
+    severity: Literal["Critical", "Required", "Optional", "Nit", "FYI"]
+    category: Literal["Correctness", "Security", "Architecture", "Performance", "Readability", "Testing"]
+    file_path: str
+    line: str = ""
+    title: str
+    description: str
+    suggestion: str = ""
 
 
 class CodeReviewReport(BaseModel):
-    """Structured code review output returned via the SDK finish schema."""
-
-    verdict: Literal["Approve", "Request Changes", "Comment"] = Field(
-        description="Overall merge recommendation for the reviewed diff."
-    )
-    summary: str = Field(
-        description="High-level summary of the change and key review takeaways."
-    )
-    findings: list[ReviewFinding] = Field(
-        default_factory=list,
-        description="Ordered list of concrete findings (empty if none).",
-    )
-    strengths: list[str] = Field(
-        default_factory=list,
-        description="Notable strengths or well-implemented aspects of the change.",
-    )
+    verdict: Literal["Approve", "Request Changes", "Comment"]
+    summary: str
+    findings: list[ReviewFinding] = Field(default_factory=list)
+    strengths: list[str] = Field(default_factory=list)
 
 
-def extract_command_line(args: Mapping[str, Any]) -> str | None:
-    """Extracts the shell command string from run_command tool arguments."""
-    for key in _COMMAND_ARG_KEYS:
-        value = args.get(key)
-        if isinstance(value, str):
-            return value
-    return None
+def _extract_cmd(args: Mapping[str, Any]) -> str | None:
+    return next((v for k in ("CommandLine", "command_line", "command", "cmd") if isinstance(v := args.get(k), str)), None)
 
 
 def validate_git_command(command: str) -> tuple[bool, str]:
-    """Validates that a shell command is strictly a safe read-only git command.
-
-    Rejects shell chaining, pipes, subshells, redirections, newlines,
-    non-git commands, dangerous git global flags (such as ``-c`` or
-    ``--exec-path``), mutating git subcommands, and mutating/file-writing
-    subcommand flags (such as ``git diff --output=...`` or ``git branch -D``).
-
-    Returns:
-        A tuple ``(allowed, reason)``.
-    """
+    """Allow only safe, read-only `git` commands with no shell metacharacters."""
     if not isinstance(command, str) or not command.strip():
-        return False, "Blocked run_command: command must be a non-empty string."
-
-    for meta in BLOCKED_SHELL_METACHARS:
-        if meta in command:
-            return (
-                False,
-                f"Blocked run_command: disallowed shell metacharacter {meta!r}.",
-            )
-
+        return False, "Blocked run_command: empty command."
+    if any(ch in command for ch in BLOCKED_SHELL_CHARS):
+        return False, "Blocked run_command: disallowed shell metacharacter or variable expansion."
     try:
         tokens = shlex.split(command, posix=True)
     except ValueError as exc:
-        return (
-            False,
-            f"Blocked run_command: malformed shell quoting ({exc}).",
-        )
-
-    if len(tokens) < 2:
-        return (
-            False,
-            "Blocked run_command: expected a read-only 'git <subcommand>' invocation.",
-        )
-
-    if tokens[0] != "git":
-        return (
-            False,
-            f"Blocked run_command: only 'git' is allowed, got {tokens[0]!r}.",
-        )
-
+        return False, f"Blocked run_command: malformed shell quoting ({exc})."
+    if len(tokens) < 2 or tokens[0] != "git":
+        return False, "Blocked run_command: only 'git <subcommand>' is allowed."
     idx = 1
     while idx < len(tokens) and tokens[idx].startswith("-"):
-        flag = tokens[idx]
-        if flag not in ALLOWED_GIT_GLOBAL_FLAGS:
-            return (
-                False,
-                f"Blocked run_command: disallowed global git option {flag!r}.",
-            )
+        if tokens[idx] not in ALLOWED_GIT_GLOBAL_FLAGS:
+            return False, f"Blocked run_command: disallowed global git flag {tokens[idx]!r}."
         idx += 1
-
-    if idx >= len(tokens):
-        return False, "Blocked run_command: missing git subcommand."
-
-    subcommand = tokens[idx]
-    if subcommand not in ALLOWED_GIT_SUBCOMMANDS:
-        return (
-            False,
-            f"Blocked run_command: git subcommand {subcommand!r} is not in the "
-            f"read-only allowlist ({', '.join(sorted(ALLOWED_GIT_SUBCOMMANDS))}).",
-        )
-
-    sub_args = tokens[idx + 1 :]
-    for arg in sub_args:
-        if arg in BLOCKED_GIT_SUBCOMMAND_FLAGS or any(
-            arg.startswith(prefix)
-            for prefix in BLOCKED_GIT_SUBCOMMAND_FLAG_PREFIXES
-        ):
-            return (
-                False,
-                f"Blocked run_command: disallowed git {subcommand} flag {arg!r}.",
-            )
-
-    if subcommand == "branch":
-        for arg in sub_args:
-            if arg not in ALLOWED_GIT_BRANCH_FLAGS and not any(
-                arg.startswith(prefix)
-                for prefix in ALLOWED_GIT_BRANCH_FLAG_PREFIXES
-            ):
-                return (
-                    False,
-                    f"Blocked run_command: disallowed git branch argument {arg!r} "
-                    "(only read-only listing flags are permitted).",
-                )
-
-    return True, f"Allowed read-only git {subcommand} command."
-
-
-def is_safe_git_command_args(args: Mapping[str, Any]) -> bool:
-    """Policy predicate returning True iff run_command args are a safe read-only git command."""
-    cmd = extract_command_line(args)
-    if cmd is None:
-        return False
-    allowed, _ = validate_git_command(cmd)
-    return allowed
+    if idx >= len(tokens) or tokens[idx] not in ALLOWED_GIT_SUBCOMMANDS:
+        sub = tokens[idx] if idx < len(tokens) else "<missing>"
+        return False, f"Blocked run_command: git subcommand {sub!r} is not read-only."
+    sub, sub_args = tokens[idx], tokens[idx + 1 :]
+    if any(a in BLOCKED_SUBCOMMAND_FLAGS or a.startswith("--output=") for a in sub_args):
+        return False, f"Blocked run_command: disallowed git {sub} flag."
+    if sub == "branch" and any(a not in ALLOWED_BRANCH_FLAGS for a in sub_args):
+        return False, "Blocked run_command: only read-only listing flags are allowed for 'git branch'."
+    return True, f"Allowed read-only git {sub}."
 
 
 @hooks.pre_tool_call_decide
-async def enforce_read_only_tools_hook(
-    tool_call: types.ToolCall,
-) -> types.HookResult:
-    """Pre-tool decision hook enforcing read-only tools and safe read-only git commands."""
+async def enforce_read_only_tools_hook(tool_call: types.ToolCall) -> types.HookResult:
     if tool_call.name not in ALLOWED_TOOL_NAMES:
-        return types.HookResult(
-            allow=False,
-            message=(
-                f"Tool '{tool_call.name}' is denied in read-only code review mode."
-            ),
-        )
-
+        return types.HookResult(allow=False, message=f"Tool '{tool_call.name}' is denied in read-only mode.")
     if tool_call.name == BuiltinTools.RUN_COMMAND.value:
-        cmd = extract_command_line(tool_call.args)
+        cmd = _extract_cmd(tool_call.args)
         if cmd is None:
-            return types.HookResult(
-                allow=False,
-                message="Blocked run_command: missing command string in arguments.",
-            )
-        allowed, reason = validate_git_command(cmd)
-        if not allowed:
+            return types.HookResult(allow=False, message="Blocked run_command: missing command argument.")
+        ok, reason = validate_git_command(cmd)
+        if not ok:
             return types.HookResult(allow=False, message=reason)
-
     return types.HookResult(allow=True)
 
 
 def build_policies() -> list[policy.Policy]:
-    """Constructs the default-deny policy list allowing only read-only review tools."""
     return [
         policy.deny_all(),
-        *(policy.allow(tool.value) for tool in READ_ONLY_FILE_TOOLS),
+        *(policy.allow(t.value) for t in READ_ONLY_TOOLS),
         policy.allow(BuiltinTools.FINISH.value),
-        policy.allow(SKILL_LOOKUP_TOOL_NAME),
+        policy.allow("skill_lookup"),
         policy.allow(
             BuiltinTools.RUN_COMMAND.value,
-            when=is_safe_git_command_args,
+            when=lambda args: (cmd := _extract_cmd(args)) is not None and validate_git_command(cmd)[0],
             name="allow_read_only_git",
         ),
     ]
 
 
-def build_system_instructions(*, base_ref: str) -> str:
-    """Builds focused system instructions for the automated branch review agent."""
-    return (
-        "You are an automated, read-only senior staff engineer performing a thorough "
-        "pull request code review.\n\n"
-        "Operating rules:\n"
-        "1. Load and apply the installed skills (`code-review-and-quality` and "
-        "`security-and-hardening`) before finalizing your assessment.\n"
-        f"2. Review ONLY the changes introduced on the current branch relative to "
-        f"`{base_ref}` (via `git diff {base_ref}...HEAD` and `git log --oneline "
-        f"{base_ref}..HEAD`). Do not review unrelated pre-existing code except to "
-        "verify callers, invariants, or boundaries touched by this diff.\n"
-        "3. Use read-only file inspection tools (`view_file`, `search_directory`, "
-        "`list_directory`, `find_file`) to verify surrounding context so you do not "
-        "report false positives.\n"
-        "4. You may only execute safe, read-only `git` commands (`diff`, `log`, "
-        "`status`, `show`, `rev-parse`, `merge-base`, `branch --show-current`, "
-        "`ls-files`). Never attempt shell chaining, piping, redirection, or any "
-        "mutating command.\n"
-        "5. Lead with high-conviction correctness, security, and architectural "
-        "findings. Zero findings is a valid result—never invent issues. Always "
-        "finish by returning the structured `CodeReviewReport` via the `finish` tool."
-    )
-
-
-def build_review_prompt(
-    *,
-    base_ref: str,
-    head_sha: str,
-    changed_files: Sequence[str],
-) -> str:
-    """Builds the review turn prompt scoped strictly to the branch diff."""
-    files_preview = "\n".join(f"- `{path}`" for path in changed_files[:100])
-    if len(changed_files) > 100:
-        files_preview += f"\n- ... ({len(changed_files) - 100} additional files)"
-    return (
-        f"Review the current branch changes (`{base_ref}...HEAD`, HEAD `{head_sha}`).\n\n"
-        f"Changed files ({len(changed_files)}):\n{files_preview}\n\n"
-        "Instructions:\n"
-        "1. Consult the `code-review-and-quality` and `security-and-hardening` skills.\n"
-        f"2. Run `git diff {base_ref}...HEAD` (and per-file diffs or `view_file` as "
-        "needed) to inspect the exact changes and surrounding context.\n"
-        "3. Evaluate across correctness, security, architecture, performance, "
-        "readability, and test coverage.\n"
-        "4. Return your final structured `CodeReviewReport` via the `finish` tool."
-    )
-
-
-def require_gemini_api_key(env: Mapping[str, str] | None = None) -> str:
-    """Returns GEMINI_API_KEY from environment or fails fast with a clear error."""
-    source = os.environ if env is None else env
-    api_key = source.get("GEMINI_API_KEY", "").strip()
-    if not api_key:
-        raise RuntimeError(
-            "Missing GEMINI_API_KEY environment variable. "
-            "Set GEMINI_API_KEY before running code_review_agent/review_agent.py."
-        )
-    return api_key
-
-
-def build_agent_config(
-    *,
-    repo_root: Path,
-    skills_dir: Path,
-    base_ref: str,
-    api_key: str,
-    model: str | None = None,
-) -> LocalAgentConfig:
-    """Creates a hardened LocalAgentConfig for read-only branch code review."""
-    resolved_repo = repo_root.resolve()
+def build_agent_config(*, repo_root: Path, skills_dir: Path, base_ref: str, api_key: str, model: str | None = None) -> LocalAgentConfig:
     resolved_skills = skills_dir.resolve()
-    if not resolved_skills.is_dir():
-        raise FileNotFoundError(
-            f"Skills directory not found: {resolved_skills}"
-        )
-    if not any(resolved_skills.rglob("SKILL.md")):
-        raise FileNotFoundError(
-            f"No SKILL.md files found under skills directory: {resolved_skills}"
-        )
-
-    capabilities = CapabilitiesConfig(
-        enabled_tools=list(ENABLED_BUILTIN_TOOLS),
-        enable_subagents=False,
-        agent_behavior=AgentBehavior.AUTONOMOUS,
-    )
-
+    if not resolved_skills.is_dir() or not any(resolved_skills.rglob("SKILL.md")):
+        raise FileNotFoundError(f"No SKILL.md found under skills directory: {resolved_skills}")
     return LocalAgentConfig(
-        system_instructions=build_system_instructions(base_ref=base_ref),
-        capabilities=capabilities,
+        system_instructions=(
+            "You are an automated, read-only code review agent.\n"
+            "1. Load and follow `code-review-and-quality` and `security-and-hardening` skills.\n"
+            f"2. Review ONLY `{base_ref}...HEAD` using read-only git and file tools.\n"
+            "3. Report high-conviction correctness, security, architecture, performance, and test findings; do not invent issues.\n"
+            "4. Return the final structured `CodeReviewReport` via `finish`."
+        ),
+        capabilities=CapabilitiesConfig(enabled_tools=list(ENABLED_TOOLS), enable_subagents=False, agent_behavior=AgentBehavior.AUTONOMOUS),
         policies=build_policies(),
         hooks=[enforce_read_only_tools_hook],
-        workspaces=[str(resolved_repo)],
+        workspaces=[str(repo_root.resolve())],
         skills_paths=[str(resolved_skills)],
         response_schema=CodeReviewReport,
         api_key=api_key,
@@ -464,386 +130,97 @@ def build_agent_config(
     )
 
 
-def _run_git(repo_root: Path, *args: str) -> subprocess.CompletedProcess[str]:
-    """Runs a git subprocess against repo_root without invoking a shell."""
-    return subprocess.run(
-        ["git", "-C", str(repo_root), *args],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=False,
-    )
+def _git(repo_root: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(["git", "-C", str(repo_root), *args], capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
 
 
-def _git_ref_exists(repo_root: Path, ref: str) -> bool:
-    """Returns True if ref resolves to a commit in repo_root."""
-    if not ref or ref.startswith("-"):
-        return False
-    res = _run_git(repo_root, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}")
-    return res.returncode == 0
-
-
-def resolve_repo_root(explicit_repo_root: Path | None = None) -> Path:
-    """Resolves the git repository root directory."""
-    if explicit_repo_root is not None:
-        return explicit_repo_root.resolve()
-    res = _run_git(Path.cwd(), "rev-parse", "--show-toplevel")
-    if res.returncode == 0 and res.stdout.strip():
-        return Path(res.stdout.strip()).resolve()
-    return Path(__file__).resolve().parent.parent
-
-
-def resolve_base_ref(
-    repo_root: Path,
-    explicit_base_ref: str | None = None,
-    env: Mapping[str, str] | None = None,
-) -> str:
-    """Resolves the comparison base ref for `git diff <base_ref>...HEAD`.
-
-    Resolution order:
-    1. Explicit ``--base-ref`` (checking ``<ref>``, then ``origin/<ref>``).
-    2. ``GITHUB_BASE_REF`` environment variable (checking ``origin/<ref>``, then ``<ref>``).
-    3. Default fallbacks: ``origin/main``, ``main``, ``origin/master``, ``master``.
-    """
+def resolve_base_ref(repo_root: Path, explicit: str | None = None, env: Mapping[str, str] | None = None) -> str:
+    source = os.environ if env is None else env
     candidates: list[str] = []
-
-    if explicit_base_ref and explicit_base_ref.strip():
-        ref = explicit_base_ref.strip()
-        candidates.append(ref)
-        if not ref.startswith("origin/"):
-            candidates.append(f"origin/{ref}")
+    if explicit and (ref := explicit.strip()):
+        candidates.extend([ref] if ref.startswith("origin/") else [ref, f"origin/{ref}"])
     else:
-        source = os.environ if env is None else env
-        gh_base = source.get("GITHUB_BASE_REF", "").strip()
-        if gh_base:
-            if not gh_base.startswith("origin/"):
-                candidates.append(f"origin/{gh_base}")
-            candidates.append(gh_base)
+        if gh := source.get("GITHUB_BASE_REF", "").strip():
+            candidates.extend([gh] if gh.startswith("origin/") else [f"origin/{gh}", gh])
         candidates.extend(("origin/main", "main", "origin/master", "master"))
-
-    seen: set[str] = set()
-    for candidate in candidates:
-        if candidate in seen:
-            continue
-        seen.add(candidate)
-        if _git_ref_exists(repo_root, candidate):
-            return candidate
-
-    raise RuntimeError(
-        "Could not resolve a base git ref for diffing "
-        f"(tried: {', '.join(candidates)}). "
-        "Ensure the base branch is fetched (e.g. fetch-depth: 0) or pass --base-ref."
-    )
+    for ref in dict.fromkeys(candidates):
+        if ref and not ref.startswith("-") and _git(repo_root, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}").returncode == 0:
+            return ref
+    raise RuntimeError(f"Could not resolve base git ref (tried: {', '.join(candidates)}).")
 
 
-def get_head_sha(repo_root: Path) -> str:
-    """Returns the abbreviated commit SHA of HEAD."""
-    res = _run_git(repo_root, "rev-parse", "--short", "HEAD")
-    if res.returncode == 0 and res.stdout.strip():
-        return res.stdout.strip()
-    return "HEAD"
-
-
-def get_changed_files(repo_root: Path, base_ref: str) -> list[str]:
-    """Returns repository-relative paths changed in `<base_ref>...HEAD`."""
-    res = _run_git(repo_root, "diff", "--name-only", f"{base_ref}...HEAD")
-    if res.returncode != 0:
-        raise RuntimeError(
-            f"Failed to compute git diff '{base_ref}...HEAD': {res.stderr.strip()}"
-        )
-    return [line.strip() for line in res.stdout.splitlines() if line.strip()]
-
-
-def format_no_changes_markdown(*, base_ref: str, head_sha: str) -> str:
-    """Formats a clean Markdown report when the branch diff is empty."""
-    return (
-        "## Automated Code Review\n\n"
-        "**Verdict:** Approve\n"
-        f"**Diff Range:** `{base_ref}...{head_sha}`\n"
-        "**Changed Files:** 0\n\n"
-        "No changes to review between "
-        f"`{base_ref}` and `{head_sha}`.\n"
-    )
-
-
-def format_review_markdown(
-    report: CodeReviewReport,
-    *,
-    base_ref: str,
-    head_sha: str,
-    changed_files: Sequence[str],
-) -> str:
-    """Renders a validated CodeReviewReport into clean GitHub-flavored Markdown."""
-    sorted_findings = sorted(
-        report.findings,
-        key=lambda f: (_SEVERITY_ORDER.get(f.severity, 99), f.file_path, f.line),
-    )
-
-    counts = {sev: 0 for sev in _SEVERITY_ORDER}
-    for finding in sorted_findings:
-        counts[finding.severity] = counts.get(finding.severity, 0) + 1
-
-    lines: list[str] = [
-        "## Automated Code Review",
-        "",
-        f"**Verdict:** {report.verdict}",
-        f"**Diff Range:** `{base_ref}...{head_sha}`",
-        f"**Changed Files:** {len(changed_files)}",
-        "",
-        "### Summary",
-        "",
-        report.summary.strip(),
-        "",
+def render_markdown(structured: Any, raw_text: str, *, base_ref: str, head_sha: str, changed_files: Sequence[str]) -> str:
+    report: CodeReviewReport | None = None
+    if structured is not None:
+        try:
+            report = structured if isinstance(structured, CodeReviewReport) else CodeReviewReport.model_validate(structured)
+        except ValidationError:
+            report = None
+    if report is None:
+        body = raw_text.strip() or "No review output was returned by the model."
+        return f"## Automated Code Review\n\n**Diff Range:** `{base_ref}...{head_sha}`  \n**Changed Files:** {len(changed_files)}\n\n{body}\n"
+    lines = [
+        f"## Automated Code Review\n\n**Verdict:** {report.verdict}  \n**Diff Range:** `{base_ref}...{head_sha}`  \n**Changed Files:** {len(changed_files)}\n",
+        f"### Summary\n\n{report.summary.strip()}\n",
     ]
-
-    if sorted_findings:
-        lines.extend(
-            [
-                "### Findings Overview",
-                "",
-                "| Severity | Count |",
-                "| --- | ---: |",
-            ]
-        )
-        for sev in _SEVERITY_ORDER:
-            if counts[sev] > 0:
-                lines.append(f"| {_SEVERITY_EMOJI[sev]} {sev} | {counts[sev]} |")
-        lines.extend(["", "### Detailed Findings", ""])
-
-        for idx, finding in enumerate(sorted_findings, start=1):
-            loc = f"`{finding.file_path}`"
-            if finding.line.strip():
-                loc = f"`{finding.file_path}:{finding.line.strip()}`"
-            emoji = _SEVERITY_EMOJI.get(finding.severity, "")
-            lines.append(
-                f"#### {idx}. {emoji} [{finding.severity}] {finding.title}"
-            )
-            lines.append(f"- **Category:** {finding.category}")
-            lines.append(f"- **Location:** {loc}")
-            lines.append(f"- **Details:** {finding.description.strip()}")
-            if finding.suggestion.strip():
-                lines.append(
-                    f"- **Suggestion:** {finding.suggestion.strip()}"
-                )
+    findings = sorted(report.findings, key=lambda f: (_SEVERITY_RANK.get(f.severity, 99), f.file_path, f.line))
+    if findings:
+        lines.append("### Findings\n")
+        for i, f in enumerate(findings, 1):
+            loc = f"`{f.file_path}:{f.line.strip()}`" if f.line.strip() else f"`{f.file_path}`"
+            lines.extend([f"#### {i}. [{f.severity}] ({f.category}) {f.title}", f"- **Location:** {loc}", f"- **Details:** {f.description.strip()}"])
+            if f.suggestion.strip():
+                lines.append(f"- **Suggestion:** {f.suggestion.strip()}")
             lines.append("")
     else:
-        lines.extend(
-            [
-                "### Findings",
-                "",
-                "No blocking or notable issues found in the reviewed diff.",
-                "",
-            ]
-        )
-
+        lines.append("### Findings\n\nNo issues found.\n")
     if report.strengths:
-        lines.extend(["### Strengths", ""])
-        for item in report.strengths:
-            if item.strip():
-                lines.append(f"- {item.strip()}")
-        lines.append("")
-
+        lines.extend(["### Strengths\n", *(f"- {s.strip()}" for s in report.strengths if s.strip())])
     return "\n".join(lines).rstrip() + "\n"
 
 
-def format_fallback_markdown(
-    raw_text: str,
-    *,
-    base_ref: str,
-    head_sha: str,
-    changed_files: Sequence[str],
-) -> str:
-    """Formats unstructured agent text output as a clean Markdown fallback."""
-    body = raw_text.strip() or "No review output was returned by the model."
-    return (
-        "## Automated Code Review\n\n"
-        f"**Diff Range:** `{base_ref}...{head_sha}`\n"
-        f"**Changed Files:** {len(changed_files)}\n\n"
-        f"{body}\n"
-    )
-
-
-def _try_parse_report_from_text(raw_text: str) -> CodeReviewReport | None:
-    """Attempts to extract a CodeReviewReport JSON payload from raw text."""
-    stripped = raw_text.strip()
-    if not stripped:
-        return None
-    fenced = re.search(r"```(?:json)?\s*(\{.*\})\s*```", stripped, re.DOTALL)
-    candidate = fenced.group(1) if fenced else stripped
-    if not candidate.startswith("{"):
-        return None
-    try:
-        parsed = json.loads(candidate)
-        return CodeReviewReport.model_validate(parsed)
-    except (json.JSONDecodeError, ValidationError):
-        return None
-
-
-def render_response_to_markdown(
-    structured: Any,
-    raw_text: str,
-    *,
-    base_ref: str,
-    head_sha: str,
-    changed_files: Sequence[str],
-) -> str:
-    """Converts SDK structured output (with text fallback) to Markdown."""
-    if structured is not None:
-        try:
-            report = (
-                structured
-                if isinstance(structured, CodeReviewReport)
-                else CodeReviewReport.model_validate(structured)
-            )
-            return format_review_markdown(
-                report,
-                base_ref=base_ref,
-                head_sha=head_sha,
-                changed_files=changed_files,
-            )
-        except ValidationError:
-            pass
-
-    parsed_from_text = _try_parse_report_from_text(raw_text)
-    if parsed_from_text is not None:
-        return format_review_markdown(
-            parsed_from_text,
-            base_ref=base_ref,
-            head_sha=head_sha,
-            changed_files=changed_files,
-        )
-
-    return format_fallback_markdown(
-        raw_text,
-        base_ref=base_ref,
-        head_sha=head_sha,
-        changed_files=changed_files,
-    )
-
-
 async def run_review(
-    *,
-    repo_root: Path | None = None,
-    output_path: Path | None = None,
-    base_ref: str | None = None,
-    skills_dir: Path | None = None,
-    model: str | None = None,
-    env: Mapping[str, str] | None = None,
+    *, repo_root: Path | None = None, output_path: Path | None = None, base_ref: str | None = None,
+    skills_dir: Path | None = None, model: str | None = None, env: Mapping[str, str] | None = None,
 ) -> Path:
-    """Executes the branch code review and writes Markdown output to disk."""
-    source_env = os.environ if env is None else env
-    api_key = require_gemini_api_key(source_env)
+    source = os.environ if env is None else env
+    if not (api_key := source.get("GEMINI_API_KEY", "").strip()):
+        raise RuntimeError("Missing GEMINI_API_KEY environment variable.")
+    top = _git(Path.cwd(), "rev-parse", "--show-toplevel") if repo_root is None else None
+    repo = repo_root.resolve() if repo_root else (Path(top.stdout.strip()).resolve() if top and top.returncode == 0 and top.stdout.strip() else Path(__file__).resolve().parent.parent)
+    out = (output_path or (repo / "code_review.md")).resolve()
+    out.parent.mkdir(parents=True, exist_ok=True)
+    base = resolve_base_ref(repo, explicit=base_ref, env=source)
+    head = (h.stdout.strip() if (h := _git(repo, "rev-parse", "--short", "HEAD")).returncode == 0 and h.stdout.strip() else "HEAD")
+    diff = _git(repo, "diff", "--name-only", f"{base}...HEAD")
+    if diff.returncode != 0:
+        raise RuntimeError(f"Failed to compute git diff '{base}...HEAD': {diff.stderr.strip()}")
+    changed = [line.strip() for line in diff.stdout.splitlines() if line.strip()]
+    if not changed:
+        out.write_text(f"## Automated Code Review\n\n**Verdict:** Approve  \n**Diff Range:** `{base}...{head}`  \n**Changed Files:** 0\n\nNo changes to review between `{base}` and `{head}`.\n", encoding="utf-8")
+        return out
 
-    resolved_repo = resolve_repo_root(repo_root)
-    resolved_output = (
-        output_path.resolve()
-        if output_path is not None
-        else (resolved_repo / DEFAULT_OUTPUT_FILENAME).resolve()
-    )
-    resolved_skills = (
-        skills_dir.resolve() if skills_dir is not None else DEFAULT_SKILLS_DIR
-    )
-    resolved_model = model or source_env.get("AGY_REVIEW_MODEL", "").strip() or None
-
-    resolved_base = resolve_base_ref(
-        resolved_repo, explicit_base_ref=base_ref, env=source_env
-    )
-    head_sha = get_head_sha(resolved_repo)
-    changed_files = get_changed_files(resolved_repo, resolved_base)
-
-    resolved_output.parent.mkdir(parents=True, exist_ok=True)
-
-    if not changed_files:
-        markdown = format_no_changes_markdown(
-            base_ref=resolved_base, head_sha=head_sha
-        )
-        resolved_output.write_text(markdown, encoding="utf-8")
-        return resolved_output
-
-    config = build_agent_config(
-        repo_root=resolved_repo,
-        skills_dir=resolved_skills,
-        base_ref=resolved_base,
-        api_key=api_key,
-        model=resolved_model,
-    )
-    prompt = build_review_prompt(
-        base_ref=resolved_base,
-        head_sha=head_sha,
-        changed_files=changed_files,
-    )
-
-    async with Agent(config) as agent:
-        response = await agent.chat(prompt)
-        structured = await response.structured_output()
-        raw_text = await response.text()
-
-    markdown = render_response_to_markdown(
-        structured,
-        raw_text,
-        base_ref=resolved_base,
-        head_sha=head_sha,
-        changed_files=changed_files,
-    )
-    resolved_output.write_text(markdown, encoding="utf-8")
-    return resolved_output
-
-
-def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
-    """Parses CLI arguments for the automated code review agent."""
-    parser = argparse.ArgumentParser(
-        description="Run read-only AI code review on current branch changes."
-    )
-    parser.add_argument(
-        "--base-ref",
-        default=None,
-        help="Git base ref to diff against (defaults to GITHUB_BASE_REF, origin/main, or main).",
-    )
-    parser.add_argument(
-        "--output",
-        type=Path,
-        default=None,
-        help=f"Path to write Markdown review output (default: <repo_root>/{DEFAULT_OUTPUT_FILENAME}).",
-    )
-    parser.add_argument(
-        "--repo-root",
-        type=Path,
-        default=None,
-        help="Path to the git repository root (default: auto-detected).",
-    )
-    parser.add_argument(
-        "--skills-dir",
-        type=Path,
-        default=None,
-        help="Path to skills directory (default: code_review_agent/skills).",
-    )
-    parser.add_argument(
-        "--model",
-        default=None,
-        help="Optional Gemini model override (defaults to AGY_REVIEW_MODEL or SDK default).",
-    )
-    return parser.parse_args(argv)
+    cfg = build_agent_config(repo_root=repo, skills_dir=skills_dir or DEFAULT_SKILLS_DIR, base_ref=base, api_key=api_key, model=model or source.get("AGY_REVIEW_MODEL", "").strip() or None)
+    files_md = "\n".join(f"- `{p}`" for p in changed[:100])
+    prompt = f"Review `{base}...HEAD` (HEAD `{head}`).\nChanged files ({len(changed)}):\n{files_md}\n\nRun `git diff {base}...HEAD`, inspect context, apply skills, and finish with `CodeReviewReport`."
+    async with Agent(cfg) as agent:
+        resp = await agent.chat(prompt)
+        structured, raw_text = await resp.structured_output(), await resp.text()
+    out.write_text(render_markdown(structured, raw_text, base_ref=base, head_sha=head, changed_files=changed), encoding="utf-8")
+    return out
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """CLI entrypoint."""
-    args = parse_args(argv)
+    parser = argparse.ArgumentParser(description="Run read-only AI code review on branch changes.")
+    for opt, typ in (("--base-ref", str), ("--output", Path), ("--repo-root", Path), ("--skills-dir", Path), ("--model", str)):
+        parser.add_argument(opt, type=typ, default=None)
+    args = parser.parse_args(argv)
     try:
-        output_file = asyncio.run(
-            run_review(
-                repo_root=args.repo_root,
-                output_path=args.output,
-                base_ref=args.base_ref,
-                skills_dir=args.skills_dir,
-                model=args.model,
-            )
-        )
+        out = asyncio.run(run_review(repo_root=args.repo_root, output_path=args.output, base_ref=args.base_ref, skills_dir=args.skills_dir, model=args.model))
     except Exception as exc:  # pylint: disable=broad-exception-caught
         print(f"Error: {exc}", file=sys.stderr)
         return 1
-
-    print(f"Code review written to {output_file}")
+    print(f"Code review written to {out}")
     return 0
 
 
