@@ -1096,11 +1096,18 @@ class AgentRuntime(_RuntimeMemoryAndFilesMixin):
     async def _run_background_distill(self) -> None:
         try:
             pending_jobs = self.store.list_pending_memory_jobs(limit=32)
-            while pending_jobs or self.background_queue.pending_count:
+            max_cycles = 16
+            cycles = 0
+            while (pending_jobs or self.background_queue.pending_count) and cycles < max_cycles:
+                cycles += 1
                 await asyncio.to_thread(self.distill_pending_memory)
                 next_pending = self.store.list_pending_memory_jobs(limit=32)
                 if pending_jobs == next_pending and not self.background_queue.pending_count:
                     break
+                # Back off briefly if jobs remain pending after a pass (e.g., failing jobs retrying)
+                # so transient errors do not tight-spin CPU/SQLite.
+                if next_pending and any(j.attempts > 0 for j in next_pending):
+                    await asyncio.sleep(0.2)
                 pending_jobs = next_pending
         except asyncio.CancelledError:
             raise

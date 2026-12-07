@@ -33,7 +33,9 @@ from .storage.blobs import LocalBlobStore
 from .workspace_search import glob_matches, grep_workspace, iter_workspace_files
 
 MAX_READ_CHARS = 32_000
+MAX_READ_STREAM_BYTES = 2 * 1024 * 1024
 MAX_BASH_CHARS = 24_000
+MAX_BASH_CAPTURE_BYTES = 2 * 1024 * 1024
 MAX_GREP_FILES = 2_000
 GREP_TIMEOUT_SECONDS = 3.0
 MAX_UNDO_ENTRIES = 50
@@ -285,6 +287,133 @@ def _resolve_in_workspace(cwd: Path, raw_path: str, private_dir: Path | None) ->
     return resolved, "." if rel_posix == "" else rel_posix
 
 
+async def _read_bounded_tail(
+    stream: asyncio.StreamReader | None,
+    *,
+    max_bytes: int = MAX_BASH_CAPTURE_BYTES,
+) -> tuple[bytes, bool]:
+    """Drain an async subprocess stdout stream while retaining only the trailing max_bytes in memory."""
+    if stream is None:
+        return b"", False
+    chunks: deque[bytes] = deque()
+    buffered = 0
+    dropped = False
+    while True:
+        chunk = await stream.read(65536)
+        if not chunk:
+            break
+        if len(chunk) >= max_bytes:
+            chunks.clear()
+            chunks.append(chunk[-max_bytes:])
+            buffered = max_bytes
+            dropped = True
+            continue
+        chunks.append(chunk)
+        buffered += len(chunk)
+        while buffered > max_bytes and chunks:
+            excess = buffered - max_bytes
+            head = chunks[0]
+            if len(head) <= excess:
+                chunks.popleft()
+                buffered -= len(head)
+            else:
+                chunks[0] = head[excess:]
+                buffered -= excess
+            dropped = True
+    return b"".join(chunks), dropped
+
+
+def _read_text_file_lines(
+    target: Path,
+    rel_posix: str,
+    *,
+    offset: int,
+    limit: int,
+    max_chars: int = MAX_READ_CHARS,
+) -> str:
+    """Stream text file lines with bounded memory so huge files never OOM or stall the event loop."""
+    start = max(1, offset)
+    want_limit = max(1, limit)
+    stop_line = start + want_limit - 1
+    file_size = target.stat().st_size
+    large_file = file_size > MAX_READ_STREAM_BYTES
+    numbered: list[str] = []
+    acc_chars = 0
+    max_collect_chars = max_chars + 4096
+    total_lines = 0
+    last_collected = start - 1
+    stopped_early = False
+    line_cap = max_chars + 1024
+
+    def _read_one_line_bounded(fh: Any) -> tuple[str | None, bool]:
+        part = fh.readline(line_cap)
+        if not part:
+            return None, False
+        if part.endswith("\n") or part.endswith("\r"):
+            return part.rstrip("\r\n"), False
+        # Drain remainder of an extraordinarily long line in small chunks without buffering it all.
+        was_clipped = False
+        while True:
+            extra = fh.readline(65536)
+            if not extra:
+                break
+            was_clipped = True
+            if extra.endswith("\n") or extra.endswith("\r"):
+                break
+        return part.rstrip("\r\n"), was_clipped
+
+    with target.open("r", encoding="utf-8", errors="replace") as fh:
+        while True:
+            line, was_clipped = _read_one_line_bounded(fh)
+            if line is None:
+                break
+            total_lines += 1
+            if total_lines < start:
+                continue
+            if total_lines <= stop_line:
+                if acc_chars < max_collect_chars:
+                    suffix = " ... [line clipped]" if was_clipped else ""
+                    entry = f"{total_lines}: {line}{suffix}"
+                    numbered.append(entry)
+                    acc_chars += len(entry) + 1
+                last_collected = total_lines
+            elif large_file:
+                stopped_early = True
+                break
+
+    if total_lines == 0:
+        header = f"# {rel_posix} (lines 1-0 of 0)\n"
+        return header
+    if start > total_lines:
+        header = f"# {rel_posix} (lines {start}-{total_lines} of {total_lines})\n"
+        return header
+    end = min(total_lines, stop_line) if not stopped_early else last_collected
+    if stopped_early:
+        size_mb = file_size / (1024 * 1024)
+        header = f"# {rel_posix} (lines {start}-{end}, more lines in {size_mb:.1f} MiB file)\n"
+    else:
+        header = f"# {rel_posix} (lines {start}-{end} of {total_lines})\n"
+    return _truncate(header + "\n".join(numbered), max_chars)
+
+
+def _find_glob_matches(
+    target: Path,
+    workspace: Path,
+    private: Path | None,
+    rel_posix: str,
+    norm_pat: str,
+    cap: int,
+) -> list[str]:
+    matched: list[str] = []
+    for _fpath, rel in iter_workspace_files(target, workspace, private):
+        rel_from_target = rel if rel_posix == "." else rel.removeprefix(f"{rel_posix}/")
+        if glob_matches(rel_from_target, norm_pat) or glob_matches(rel, norm_pat):
+            matched.append(rel)
+            if len(matched) >= cap:
+                break
+    return matched
+
+
 def _truncate(text: str, limit: int, *, tail: bool = False) -> str:
     if len(text) <= limit:
         return text
@@ -494,12 +623,14 @@ def create_coding_tools(
             )
             if rich is not None:
                 return rich
-        lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
-        start = max(1, offset)
-        end = min(len(lines), start + max(1, limit) - 1)
-        numbered = [f"{idx}: {lines[idx - 1]}" for idx in range(start, end + 1)]
-        header = f"# {rel_posix} (lines {start}-{end} of {len(lines)})\n"
-        return _truncate(header + "\n".join(numbered), MAX_READ_CHARS)
+        return await asyncio.to_thread(
+            _read_text_file_lines,
+            target,
+            rel_posix,
+            offset=offset,
+            limit=limit,
+            max_chars=MAX_READ_CHARS,
+        )
 
     @tool
     async def glob(pattern: str, path: str = ".", limit: int = 100) -> str:
@@ -511,13 +642,15 @@ def create_coding_tools(
             raise FileNotFoundError(f"Directory not found: {path}")
         cap = max(1, min(limit, 500))
         norm_pat = pattern.strip().replace("\\", "/")
-        matched: list[str] = []
-        for _fpath, rel in iter_workspace_files(target, workspace, private):
-            rel_from_target = rel if rel_posix == "." else rel.removeprefix(f"{rel_posix}/")
-            if glob_matches(rel_from_target, norm_pat) or glob_matches(rel, norm_pat):
-                matched.append(rel)
-                if len(matched) >= cap:
-                    break
+        matched = await asyncio.to_thread(
+            _find_glob_matches,
+            target,
+            workspace,
+            private,
+            rel_posix,
+            norm_pat,
+            cap,
+        )
         if not matched:
             return f"No files matched pattern '{pattern}' under '{rel_posix}'."
         return "\n".join(matched)
@@ -618,9 +751,27 @@ def create_coding_tools(
                 command, start_new_session=True, stdin=asyncio.subprocess.DEVNULL, **options,
             )
         terminated = False
+        dropped_prefix = False
+
+        async def _collect_output() -> tuple[bytes, bool]:
+            if stop_job is not None and proc.stdin is not None:
+                try:
+                    proc.stdin.write(b"1")
+                    await proc.stdin.drain()
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    pass
+                finally:
+                    try:
+                        proc.stdin.close()
+                    except OSError:
+                        pass
+            data, was_dropped = await _read_bounded_tail(proc.stdout, max_bytes=MAX_BASH_CAPTURE_BYTES)
+            await proc.wait()
+            return data, was_dropped
+
         try:
-            raw_out, _ = await asyncio.wait_for(
-                proc.communicate(b"1" if stop_job is not None else None),
+            raw_out, dropped_prefix = await asyncio.wait_for(
+                _collect_output(),
                 timeout=max(1, timeout_seconds),
             )
         except (TimeoutError, asyncio.CancelledError) as exc:
@@ -639,6 +790,8 @@ def create_coding_tools(
                     except TimeoutError:
                         pass
         output = raw_out.decode("utf-8", errors="replace").strip()
+        if dropped_prefix and output and len(output) <= MAX_BASH_CHARS:
+            output = "[earlier output truncated to memory cap]\n" + output
         body = _truncate(output, MAX_BASH_CHARS, tail=True) if output else "(no output)"
         return f"exit_code={proc.returncode}\n{body}"
 

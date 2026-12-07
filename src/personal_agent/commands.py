@@ -100,7 +100,7 @@ class CommandRegistry:
         if command is None:
             return CommandResult(
                 handled=True,
-                output=f"未知命令：/{cmd_name}（输入 /help 查看可用命令）",
+                output=f"未知命令：/{escape_markup(cmd_name)}（输入 /help 查看可用命令）",
                 is_error=True,
             )
         return await command.handler(runtime, args)
@@ -123,14 +123,14 @@ def create_default_command_registry() -> CommandRegistry:
         try:
             await runtime.select_profile(profile_name, thinking_level=thinking)
         except Exception as exc:
-            return CommandResult(output=f"切换模型失败：{exc}", is_error=True)
-        return CommandResult(output=f"已切换至 {runtime.active_label}")
+            return CommandResult(output=f"切换模型失败：{escape_markup(str(exc))}", is_error=True)
+        return CommandResult(output=f"已切换至 {escape_markup(runtime.active_label)}")
 
     async def _new(runtime: AgentRuntime, args: str) -> CommandResult:
         record = await runtime.new_session(title=args)
-        label = f"（{record.title}）" if record.title else ""
+        label = f"（{escape_markup(record.title)}）" if record.title else ""
         return CommandResult(
-            output=f"已新建会话 {record.id}{label}",
+            output=f"已新建会话 {escape_markup(record.id)}{label}",
             action="clear_transcript",
         )
 
@@ -152,23 +152,23 @@ def create_default_command_registry() -> CommandRegistry:
         if not args:
             return CommandResult(output="用法：/name <新会话标题>", is_error=True)
         record = runtime.rename_session(args)
-        return CommandResult(output=f"会话已重命名为：{record.title}")
+        return CommandResult(output=f"会话已重命名为：{escape_markup(record.title)}")
 
     async def _session(runtime: AgentRuntime, _args: str) -> CommandResult:
         stats = runtime.get_stats()
         resolved_note = (
-            f"  (API 返回: {stats.resolved_model})"
+            f"  (API 返回: {escape_markup(stats.resolved_model)})"
             if stats.resolved_model and stats.resolved_model != stats.model
             else ""
         )
         lines = [
-            f"[#667085]session[/]   [#a7f3f0]{stats.session_id}[/]  ({stats.title})",
-            f"[#667085]model[/]     [#9cffb1]{stats.provider}/{stats.model}[/]{resolved_note}  thinking={stats.thinking_level}",
+            f"[#667085]session[/]   [#a7f3f0]{escape_markup(stats.session_id)}[/]  ({escape_markup(stats.title)})",
+            f"[#667085]model[/]     [#9cffb1]{escape_markup(stats.provider)}/{escape_markup(stats.model)}[/]{resolved_note}  thinking={escape_markup(stats.thinking_level)}",
             f"[#667085]messages[/]  {stats.message_count} 条  ·  估算 ~{stats.estimated_tokens} tokens",
             f"[#667085]calls[/]     {stats.model_calls} 次  ·  累计耗时 {stats.total_duration_ms} ms",
-            f"[#667085]cwd[/]       {stats.cwd}",
-            f"[#667085]db[/]        {stats.database_path}",
-            f"[#667085]config[/]    {stats.config_path}",
+            f"[#667085]cwd[/]       {escape_markup(str(stats.cwd))}",
+            f"[#667085]db[/]        {escape_markup(str(stats.database_path))}",
+            f"[#667085]config[/]    {escape_markup(str(stats.config_path))}",
         ]
         return CommandResult(output="\n".join(lines))
 
@@ -176,12 +176,12 @@ def create_default_command_registry() -> CommandRegistry:
         try:
             models = await runtime.fetch_available_models()
         except Exception as exc:
-            return CommandResult(output=f"从 API 拉取模型列表失败：{exc}", is_error=True)
+            return CommandResult(output=f"从 API 拉取模型列表失败：{escape_markup(str(exc))}", is_error=True)
         if not models:
             return CommandResult(output="API 返回了空的模型列表。")
         preview = models[:30]
         lines = [f"[bold #a7f3f0]API 可用模型（共 {len(models)} 个）[/]"]
-        lines.extend(f"  [#9cffb1]•[/] {m}" for m in preview)
+        lines.extend(f"  [#9cffb1]•[/] {escape_markup(str(m))}" for m in preview)
         if len(models) > len(preview):
             lines.append(f"  [#667085]... 其余 {len(models) - len(preview)} 个可在 /setup 中拉取查看[/]")
         return CommandResult(output="\n".join(lines))
@@ -193,12 +193,16 @@ def create_default_command_registry() -> CommandRegistry:
         lines = ["[bold #a7f3f0]当前已注册工具（含权限分级）[/]"]
         for name, tier, desc in tools:
             first_line = desc.splitlines()[0] if desc else ""
-            lines.append(f"  [#9cffb1]{name:<20}[/] [#667085][{tier:<15}][/]  [#aab4c2]{first_line}[/]")
+            lines.append(
+                f"  [#9cffb1]{escape_markup(f'{name:<20}')}[/] "
+                f"[#667085]\\[{escape_markup(f'{tier:<15}')}][/]  "
+                f"[#aab4c2]{escape_markup(first_line)}[/]"
+            )
         return CommandResult(output="\n".join(lines))
 
     async def _system(runtime: AgentRuntime, _args: str) -> CommandResult:
         return CommandResult(
-            output=f"[bold #a7f3f0]当前 System Prompt（只读）[/]\n{runtime.effective_system_prompt()}"
+            output=f"[bold #a7f3f0]当前 System Prompt（只读）[/]\n{escape_markup(runtime.effective_system_prompt())}"
         )
 
     async def _health(runtime: AgentRuntime, _args: str) -> CommandResult:
@@ -211,22 +215,28 @@ def create_default_command_registry() -> CommandRegistry:
             f"  [#667085]queue[/]       pending={q['pending']}/{q['max_pending']} · batch={q['batch_size']} · rejected={q['rejected']} · processed={q['processed']}",
         ]
         if diag["recovery_notice"]:
-            lines.append(f"  [#ff4f4f]recovery[/]    {diag['recovery_notice']}")
+            lines.append(f"  [#ff4f4f]recovery[/]    {escape_markup(str(diag['recovery_notice']))}")
         if diag["provider_health"]:
             for th in diag["provider_health"]:
                 state = f"cooldown {th.cooldown_remaining_s}s" if th.in_cooldown else "healthy"
-                lines.append(f"  [#667085]provider[/]    {th.name} ({th.model}) -> {state}, failures={th.failure_count}")
+                lines.append(
+                    f"  [#667085]provider[/]    {escape_markup(str(th.name))} ({escape_markup(str(th.model))}) -> {state}, failures={th.failure_count}"
+                )
         if diag["skipped_fallbacks"]:
             for fb_name, reason in diag["skipped_fallbacks"]:
-                lines.append(f"  [#ff4f4f]fallback[/]    {fb_name} skipped: {reason}")
+                lines.append(
+                    f"  [#ff4f4f]fallback[/]    {escape_markup(str(fb_name))} skipped: {escape_markup(str(reason))}"
+                )
         if diag["extensions_health"]:
             for eh in diag["extensions_health"]:
                 mark = "[#9cffb1]ok[/]" if eh.ok else "[#ff4f4f]err[/]"
-                lines.append(f"  [#667085]ext:{eh.kind:<7}[/] {eh.name} -> {mark} ({eh.detail})")
+                lines.append(
+                    f"  [#667085]ext:{escape_markup(f'{eh.kind:<7}')}[/] {escape_markup(str(eh.name))} -> {mark} ({escape_markup(str(eh.detail))})"
+                )
         if diag["extension_lock_recovery"]:
-            lines.append(f"  [#ff4f4f]ext-lock[/]    {diag['extension_lock_recovery']}")
+            lines.append(f"  [#ff4f4f]ext-lock[/]    {escape_markup(str(diag['extension_lock_recovery']))}")
         if diag["extension_lock_error"]:
-            lines.append(f"  [#ff4f4f]ext-locks[/]   error: {diag['extension_lock_error']}")
+            lines.append(f"  [#ff4f4f]ext-locks[/]   error: {escape_markup(str(diag['extension_lock_error']))}")
         else:
             lock_checks = diag["extension_lock_checks"]
             if lock_checks:
@@ -234,7 +244,7 @@ def create_default_command_registry() -> CommandRegistry:
                 lines.append(f"  [#667085]ext-locks[/]   {ok_count}/{len(lock_checks)} verified")
                 for c in lock_checks:
                     if not c.ok:
-                        lines.append(f"    [#ff4f4f]✖[/] {c.name}: {c.detail}")
+                        lines.append(f"    [#ff4f4f]✖[/] {escape_markup(str(c.name))}: {escape_markup(str(c.detail))}")
             else:
                 lines.append("  [#667085]ext-locks[/]   0 local extensions locked")
         return CommandResult(output="\n".join(lines))
@@ -245,11 +255,11 @@ def create_default_command_registry() -> CommandRegistry:
         try:
             rec = await asyncio.to_thread(runtime.attach_file, args)
         except Exception as exc:
-            return CommandResult(output=f"挂载附件失败：{exc}", is_error=True)
+            return CommandResult(output=f"挂载附件失败：{escape_markup(str(exc))}", is_error=True)
         return CommandResult(
             output=(
-                f"已挂载附件 [#a7f3f0]{rec.filename}[/] v{rec.version} "
-                f"(binding={rec.id}, artifact={rec.artifact_id}, {rec.size_bytes}B)"
+                f"已挂载附件 [#a7f3f0]{escape_markup(rec.filename)}[/] v{rec.version} "
+                f"(binding={escape_markup(rec.id)}, artifact={escape_markup(rec.artifact_id)}, {rec.size_bytes}B)"
             )
         )
 
@@ -262,7 +272,8 @@ def create_default_command_registry() -> CommandRegistry:
         for r in records:
             badge = "[#9cffb1]active[/]" if r.status == "active" else "[#ff4f4f]revoked[/]"
             lines.append(
-                f"  {badge}  {r.filename} v{r.version}  [#667085]id={r.id} · art={r.artifact_id} · {r.size_bytes}B[/]"
+                f"  {badge}  {escape_markup(r.filename)} v{r.version}  "
+                f"[#667085]id={escape_markup(r.id)} · art={escape_markup(r.artifact_id)} · {r.size_bytes}B[/]"
             )
         return CommandResult(output="\n".join(lines))
 
@@ -272,13 +283,13 @@ def create_default_command_registry() -> CommandRegistry:
         try:
             revoked = await asyncio.to_thread(runtime.revoke_files, args)
         except Exception as exc:
-            return CommandResult(output=f"撤销附件失败：{exc}", is_error=True)
+            return CommandResult(output=f"撤销附件失败：{escape_markup(str(exc))}", is_error=True)
         latest = revoked[0]
         ver_note = f"（共 {len(revoked)} 个版本）" if len(revoked) > 1 else f" v{latest.version}"
         return CommandResult(
             output=(
-                f"已撤销附件 [#ff4f4f]{latest.filename}[/]{ver_note} "
-                f"(binding={latest.id}, artifact={latest.artifact_id})，后续轮次与账本检索将不再暴露该文件内容。"
+                f"已撤销附件 [#ff4f4f]{escape_markup(latest.filename)}[/]{ver_note} "
+                f"(binding={escape_markup(latest.id)}, artifact={escape_markup(latest.artifact_id)})，后续轮次与账本检索将不再暴露该文件内容。"
             )
         )
 
@@ -288,15 +299,15 @@ def create_default_command_registry() -> CommandRegistry:
             if not pref:
                 return CommandResult(output="用法：/memory add <长期偏好>", is_error=True)
             bullet = await asyncio.to_thread(runtime.add_memory_preference, pref)
-            return CommandResult(output=f"已写入 MEMORY.md：{bullet}")
+            return CommandResult(output=f"已写入 MEMORY.md：{escape_markup(bullet)}")
         if args:
             return CommandResult(output="用法：/memory 或 /memory add <长期偏好>", is_error=True)
         content = await asyncio.to_thread(runtime.read_memory_preferences)
         if not content:
             return CommandResult(
-                output=f"MEMORY.md 尚无记录（{runtime.paths.memory_md_path}），可用 /memory add <偏好> 添加。"
+                output=f"MEMORY.md 尚无记录（{escape_markup(str(runtime.paths.memory_md_path))}），可用 /memory add <偏好> 添加。"
             )
-        return CommandResult(output=f"[bold #a7f3f0]常驻偏好（MEMORY.md）[/]\n{content}")
+        return CommandResult(output=f"[bold #a7f3f0]常驻偏好（MEMORY.md）[/]\n{escape_markup(content)}")
 
     async def _checkpoint(runtime: AgentRuntime, args: str) -> CommandResult:
         if not args:
@@ -306,15 +317,15 @@ def create_default_command_registry() -> CommandRegistry:
                     output="当前未绑定任务检查点（用法：/checkpoint <task_id> 或 /checkpoint save <task_id> <goal>）。"
                 )
             lines = [
-                f"[bold #a7f3f0]当前任务检查点：{cp.task_id} (v{cp.version})[/]",
-                f"  [#667085]goal[/]  {cp.goal}",
+                f"[bold #a7f3f0]当前任务检查点：{escape_markup(cp.task_id)} (v{cp.version})[/]",
+                f"  [#667085]goal[/]  {escape_markup(cp.goal)}",
             ]
             for item in cp.confirmed_progress:
-                lines.append(f"  [#9cffb1]✔[/] {item.text}")
+                lines.append(f"  [#9cffb1]✔[/] {escape_markup(item.text)}")
             for item in cp.blockers:
-                lines.append(f"  [#ff4f4f]![/] {item.text}")
+                lines.append(f"  [#ff4f4f]![/] {escape_markup(item.text)}")
             for item in cp.next_steps:
-                lines.append(f"  [#a7f3f0]→[/] {item.text}")
+                lines.append(f"  [#a7f3f0]→[/] {escape_markup(item.text)}")
             return CommandResult(output="\n".join(lines))
         if args.startswith("save "):
             rest = args[5:].strip().split(maxsplit=1)
@@ -325,26 +336,30 @@ def create_default_command_registry() -> CommandRegistry:
                 runtime.save_task_checkpoint, task_id=task_id, goal=goal,
                 confirmed_progress=None, blockers=None, next_steps=None,
             )
-            return CommandResult(output=f"已保存任务检查点 {cp.task_id} v{cp.version}：{cp.goal}")
+            return CommandResult(
+                output=f"已保存任务检查点 {escape_markup(cp.task_id)} v{cp.version}：{escape_markup(cp.goal)}"
+            )
         task_id = args.strip().split()[0]
         runtime.set_active_task(task_id)
         cp = await asyncio.to_thread(runtime.get_active_checkpoint, task_id)
         if cp is None:
-            return CommandResult(output=f"已切换到任务 {task_id}（暂无已保存检查点）。")
-        return CommandResult(output=f"已切换到任务检查点 {cp.task_id} v{cp.version}：{cp.goal}")
+            return CommandResult(output=f"已切换到任务 {escape_markup(task_id)}（暂无已保存检查点）。")
+        return CommandResult(
+            output=f"已切换到任务检查点 {escape_markup(cp.task_id)} v{cp.version}：{escape_markup(cp.goal)}"
+        )
 
     async def _search(runtime: AgentRuntime, args: str) -> CommandResult:
         if not args:
             return CommandResult(output="用法：/search <关键词、错误码或语义查询>", is_error=True)
         hits = await asyncio.to_thread(runtime.recall_three_way, args, limit=8)
         if not hits:
-            return CommandResult(output=f"未在账本中检索到匹配：{args}")
+            return CommandResult(output=f"未在账本中检索到匹配：{escape_markup(args)}")
         lines = [f"[bold #a7f3f0]三路账本召回结果（{len(hits)} 条）[/]"]
         for h in hits:
             ch = "+".join(h.channels)
             lines.append(
-                f"  [#9cffb1]{h.message_id}[/]  [#a7f3f0][{ch}][/]  "
-                f"[#667085]{h.session_id} #{h.seq} ({h.role})[/]  {h.preview}"
+                f"  [#9cffb1]{escape_markup(h.message_id)}[/]  [#a7f3f0]\\[{escape_markup(ch)}][/]  "
+                f"[#667085]{escape_markup(h.session_id)} #{h.seq} ({escape_markup(h.role)})[/]  {escape_markup(h.preview)}"
             )
         return CommandResult(output="\n".join(lines))
 
@@ -359,25 +374,30 @@ def create_default_command_registry() -> CommandRegistry:
         topic_filter = clean.lower() if clean else None
         facts = await asyncio.to_thread(runtime.list_semantic_facts, topic=topic_filter, limit=30)
         if not facts:
-            hint = f"主题 {topic_filter} 下暂无语义事实" if topic_filter else "暂无已提炼的 topics/ 语义事实"
+            hint = (
+                f"主题 {escape_markup(topic_filter)} 下暂无语义事实"
+                if topic_filter
+                else "暂无已提炼的 topics/ 语义事实"
+            )
             return CommandResult(output=f"{hint}（可用 /topics distill 立即执行后台提炼）。")
         lines = [f"[bold #a7f3f0]语义事实（topics/ · {len(facts)} 条）[/]"]
         for f in facts:
             lines.append(
-                f"  [#9cffb1]{f.topic:<10}[/]  {f.fact_text}  [#667085]({f.source_msg_id})[/]"
+                f"  [#9cffb1]{escape_markup(f'{f.topic:<10}')}[/]  {escape_markup(f.fact_text)}  "
+                f"[#667085]({escape_markup(f.source_msg_id)})[/]"
             )
         return CommandResult(output="\n".join(lines))
 
     async def _mode(runtime: AgentRuntime, args: str) -> CommandResult:
         if not args:
             return CommandResult(
-                output=f"当前权限模式：[#a7f3f0]{runtime.permissions.mode}[/]（可选：default / strict / plan / turbo）"
+                output=f"当前权限模式：[#a7f3f0]{escape_markup(runtime.permissions.mode)}[/]（可选：default / strict / plan / turbo）"
             )
         try:
             new_mode = runtime.set_permission_mode(args, persist=True)
         except Exception as exc:
-            return CommandResult(output=str(exc), is_error=True)
-        return CommandResult(output=f"已切换权限模式至：[#9cffb1]{new_mode}[/]（已写入配置）")
+            return CommandResult(output=escape_markup(str(exc)), is_error=True)
+        return CommandResult(output=f"已切换权限模式至：[#9cffb1]{escape_markup(new_mode)}[/]（已写入配置）")
 
     async def _audit(runtime: AgentRuntime, args: str) -> CommandResult:
         limit = 20
@@ -390,8 +410,8 @@ def create_default_command_registry() -> CommandRegistry:
         for r in records:
             color = "#ff4f4f" if r.decision.startswith("deny") else "#9cffb1"
             lines.append(
-                f"  [#667085]{r.created_at}[/]  [{color}]{r.decision:<24}[/]  "
-                f"[#a7f3f0]{r.tool_name}[/]  [#aab4c2]{r.args_preview[:60]}[/]"
+                f"  [#667085]{escape_markup(r.created_at)}[/]  [{color}]{escape_markup(f'{r.decision:<24}')}[/]  "
+                f"[#a7f3f0]{escape_markup(r.tool_name)}[/]  [#aab4c2]{escape_markup(r.args_preview[:60])}[/]"
             )
         return CommandResult(output="\n".join(lines))
 

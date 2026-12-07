@@ -2,8 +2,8 @@ import type { Metadata } from "next";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "Personal Agent",
-  description: "Lightweight Telegram-style desktop client for Personal Agent",
+  title: "Piro-bot",
+  description: "Lightweight desktop client for Piro-bot",
 };
 
 export default function RootLayout({

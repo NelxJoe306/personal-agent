@@ -75,7 +75,7 @@ class _SubagentCardState:
 
 
 class PersonalAgentApp(App[None]):
-    TITLE = "Personal Agent"
+    TITLE = "Piro-bot"
     BINDINGS = [
         Binding("f2", "open_setup", "Setup"),
         Binding("ctrl+t", "toggle_thinking", "Thinking"),

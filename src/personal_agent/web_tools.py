@@ -210,13 +210,7 @@ class _PinnedAsyncHTTPTransport(httpx.AsyncHTTPTransport):
     """httpx AsyncHTTPTransport backed by a pinned-IP httpcore pool (no proxy env, no cross-hop keepalive)."""
 
     def __init__(self, backend: _PinnedDnsBackend) -> None:
-        super().__init__(
-            verify=True,
-            trust_env=False,
-            http1=True,
-            http2=False,
-            limits=httpx.Limits(max_connections=4, max_keepalive_connections=0),
-        )
+        # Directly initialize the single pinned httpcore pool (avoiding the wasted duplicate pool from super().__init__).
         ssl_context = httpx.create_ssl_context(verify=True, trust_env=False)
         self._pool = httpcore.AsyncConnectionPool(
             ssl_context=ssl_context,
@@ -383,12 +377,53 @@ class _HTMLToMarkdownParser(HTMLParser):
         return re.sub(r"\n{3,}", "\n\n", cleaned).strip()
 
 
-_PAIRED_IFRAME_RE = re.compile(r"<iframe\b[^>]*>.*?</iframe>", re.IGNORECASE | re.DOTALL)
-_STRAY_IFRAME_RE = re.compile(r"</?iframe\b[^>]*>", re.IGNORECASE)
+_IFRAME_TAG_RE = re.compile(r"<(/?)iframe\b[^>]*>", re.IGNORECASE)
+
+
+def _strip_iframes_linear(html_text: str) -> str:
+    """Remove paired <iframe>...</iframe> blocks and stray iframe tags in guaranteed O(N) time."""
+    if "iframe" not in html_text.lower():
+        return html_text
+    open_stack: list[tuple[int, int]] = []
+    drop_spans: list[tuple[int, int]] = []
+    for match in _IFRAME_TAG_RE.finditer(html_text):
+        start, end = match.start(), match.end()
+        is_closing = bool(match.group(1))
+        if is_closing:
+            if open_stack:
+                open_start, _open_end = open_stack.pop()
+                drop_spans.append((open_start, end))
+            else:
+                drop_spans.append((start, end))
+        elif match.group(0).rstrip().endswith("/>"):
+            drop_spans.append((start, end))
+        else:
+            open_stack.append((start, end))
+    # Unclosed <iframe> tags only drop the opening tag itself so trailing body text is never swallowed.
+    drop_spans.extend(open_stack)
+    if not drop_spans:
+        return html_text
+    drop_spans.sort()
+    merged: list[tuple[int, int]] = []
+    for s, e in drop_spans:
+        if merged and s <= merged[-1][1]:
+            if e > merged[-1][1]:
+                merged[-1] = (merged[-1][0], e)
+        else:
+            merged.append((s, e))
+    parts: list[str] = []
+    cursor = 0
+    for s, e in merged:
+        if cursor < s:
+            parts.append(html_text[cursor:s])
+        cursor = e
+    if cursor < len(html_text):
+        parts.append(html_text[cursor:])
+    return "".join(parts)
 
 
 def html_to_markdown(html_text: str) -> str:
-    cleaned = _STRAY_IFRAME_RE.sub("", _PAIRED_IFRAME_RE.sub("", html_text))
+    cleaned = _strip_iframes_linear(html_text)
     parser = _HTMLToMarkdownParser()
     parser.feed(cleaned)
     parser.close()

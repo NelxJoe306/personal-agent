@@ -211,13 +211,13 @@ function startPythonBackend(opts) {
         const tail = stderrLines.slice(-6).join("\n");
         if (Notification.isSupported()) {
           new Notification({
-            title: "Personal Agent 后端已退出",
+            title: "Piro-bot 后端已退出",
             body: `后台服务意外终止 (code=${code ?? "null"}, signal=${signal ?? "none"})，请重启应用。`,
           }).show();
         }
         if (mainWindow && !mainWindow.isDestroyed()) {
           dialog.showErrorBox(
-            "Personal Agent Backend Stopped",
+            "Piro-bot Backend Stopped",
             `Background server exited unexpectedly (code=${code}, signal=${signal}).\n${tail}`
           );
         }
@@ -364,7 +364,7 @@ function toggleWindow() {
 function setupTray() {
   const icon = createTrayIcon();
   tray = new Tray(icon);
-  tray.setToolTip("Personal Agent");
+  tray.setToolTip("Piro-bot");
 
   const menu = Menu.buildFromTemplate([
     {
@@ -420,7 +420,7 @@ function createMainWindow() {
     height: 780,
     minWidth: 520,
     minHeight: 540,
-    title: "Personal Agent",
+    title: "Piro-bot",
     backgroundColor: "#0e1621",
     icon: createTrayIcon(),
     autoHideMenuBar: true,
@@ -501,7 +501,7 @@ ipcMain.on("pa:notify", (event, payload) => {
   if (!Notification.isSupported()) {
     return;
   }
-  const title = String(payload?.title || "Personal Agent").slice(0, 140);
+  const title = String(payload?.title || "Piro-bot").slice(0, 140);
   const body = String(payload?.body || "").slice(0, 400);
   const sessionId = String(payload?.sessionId || "").slice(0, 128);
 
@@ -526,7 +526,7 @@ if (!gotLock) {
   app.whenReady().then(async () => {
     if (!CLI_OPTS.dev && !fs.existsSync(path.join(OUT_DIR, "index.html"))) {
       dialog.showErrorBox(
-        "Personal Agent Desktop",
+        "Piro-bot Desktop",
         `Static UI bundle not found at:\n${OUT_DIR}\n\nPlease run "npm run build" in apps/desktop first.`
       );
       app.quit();
@@ -539,7 +539,7 @@ if (!gotLock) {
       connectionInfo = await startPythonBackend(CLI_OPTS);
     } catch (err) {
       dialog.showErrorBox(
-        "Personal Agent Backend Error",
+        "Piro-bot Backend Error",
         err instanceof Error ? err.message : String(err)
       );
       stopPythonBackend();

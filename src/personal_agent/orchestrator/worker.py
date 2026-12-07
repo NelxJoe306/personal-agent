@@ -349,6 +349,19 @@ class OrchestratorWorker:
                     RunStatus.ABANDONED,
                     msg,
                 )
+            if not exec_task.done():
+                exec_task.cancel()
+                try:
+                    await asyncio.shield(asyncio.gather(exec_task, return_exceptions=True))
+                except asyncio.CancelledError:
+                    pass
+            if self.cleanup_on_failure:
+                try:
+                    await asyncio.shield(
+                        self._cleanup_worktree_locked(mgr, repo_path, handle.path, branch=handle.branch, delete_branch=True)
+                    )
+                except Exception as cleanup_exc:
+                    logger.warning("Worktree cleanup on cancellation failed for %s: %s", handle.path, cleanup_exc)
             raise
         except Exception as exc:
             if self.cleanup_on_failure:
@@ -385,7 +398,10 @@ class OrchestratorWorker:
                 return RunOutcome(task.id, run.id, run.attempt, task.status, RunStatus.ABANDONED, str(lease_exc))
         finally:
             stop_heartbeat.set()
-            await asyncio.gather(hb_task, return_exceptions=True)
+            try:
+                await asyncio.shield(asyncio.gather(hb_task, return_exceptions=True))
+            except asyncio.CancelledError:
+                hb_task.cancel()
 
         if lease_lost.is_set():
             if self.cleanup_on_failure:
@@ -538,7 +554,10 @@ class OrchestratorWorker:
             )
         except asyncio.CancelledError:
             verify_stop.set()
-            await asyncio.gather(verify_hb, return_exceptions=True)
+            try:
+                await asyncio.shield(asyncio.gather(verify_hb, return_exceptions=True))
+            except asyncio.CancelledError:
+                verify_hb.cancel()
             if verify_lease_lost.is_set():
                 if self.cleanup_on_failure:
                     await self._cleanup_worktree_locked(mgr, repo_path, handle.path, branch=handle.branch, delete_branch=True)
@@ -562,6 +581,19 @@ class OrchestratorWorker:
                     RunStatus.ABANDONED,
                     msg,
                 )
+            if not verify_task.done():
+                verify_task.cancel()
+                try:
+                    await asyncio.shield(asyncio.gather(verify_task, return_exceptions=True))
+                except asyncio.CancelledError:
+                    pass
+            if self.cleanup_on_failure:
+                try:
+                    await asyncio.shield(
+                        self._cleanup_worktree_locked(mgr, repo_path, handle.path, branch=handle.branch, delete_branch=True)
+                    )
+                except Exception as cleanup_exc:
+                    logger.warning("Worktree cleanup on cancellation failed for %s: %s", handle.path, cleanup_exc)
             raise
         except Exception as exc:
             verify_stop.set()

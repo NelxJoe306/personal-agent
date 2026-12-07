@@ -30,14 +30,15 @@ class _SemanticMemoryMixin:
         from ..harness.semantic import embed_text, extract_salient_terms
 
         vec = embed_text(full_text)
-        if any(v != 0.0 for v in vec):
-            conn.execute(
-                """
-                INSERT OR REPLACE INTO ledger_embeddings(message_id, session_id, vector_json, updated_at)
-                VALUES (?, ?, ?, ?);
-                """,
-                (message_id, session_id, json.dumps(vec), now),
-            )
+        # Always persist a sentinel "[]" for zero-vector messages so startup backfill never re-scans them forever.
+        vec_json = json.dumps(vec) if any(v != 0.0 for v in vec) else "[]"
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO ledger_embeddings(message_id, session_id, vector_json, updated_at)
+            VALUES (?, ?, ?, ?);
+            """,
+            (message_id, session_id, vec_json, now),
+        )
         terms = extract_salient_terms(full_text, max_terms=14)
         for i in range(len(terms)):
             for j in range(i + 1, min(len(terms), i + 6)):
@@ -72,17 +73,24 @@ class _SemanticMemoryMixin:
             return []
         excluded = {mid.strip() for mid in exclude_message_ids if mid and mid.strip()}
         ws_sql, ws_params = self._workspace_filter("e.session_id")
+        scan_cap = max(2000, limit * 50)
         with self._connect() as conn:
             rows = conn.execute(
                 f"""
-                SELECT e.message_id, e.session_id, e.vector_json, m.seq, m.role, m.text_preview, m.created_at
+                SELECT e.message_id, e.session_id, e.vector_json, e.updated_at, m.seq, m.role, m.text_preview, m.created_at
                 FROM ledger_embeddings e
                 JOIN ledger_messages m ON m.id = e.message_id
-                WHERE 1=1{ws_sql}
-                ORDER BY m.created_at DESC;
+                WHERE e.vector_json != '[]'{ws_sql}
+                ORDER BY m.created_at DESC
+                LIMIT ?;
                 """,
-                ws_params,
+                (*ws_params, scan_cap),
             ).fetchall()
+
+        vec_cache: dict[tuple[str, str], list[float]] | None = getattr(self, "_dense_vec_cache", None)
+        if vec_cache is None:
+            vec_cache = {}
+            setattr(self, "_dense_vec_cache", vec_cache)
 
         scored: list[FtsHit] = []
         for r in rows:
@@ -92,7 +100,15 @@ class _SemanticMemoryMixin:
             preview = str(r["text_preview"])
             if preview.startswith("[REDACTED:"):
                 continue
-            vec = json.loads(str(r["vector_json"]))
+            cache_key = (mid, str(r["updated_at"]))
+            vec = vec_cache.get(cache_key)
+            if vec is None:
+                vec = json.loads(str(r["vector_json"]))
+                if len(vec_cache) >= 2000:
+                    vec_cache.clear()
+                vec_cache[cache_key] = vec
+            if not vec:
+                continue
             sim = cosine_similarity(q_vec, vec)
             if sim >= min_score:
                 scored.append(
