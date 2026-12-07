@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import os
+import shutil
 import sys
 import time
 from pathlib import Path
@@ -65,8 +67,13 @@ def test_bash_bounded_tail_handles_noisy_stdout(tmp_path: Path, monkeypatch: pyt
     monkeypatch.setattr(tools_mod, "MAX_BASH_CAPTURE_BYTES", 2048)
     monkeypatch.setattr(tools_mod, "MAX_BASH_CHARS", 1024)
     tools = {t.name: t for t in tools_mod.create_coding_tools(tmp_path)}
-    py = sys.executable.replace("\\", "/")
-    cmd = f'"{py}" -c "print(\'X\' * 10000); print(\'FINAL_SENTINEL\')"'
+    script = tmp_path / "noisy.py"
+    script.write_text("print('X' * 10000)\nprint('FINAL_SENTINEL')\n", encoding="utf-8")
+    py = sys.executable
+    if os.name == "nt" and shutil.which("pwsh"):
+        cmd = f'& "{py}" noisy.py'
+    else:
+        cmd = f'"{py}" noisy.py'
     out = asyncio.run(tools["bash"].function(command=cmd, timeout_seconds=15))
     assert "exit_code=0" in out
     assert "FINAL_SENTINEL" in out
