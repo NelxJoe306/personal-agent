@@ -76,7 +76,13 @@ from .permissions import (
     validate_permission_mode,
 )
 from .provider_router import FailoverProvider
-from .runtime_ext import BoundedWorkQueue, ExtensionRegistry, QueueFullError, RuntimeTimeouts
+from .runtime_ext import (
+    BoundedWorkQueue,
+    ExtensionRegistry,
+    QueueFullError,
+    RuntimeTimeouts,
+    annotate_tool_stall_advisory,
+)
 from .runtime_memory_mixin import _RuntimeMemoryAndFilesMixin
 from .runtime_prompt import (
     DEFAULT_SYSTEM_PROMPT,
@@ -757,7 +763,7 @@ class AgentRuntime(_RuntimeMemoryAndFilesMixin):
     def _transform_context(self, messages: list[Message], *_args: Any) -> list[Message]:
         if self.store.revocation_revision() != self._revocation_revision:
             raise RuntimeError("附件状态已变更，请重试当前请求。")
-        return self.harness.build_context(
+        built = self.harness.build_context(
             self._expand_history_commands(messages),
             base_system_prompt=self.effective_system_prompt(),
             session_id=self.session.id,
@@ -765,6 +771,7 @@ class AgentRuntime(_RuntimeMemoryAndFilesMixin):
             history_message_ids=self._window_message_ids,
             active_bot_name=self.active_bot_name,
         )
+        return annotate_tool_stall_advisory(built)
 
     def _build_agent(
         self,

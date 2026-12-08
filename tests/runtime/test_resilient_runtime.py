@@ -351,10 +351,215 @@ def test_corrupt_config_without_backup_quarantines_file(tmp_path: Path) -> None:
 
 
 def test_run_limits_uncapped_by_default() -> None:
-    limits = RuntimeTimeouts().to_run_limits()
+    timeouts = RuntimeTimeouts()
+    limits = timeouts.to_run_limits()
     assert limits.max_model_requests is None
     assert limits.max_tool_calls is None
-    assert limits.run_timeout == 300.0
+    assert limits.run_timeout is None
+    assert limits.tool_timeout == 300.0
+    assert timeouts.tool_idle_timeout == 60.0
+
+
+def test_parse_timeouts_supports_uncapped_run_timeout_and_explicit_override() -> None:
+    from personal_agent.config import _parse_timeouts
+
+    t_default = _parse_timeouts({})
+    assert t_default.run_timeout is None
+    assert t_default.tool_execution_timeout == 300.0
+    assert t_default.tool_idle_timeout == 60.0
+
+    t_zero = _parse_timeouts({"run_timeout": 0, "tool_idle_timeout": 45})
+    assert t_zero.run_timeout is None
+    assert t_zero.tool_idle_timeout == 45.0
+
+    t_explicit = _parse_timeouts({"run_timeout": 120.0})
+    assert t_explicit.run_timeout == 120.0
+
+    # Untouched legacy auto-saved defaults (pre-tool_idle_timeout) migrate seamlessly
+    t_legacy = _parse_timeouts(
+        {
+            "model_request_timeout": 60.0,
+            "tool_execution_timeout": 60.0,
+            "run_timeout": 300.0,
+            "shutdown_grace_timeout": 3.0,
+        }
+    )
+    assert t_legacy.run_timeout is None
+    assert t_legacy.tool_execution_timeout == 300.0
+    assert t_legacy.tool_idle_timeout == 60.0
+
+    # Explicit user choice on modern config (with tool_idle_timeout present) is preserved
+    t_modern_explicit = _parse_timeouts(
+        {
+            "tool_execution_timeout": 60.0,
+            "tool_idle_timeout": 60.0,
+            "run_timeout": 300.0,
+        }
+    )
+    assert t_modern_explicit.run_timeout == 300.0
+    assert t_modern_explicit.tool_execution_timeout == 60.0
+
+
+def test_bash_default_timeout_aligns_with_configured_tool_execution_timeout(tmp_path: Path) -> None:
+    import inspect
+
+    from personal_agent.tools import create_coding_tools
+
+    tools_default = {t.name: t for t in create_coding_tools(tmp_path)}
+    sig_default = inspect.signature(tools_default["bash"].function)
+    assert sig_default.parameters["timeout_seconds"].default == 300
+
+    tools_custom = {t.name: t for t in create_coding_tools(tmp_path, bash_default_timeout=180.0)}
+    sig_custom = inspect.signature(tools_custom["bash"].function)
+    assert sig_custom.parameters["timeout_seconds"].default == 180
+
+
+def test_bash_idle_watchdog_allows_steady_progress_and_stops_silent_hang(tmp_path: Path) -> None:
+    import os
+    import shutil
+    import sys
+    import time
+
+    from personal_agent.tools import create_coding_tools
+
+    tools = {t.name: t for t in create_coding_tools(tmp_path, bash_idle_timeout=0.8)}
+    py = sys.executable
+
+    def _py_cmd(script_name: str) -> str:
+        if os.name == "nt" and shutil.which("pwsh"):
+            return f'& "{py}" {script_name}'
+        return f'"{py}" {script_name}'
+
+    # 1. Steady progress exceeding bash_idle_timeout (3 * 0.35s = 1.05s > 0.8s) must succeed.
+    progress_script = tmp_path / "steady.py"
+    progress_script.write_text(
+        "import time\nfor i in range(4):\n    print(f'step-{i}', flush=True)\n    time.sleep(0.3)\n",
+        encoding="utf-8",
+    )
+    ok_out = asyncio.run(tools["bash"].function(command=_py_cmd("steady.py"), timeout_seconds=10))
+    assert "exit_code=0" in ok_out
+    assert "step-3" in ok_out
+
+    # 2. Silent hang after partial output must trigger idle_timeout well before timeout_seconds=15
+    #    and preserve the partial output captured before the stall.
+    hang_script = tmp_path / "hang.py"
+    hang_script.write_text(
+        "import time\nprint('BEFORE_HANG', flush=True)\ntime.sleep(15)\n",
+        encoding="utf-8",
+    )
+    t0 = time.monotonic()
+    hang_out = asyncio.run(tools["bash"].function(command=_py_cmd("hang.py"), timeout_seconds=15))
+    elapsed = time.monotonic() - t0
+    assert "exit_code=idle_timeout" in hang_out
+    assert "BEFORE_HANG" in hang_out
+    assert elapsed < 5.0
+
+
+def test_annotate_tool_stall_advisory_triggers_on_timeout_error_streak_and_repeat_loop() -> None:
+    from pi_python import AssistantMessage, TextContent, ToolCall, ToolResultMessage, UserMessage
+
+    from personal_agent.runtime_ext import annotate_tool_stall_advisory
+
+    # Normal healthy call -> unchanged
+    healthy = [
+        UserMessage("hi"),
+        AssistantMessage([ToolCall("c1", "read", {"path": "a.txt"})], stop_reason="tool_use"),
+        ToolResultMessage("c1", "read", [TextContent("ok")], is_error=False),
+    ]
+    assert annotate_tool_stall_advisory(healthy) is healthy
+
+    # Single idle_timeout -> advisory attached to shallow copy of last message only
+    timed_out = [
+        UserMessage("run scraper"),
+        AssistantMessage([ToolCall("c1", "bash", {"command": "node scrape.js"})], stop_reason="tool_use"),
+        ToolResultMessage("c1", "bash", [TextContent("exit_code=idle_timeout (no output for 60s)\npage 1")], is_error=False),
+    ]
+    annotated = annotate_tool_stall_advisory(timed_out)
+    assert annotated is not timed_out
+    assert annotated[:-1] == timed_out[:-1]
+    assert len(timed_out[-1].content) == 1  # original message untouched
+    assert "[Runtime Progress Notice]" in annotated[-1].content[-1].text
+    assert "timed out without making progress" in annotated[-1].content[-1].text
+
+    # 3 consecutive failures on the same tool -> advisory fires; intervening success resets streak
+    streak_msgs = [UserMessage("fix file")]
+    for idx in range(3):
+        streak_msgs.append(AssistantMessage([ToolCall(f"e{idx}", "edit", {"path": "a.py", "old_text": f"x{idx}", "new_text": "y"})], stop_reason="tool_use"))
+        streak_msgs.append(ToolResultMessage(f"e{idx}", "edit", [TextContent("old_text not found")], is_error=True))
+    annotated_streak = annotate_tool_stall_advisory(streak_msgs)
+    assert "[Runtime Progress Notice]" in annotated_streak[-1].content[-1].text
+    assert "failed 3 times in a row" in annotated_streak[-1].content[-1].text
+
+    # Intervening success resets streak -> 2 failures after success do not trigger
+    reset_msgs = [
+        *streak_msgs[:5],
+        AssistantMessage([ToolCall("ok", "edit", {"path": "a.py", "old_text": "good", "new_text": "y"})], stop_reason="tool_use"),
+        ToolResultMessage("ok", "edit", [TextContent("Updated a.py")], is_error=False),
+        AssistantMessage([ToolCall("f1", "edit", {"path": "a.py", "old_text": "bad1", "new_text": "y"})], stop_reason="tool_use"),
+        ToolResultMessage("f1", "edit", [TextContent("old_text not found")], is_error=True),
+        AssistantMessage([ToolCall("f2", "edit", {"path": "a.py", "old_text": "bad2", "new_text": "y"})], stop_reason="tool_use"),
+        ToolResultMessage("f2", "edit", [TextContent("old_text not found")], is_error=True),
+    ]
+    assert annotate_tool_stall_advisory(reset_msgs) is reset_msgs
+
+    # 3 identical calls in the same turn -> loop advisory fires even without is_error
+    loop_msgs = [UserMessage("check status")]
+    for idx in range(3):
+        loop_msgs.append(AssistantMessage([ToolCall(f"r{idx}", "read", {"path": "same.txt"})], stop_reason="tool_use"))
+        loop_msgs.append(ToolResultMessage(f"r{idx}", "read", [TextContent("same content")], is_error=False))
+    annotated_loop = annotate_tool_stall_advisory(loop_msgs)
+    assert "[Runtime Progress Notice]" in annotated_loop[-1].content[-1].text
+    assert "identical arguments" in annotated_loop[-1].content[-1].text
+
+
+@pytest.mark.asyncio
+async def test_runtime_surfaces_stall_advisory_so_model_can_self_terminate(tmp_path: Path) -> None:
+    from pi_python import AssistantMessage, CancelToken, ModelEvent, ModelRequest, TextContent, ToolCall
+
+    paths = AgentPaths(home=tmp_path / "pa-home")
+
+    class _RepeatingErrorProvider:
+        name = "mock"
+        api = "mock"
+
+        def __init__(self) -> None:
+            self.calls = 0
+            self.saw_advisory = False
+
+        async def stream(self, request: ModelRequest, cancel: CancelToken):
+            del cancel
+            self.calls += 1
+            for msg in request.messages:
+                for block in getattr(msg, "content", ()):
+                    if isinstance(getattr(block, "text", None), str) and "[Runtime Progress Notice]" in block.text:
+                        self.saw_advisory = True
+            if self.calls <= 3:
+                msg = AssistantMessage(
+                    [ToolCall(f"c{self.calls}", "read", {"path": f"missing_{self.calls}.txt"})],
+                    stop_reason="tool_use",
+                )
+                yield ModelEvent(type="done", message=msg)
+                return
+            msg = AssistantMessage(
+                [TextContent("Stopping after repeated read errors; files were missing.")],
+                stop_reason="stop",
+            )
+            yield ModelEvent(type="done", message=msg)
+
+    provider = _RepeatingErrorProvider()
+    rt = AgentRuntime(cwd=tmp_path, paths=paths, provider=provider, model="mock")
+    try:
+        assert rt.timeouts.run_timeout is None
+        await rt.prompt("Inspect the missing files.")
+        assert provider.saw_advisory is True
+        assert provider.calls == 4
+        # Stored ledger must NOT contain the transient advisory string.
+        persisted = rt.store.load_messages(rt.session.id)
+        for msg in persisted:
+            for block in getattr(msg, "content", ()):
+                assert "[Runtime Progress Notice]" not in (getattr(block, "text", None) or "")
+    finally:
+        await rt.aclose()
 
 
 @pytest.mark.asyncio
