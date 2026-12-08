@@ -375,6 +375,44 @@ def test_parse_timeouts_supports_uncapped_run_timeout_and_explicit_override() ->
     t_explicit = _parse_timeouts({"run_timeout": 120.0})
     assert t_explicit.run_timeout == 120.0
 
+    # Untouched legacy auto-saved defaults (pre-tool_idle_timeout) migrate seamlessly
+    t_legacy = _parse_timeouts(
+        {
+            "model_request_timeout": 60.0,
+            "tool_execution_timeout": 60.0,
+            "run_timeout": 300.0,
+            "shutdown_grace_timeout": 3.0,
+        }
+    )
+    assert t_legacy.run_timeout is None
+    assert t_legacy.tool_execution_timeout == 300.0
+    assert t_legacy.tool_idle_timeout == 60.0
+
+    # Explicit user choice on modern config (with tool_idle_timeout present) is preserved
+    t_modern_explicit = _parse_timeouts(
+        {
+            "tool_execution_timeout": 60.0,
+            "tool_idle_timeout": 60.0,
+            "run_timeout": 300.0,
+        }
+    )
+    assert t_modern_explicit.run_timeout == 300.0
+    assert t_modern_explicit.tool_execution_timeout == 60.0
+
+
+def test_bash_default_timeout_aligns_with_configured_tool_execution_timeout(tmp_path: Path) -> None:
+    import inspect
+
+    from personal_agent.tools import create_coding_tools
+
+    tools_default = {t.name: t for t in create_coding_tools(tmp_path)}
+    sig_default = inspect.signature(tools_default["bash"].function)
+    assert sig_default.parameters["timeout_seconds"].default == 300
+
+    tools_custom = {t.name: t for t in create_coding_tools(tmp_path, bash_default_timeout=180.0)}
+    sig_custom = inspect.signature(tools_custom["bash"].function)
+    assert sig_custom.parameters["timeout_seconds"].default == 180
+
 
 def test_bash_idle_watchdog_allows_steady_progress_and_stops_silent_hang(tmp_path: Path) -> None:
     import os

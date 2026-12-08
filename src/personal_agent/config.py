@@ -295,6 +295,21 @@ def _parse_profile(raw: dict[str, Any], *, secret_key: str = "") -> ModelProfile
 def _parse_timeouts(raw: Any) -> RuntimeTimeouts:
     if not isinstance(raw, dict):
         return RuntimeTimeouts()
+    # Seamlessly migrate untouched legacy auto-saved defaults (pre-tool_idle_timeout configs
+    # with tool_execution_timeout=60 and run_timeout=300) to the new uncapped model-decided defaults,
+    # while preserving any explicit user customizations.
+    if (
+        "tool_idle_timeout" not in raw
+        and raw.get("tool_execution_timeout") in (60, 60.0)
+        and raw.get("run_timeout") in (300, 300.0)
+    ):
+        return RuntimeTimeouts(
+            model_request_timeout=float(raw.get("model_request_timeout", 60.0)),
+            tool_execution_timeout=300.0,
+            tool_idle_timeout=60.0,
+            run_timeout=None,
+            shutdown_grace_timeout=float(raw.get("shutdown_grace_timeout", 3.0)),
+        )
     raw_run = raw.get("run_timeout", None)
     run_timeout: float | None = None
     if raw_run is not None:

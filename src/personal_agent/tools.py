@@ -594,10 +594,12 @@ def create_coding_tools(
     undo_stack: WorkspaceUndoStack | None = None,
     blobs: LocalBlobStore | None = None,
     shell_runner: ShellRunner | None = None,
+    bash_default_timeout: float = 300.0,
     bash_idle_timeout: float = 60.0,
 ) -> list[Any]:
     workspace = cwd.resolve()
     private = private_dir.resolve() if private_dir is not None else None
+    default_bash_timeout_s = max(1, int(round(bash_default_timeout)))
 
     def save_file(target: Path, tool_name: str, render: Callable[[], str]) -> str:
         if undo_stack is None:
@@ -737,18 +739,19 @@ def create_coding_tools(
         return f"Updated {rel_posix}{status}"
 
     @tool
-    async def bash(command: str, timeout_seconds: int = 60) -> str:
+    async def bash(command: str, timeout_seconds: int = default_bash_timeout_s) -> str:
         """Run a shell command in the workspace root (scrubbed env, Job Object/process-group or optional Docker sandbox, governed by PermissionGate)."""
         if permission_gate is not None:
             await permission_gate.authorize("bash", "shell-exec", {"command": command})
+        effective_timeout = max(1, timeout_seconds)
         if shell_runner is not None:
             res = await shell_runner.run(
                 command,
                 workspace=workspace,
-                timeout_seconds=max(1, timeout_seconds),
+                timeout_seconds=effective_timeout,
             )
             if res.timed_out:
-                return f"exit_code=timeout ({timeout_seconds}s)"
+                return f"exit_code=timeout ({effective_timeout}s)"
             body = _truncate(res.output, MAX_BASH_CHARS, tail=True) if res.output else "(no output)"
             return f"exit_code={res.exit_code}\n{body}"
         options = {
@@ -776,7 +779,6 @@ def create_coding_tools(
             )
         terminated = False
         dropped_prefix = False
-        effective_timeout = max(1, timeout_seconds)
         effective_idle = min(float(effective_timeout), float(bash_idle_timeout)) if bash_idle_timeout > 0 else None
 
         async def _collect_output() -> tuple[bytes, bool]:
