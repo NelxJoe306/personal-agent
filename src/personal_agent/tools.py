@@ -287,19 +287,42 @@ def _resolve_in_workspace(cwd: Path, raw_path: str, private_dir: Path | None) ->
     return resolved, "." if rel_posix == "" else rel_posix
 
 
+class _StreamIdleTimeoutError(TimeoutError):
+    """Raised when a subprocess produces no stdout/stderr output for idle_timeout seconds."""
+
+    def __init__(self, partial: bytes, dropped: bool, idle_seconds: float) -> None:
+        super().__init__(f"No output received for {idle_seconds:g}s")
+        self.partial = partial
+        self.dropped = dropped
+        self.idle_seconds = idle_seconds
+
+
 async def _read_bounded_tail(
     stream: asyncio.StreamReader | None,
     *,
     max_bytes: int = MAX_BASH_CAPTURE_BYTES,
+    idle_timeout: float | None = None,
 ) -> tuple[bytes, bool]:
-    """Drain an async subprocess stdout stream while retaining only the trailing max_bytes in memory."""
+    """Drain an async subprocess stdout stream while retaining only the trailing max_bytes in memory.
+
+    When ``idle_timeout`` is set, resets the silence timer on every received chunk and raises
+    ``_StreamIdleTimeoutError`` (carrying all captured partial bytes) if no bytes arrive within
+    ``idle_timeout`` seconds.
+    """
     if stream is None:
         return b"", False
     chunks: deque[bytes] = deque()
     buffered = 0
     dropped = False
     while True:
-        chunk = await stream.read(65536)
+        try:
+            if idle_timeout is not None and idle_timeout > 0:
+                chunk = await asyncio.wait_for(stream.read(65536), timeout=idle_timeout)
+            else:
+                chunk = await stream.read(65536)
+        except TimeoutError as exc:
+            assert idle_timeout is not None
+            raise _StreamIdleTimeoutError(b"".join(chunks), dropped, idle_timeout) from exc
         if not chunk:
             break
         if len(chunk) >= max_bytes:
@@ -571,6 +594,7 @@ def create_coding_tools(
     undo_stack: WorkspaceUndoStack | None = None,
     blobs: LocalBlobStore | None = None,
     shell_runner: ShellRunner | None = None,
+    bash_idle_timeout: float = 60.0,
 ) -> list[Any]:
     workspace = cwd.resolve()
     private = private_dir.resolve() if private_dir is not None else None
@@ -752,6 +776,8 @@ def create_coding_tools(
             )
         terminated = False
         dropped_prefix = False
+        effective_timeout = max(1, timeout_seconds)
+        effective_idle = min(float(effective_timeout), float(bash_idle_timeout)) if bash_idle_timeout > 0 else None
 
         async def _collect_output() -> tuple[bytes, bool]:
             if stop_job is not None and proc.stdin is not None:
@@ -765,22 +791,35 @@ def create_coding_tools(
                         proc.stdin.close()
                     except OSError:
                         pass
-            data, was_dropped = await _read_bounded_tail(proc.stdout, max_bytes=MAX_BASH_CAPTURE_BYTES)
+            data, was_dropped = await _read_bounded_tail(
+                proc.stdout,
+                max_bytes=MAX_BASH_CAPTURE_BYTES,
+                idle_timeout=effective_idle,
+            )
             await proc.wait()
             return data, was_dropped
 
         try:
             raw_out, dropped_prefix = await asyncio.wait_for(
                 _collect_output(),
-                timeout=max(1, timeout_seconds),
+                timeout=effective_timeout,
             )
+        except _StreamIdleTimeoutError as idle_exc:
+            terminated = True
+            if stop_job is None:
+                await _stop_posix_group(proc)
+            partial_out = idle_exc.partial.decode("utf-8", errors="replace").strip()
+            if partial_out:
+                partial_body = _truncate(partial_out, MAX_BASH_CHARS, tail=True)
+                return f"exit_code=idle_timeout (no output for {idle_exc.idle_seconds:g}s)\n{partial_body}"
+            return f"exit_code=idle_timeout (no output for {idle_exc.idle_seconds:g}s)"
         except (TimeoutError, asyncio.CancelledError) as exc:
             terminated = True
             if stop_job is None:
                 await _stop_posix_group(proc)
             if isinstance(exc, asyncio.CancelledError):
                 raise
-            return f"exit_code=timeout ({timeout_seconds}s)"
+            return f"exit_code=timeout ({effective_timeout}s)"
         finally:
             if stop_job is not None:
                 stop_job(terminated)

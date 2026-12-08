@@ -174,6 +174,7 @@ def assemble_builtin_tools(runtime: Any, *, role: ToolRole | None = None) -> lis
         undo_stack=runtime.undo_stack,
         blobs=runtime.blobs,
         shell_runner=runtime.shell_runner,
+        bash_idle_timeout=runtime.timeouts.tool_idle_timeout,
     )
     web_tools = create_web_tools(
         permission_gate=runtime.permissions,

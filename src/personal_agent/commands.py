@@ -209,9 +209,10 @@ def create_default_command_registry() -> CommandRegistry:
         diag = await asyncio.to_thread(runtime.runtime_diagnostics)
         t = diag["timeouts"]
         q = diag["queue"]
+        run_timeout_label = "unlimited" if t.run_timeout is None else f"{t.run_timeout}s"
         lines = [
             "[bold #a7f3f0]Runtime 韧性与健康诊断[/]",
-            f"  [#667085]timeouts[/]    model={t.model_request_timeout}s · tool={t.tool_execution_timeout}s · run={t.run_timeout}s · shutdown={t.shutdown_grace_timeout}s",
+            f"  [#667085]timeouts[/]    model={t.model_request_timeout}s · tool={t.tool_execution_timeout}s · idle={t.tool_idle_timeout}s · run={run_timeout_label} · shutdown={t.shutdown_grace_timeout}s",
             f"  [#667085]queue[/]       pending={q['pending']}/{q['max_pending']} · batch={q['batch_size']} · rejected={q['rejected']} · processed={q['processed']}",
         ]
         if diag["recovery_notice"]:
