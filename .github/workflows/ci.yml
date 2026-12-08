@@ -142,3 +142,43 @@ jobs:
           node --check electron/helpers.cjs
           npm run build
           test -f out/index.html
+
+  ci-gate:
+    name: CI Gate
+    needs: [changes, test, desktop]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify all required CI suites passed
+        shell: bash
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          RUN_PY: ${{ needs.changes.outputs.python }}
+          RUN_UI: ${{ needs.changes.outputs.desktop }}
+          TEST_RESULT: ${{ needs.test.result }}
+          DESKTOP_RESULT: ${{ needs.desktop.result }}
+        run: |
+          echo "changes=${CHANGES_RESULT} (python=${RUN_PY}, desktop=${RUN_UI})"
+          echo "test=${TEST_RESULT}, desktop=${DESKTOP_RESULT}"
+          if [ "${CHANGES_RESULT}" != "success" ]; then
+            echo "::error::Detect Changed Scope did not succeed (${CHANGES_RESULT})."
+            exit 1
+          fi
+          if [ "${RUN_PY}" = "true" ] && [ "${TEST_RESULT}" != "success" ]; then
+            echo "::error::Python test matrix did not succeed (${TEST_RESULT})."
+            exit 1
+          fi
+          if [ "${RUN_UI}" = "true" ] && [ "${DESKTOP_RESULT}" != "success" ]; then
+            echo "::error::Desktop UI suite did not succeed (${DESKTOP_RESULT})."
+            exit 1
+          fi
+          if [ "${TEST_RESULT}" = "failure" ] || [ "${TEST_RESULT}" = "cancelled" ]; then
+            echo "::error::Python test matrix failed or was cancelled (${TEST_RESULT})."
+            exit 1
+          fi
+          if [ "${DESKTOP_RESULT}" = "failure" ] || [ "${DESKTOP_RESULT}" = "cancelled" ]; then
+            echo "::error::Desktop UI suite failed or was cancelled (${DESKTOP_RESULT})."
+            exit 1
+          fi
+          echo "All applicable CI suites passed."
