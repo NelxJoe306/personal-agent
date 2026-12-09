@@ -5,6 +5,7 @@ import hashlib
 import logging
 import mimetypes
 import re
+import stat
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -174,30 +175,47 @@ class MemoryPreferencesStore:
     def __init__(self, path: Path, *, max_chars: int = MAX_MEMORY_MD_CHARS) -> None:
         self.path = path
         self.max_chars = max_chars
+        self._cache_stat: tuple[int, int] | None = None
+        self._cache_text: str = ""
 
     def load_text(self) -> str:
-        if not self.path.is_file():
+        try:
+            st = self.path.stat()
+        except OSError:
+            self._cache_stat = None
+            self._cache_text = ""
             return ""
+        if not stat.S_ISREG(st.st_mode):
+            self._cache_stat = None
+            self._cache_text = ""
+            return ""
+        stat_key = (st.st_mtime_ns, st.st_size)
+        if self._cache_stat == stat_key:
+            return self._cache_text
         raw = self.path.read_text(encoding="utf-8", errors="replace").strip()
         if len(raw) <= self.max_chars:
-            return raw
-        # Keep complete lines from the bottom up so newly added preferences are never cut mid-line
-        header = "... [older MEMORY.md entries truncated to budget]\n"
-        budget = max(32, self.max_chars - len(header))
-        lines = raw.splitlines()
-        kept_lines: list[str] = []
-        used = 0
-        for line in reversed(lines):
-            addition = len(line) + (1 if kept_lines else 0)
-            if kept_lines and used + addition > budget:
-                break
-            if not kept_lines and len(line) > budget:
-                kept_lines.append(line[-budget:])
-                break
-            kept_lines.append(line)
-            used += addition
-        kept_lines.reverse()
-        return header + "\n".join(kept_lines)
+            result = raw
+        else:
+            # Keep complete lines from the bottom up so newly added preferences are never cut mid-line
+            header = "... [older MEMORY.md entries truncated to budget]\n"
+            budget = max(32, self.max_chars - len(header))
+            lines = raw.splitlines()
+            kept_lines: list[str] = []
+            used = 0
+            for line in reversed(lines):
+                addition = len(line) + (1 if kept_lines else 0)
+                if kept_lines and used + addition > budget:
+                    break
+                if not kept_lines and len(line) > budget:
+                    kept_lines.append(line[-budget:])
+                    break
+                kept_lines.append(line)
+                used += addition
+            kept_lines.reverse()
+            result = header + "\n".join(kept_lines)
+        self._cache_stat = stat_key
+        self._cache_text = result
+        return result
 
     def add_preference(self, text: str) -> str:
         clean = " ".join(text.strip().split())
@@ -216,6 +234,7 @@ class MemoryPreferencesStore:
             else:
                 existing_lines.append(bullet)
             self.path.write_text("\n".join(existing_lines).rstrip() + "\n", encoding="utf-8")
+            self._cache_stat = None
         return bullet
 
 
