@@ -520,6 +520,7 @@ export function ChatWorkspace() {
           setLiveStatusByBot((prev) => ({ ...prev, [botId]: friendly }));
           updateBotTurn(botId, turnId, (t) => ({ ...t, liveStatus: friendly }));
         } else if (frame.event === "bot_tool_end") {
+          const tName = String(d.tool_name || "");
           const preview = String(d.preview || "");
           const explicitArtIds = Array.isArray(d.artifact_ids)
             ? d.artifact_ids.filter((x): x is string => typeof x === "string")
@@ -528,7 +529,9 @@ export function ChatWorkspace() {
           updateBotTurn(botId, turnId, (t) => {
             const arts = new Set(t.artifactIds);
             for (const id of explicitArtIds) arts.add(id);
-            for (const id of extractArtifactIds(preview)) arts.add(id);
+            if (tName !== "run_worker") {
+              for (const id of extractArtifactIds(preview)) arts.add(id);
+            }
             return { ...t, liveStatus: "思考中...", artifactIds: Array.from(arts) };
           });
         } else if (frame.event === "bot_subagent_event") {
