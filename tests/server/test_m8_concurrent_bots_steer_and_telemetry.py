@@ -67,7 +67,9 @@ async def test_per_bot_send_steer_non_blocking_switch_and_persisted_telemetry(
         assert bots_resp.status_code == 200
         bots = bots_resp.json()["bots"]
         bot_a = bots[0]["id"]
-        bot_b = bots[1]["id"]
+        created_b = await client.post("/api/bots", headers=auth, json={"name": "并发测试分身 B"})
+        assert created_b.status_code == 201
+        bot_b = created_b.json()["bot"]["id"]
 
         # 1. Start background turn on Bot A via /api/chat/send
         send_1 = await client.post(
@@ -161,7 +163,10 @@ async def test_per_bot_file_isolation_concurrent_send_lock_and_preferred_profile
         base_url="http://127.0.0.1:8765",
     ) as client:
         bots = (await client.get("/api/bots", headers=auth)).json()["bots"]
-        bot_a, bot_b = bots[0]["id"], bots[1]["id"]
+        bot_a = bots[0]["id"]
+        created_b = await client.post("/api/bots", headers=auth, json={"name": "隔离测试分身 B"})
+        assert created_b.status_code == 201
+        bot_b = created_b.json()["bot"]["id"]
 
         # Claim primary slot with bot_a, then give bot_b a distinct preferred_profile and activate it
         assert (await client.post(f"/api/bots/{bot_a}/activate", headers=auth)).status_code == 200
