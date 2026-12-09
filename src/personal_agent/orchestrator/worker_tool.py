@@ -289,9 +289,16 @@ class WorkerCompactionState:
             compacted_msgs = _assemble(self.compacted_up_to, self.compacted_summary_msg)
             after_tokens = sum(_msg_tokens(m) for m in compacted_msgs)
             if after_tokens > self.threshold_tokens:
+                head_tokens = sum(_msg_tokens(m) for m in head_group)
                 trimmed_tail = _trim_oversized_tool_results(
                     post_head[self.compacted_up_to :],
-                    max(4_000, self.threshold_tokens - sys_tokens - _msg_tokens(self.compacted_summary_msg)),
+                    max(
+                        4_000,
+                        self.threshold_tokens
+                        - sys_tokens
+                        - head_tokens
+                        - _msg_tokens(self.compacted_summary_msg),
+                    ),
                 )
                 compacted_msgs = []
                 if system_msg is not None:
@@ -306,9 +313,10 @@ class WorkerCompactionState:
             return compacted_msgs
 
         # No older steps left to fold (e.g. single gigantic tool result) -> trim oversized tool result safely
+        summary_tokens = _msg_tokens(self.compacted_summary_msg) if self.compacted_summary_msg is not None else 0
         trimmed_groups = _trim_oversized_tool_results(
             [head_group, *post_head[self.compacted_up_to :]],
-            max(4_000, self.threshold_tokens - sys_tokens),
+            max(4_000, self.threshold_tokens - sys_tokens - summary_tokens),
         )
         out_msgs: list[Message] = []
         if system_msg is not None:
