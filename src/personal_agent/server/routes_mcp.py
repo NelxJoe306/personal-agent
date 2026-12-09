@@ -85,11 +85,17 @@ def build_mcp_routes(
 ) -> list[Route]:
     """Routes for managing MCP server configs (mcp.json), isolated secrets (mcp_secrets.json), and hot reload."""
 
+    def _is_pool_busy() -> bool:
+        check = getattr(bot_pool, "is_any_busy", None)
+        if callable(check):
+            return bool(check())
+        return bool(bot_pool.is_primary_busy())
+
     async def _maybe_reload(should_reload: bool) -> tuple[bool, bool]:
         """Return (reloaded, reload_deferred)."""
         if not should_reload:
             return False, False
-        if bot_pool.is_primary_busy():
+        if _is_pool_busy():
             return False, True
         await runtime.reload_extensions()
         bot_pool.refresh_all_tools()
@@ -125,9 +131,7 @@ def build_mcp_routes(
                     secrets_to_save.append((clean_sk, clean_sv))
 
         def _persist() -> None:
-            # Validate and persist config first? Validate secrets already passed name/non-empty checks;
-            # save secrets first so a subsequent reload immediately finds them, then write mcp.json.
-            # Validate server entry before writing secrets so invalid server payload does not partially write secrets.
+            # Validate and persist mcp.json before secrets so invalid server payloads do not partially write secrets.
             save_mcp_server_entry(runtime.paths.mcp_config_path, name, body)
             for sec_name, sec_val in secrets_to_save:
                 save_mcp_secret(runtime.paths.mcp_secrets_path, sec_name, sec_val)
@@ -210,7 +214,7 @@ def build_mcp_routes(
     async def api_reload_mcp(request: Request) -> JSONResponse:
         if err := require_auth(request):
             return err
-        if bot_pool.is_primary_busy():
+        if _is_pool_busy():
             return _json_error(409, "Cannot reload MCP while a chat turn is running.", code="busy")
         await runtime.reload_extensions()
         bot_pool.refresh_all_tools()

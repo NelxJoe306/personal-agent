@@ -390,7 +390,7 @@ async def test_mcp_http_api_lifecycle_secret_isolation_and_busy_guard(
 
 
 @pytest.mark.asyncio
-async def test_mcp_api_defers_reload_when_primary_runtime_is_busy(
+async def test_mcp_api_defers_reload_when_any_bot_slot_is_busy(
     tmp_path: Path, agent_paths: AgentPaths
 ) -> None:
     from starlette.applications import Starlette
@@ -403,8 +403,10 @@ async def test_mcp_api_defers_reload_when_primary_runtime_is_busy(
         provider=ScriptedProvider([AssistantMessage.text("ok")]),
         model="mock-model",
     )
+    # Primary idle, secondary Bot slot busy -> shared MCP pool must NOT reload mid-turn
     busy_pool = SimpleNamespace(
-        is_primary_busy=lambda: True,
+        is_primary_busy=lambda: False,
+        is_any_busy=lambda: True,
         refresh_all_tools=lambda: None,
     )
     app = Starlette(

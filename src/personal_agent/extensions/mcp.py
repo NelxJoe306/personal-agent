@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import re
+import threading
 from collections.abc import Callable, Iterable, Mapping
 from contextlib import AbstractAsyncContextManager, AsyncExitStack
 from dataclasses import dataclass, field, replace
@@ -289,6 +290,7 @@ _MCP_SERVER_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 _MCP_SECRET_NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,63}$")
 _SECRET_PLACEHOLDER_RE = re.compile(r"\$\{secret:([A-Za-z][A-Za-z0-9_]{0,63})\}")
 INLINE_SECRET_REDACTED = "[INLINE_SECRET_REDACTED]"
+_MCP_FILES_LOCK = threading.Lock()
 
 
 MCP_PRESET_TEMPLATES: tuple[dict[str, Any], ...] = (
@@ -434,20 +436,22 @@ def save_mcp_secret(path: Path, name: str, value: str) -> str:
     clean_val = str(value or "").strip()
     if not clean_val:
         raise ValueError(f"Secret value for '{clean_name}' must not be empty.")
-    secrets_map = load_mcp_secrets(path)
-    secrets_map[clean_name] = clean_val
-    _atomic_write_json(path, secrets_map, restrict_mode=True)
+    with _MCP_FILES_LOCK:
+        secrets_map = load_mcp_secrets(path)
+        secrets_map[clean_name] = clean_val
+        _atomic_write_json(path, secrets_map, restrict_mode=True)
     return clean_name
 
 
 def delete_mcp_secret(path: Path, name: str) -> bool:
     """Remove a secret from mcp_secrets.json while preserving restricted file ACL/mode."""
     clean_name = validate_mcp_secret_name(name)
-    secrets_map = load_mcp_secrets(path)
-    if clean_name not in secrets_map:
-        return False
-    secrets_map.pop(clean_name, None)
-    _atomic_write_json(path, secrets_map, restrict_mode=True)
+    with _MCP_FILES_LOCK:
+        secrets_map = load_mcp_secrets(path)
+        if clean_name not in secrets_map:
+            return False
+        secrets_map.pop(clean_name, None)
+        _atomic_write_json(path, secrets_map, restrict_mode=True)
     return True
 
 
@@ -583,6 +587,15 @@ def save_mcp_server_entry(
 ) -> MCPServerConfig:
     """Validate and atomically upsert an MCP server declaration into ~/.personal-agent/mcp.json."""
     clean_name = validate_mcp_server_name(name)
+    with _MCP_FILES_LOCK:
+        return _save_mcp_server_entry_locked(config_path, clean_name, entry)
+
+
+def _save_mcp_server_entry_locked(
+    config_path: Path,
+    clean_name: str,
+    entry: Mapping[str, Any],
+) -> MCPServerConfig:
     doc = load_raw_mcp_document(config_path)
     servers: dict[str, Any] = doc["mcpServers"]
     existing_raw = servers.get(clean_name) if isinstance(servers.get(clean_name), dict) else {}
@@ -701,14 +714,15 @@ def save_mcp_server_entry(
 def delete_mcp_server_entry(config_path: Path, name: str) -> bool:
     """Remove an MCP server declaration from ~/.personal-agent/mcp.json."""
     clean_name = validate_mcp_server_name(name)
-    if not config_path.is_file():
-        return False
-    doc = load_raw_mcp_document(config_path)
-    servers: dict[str, Any] = doc["mcpServers"]
-    if clean_name not in servers:
-        return False
-    servers.pop(clean_name, None)
-    _atomic_write_json(config_path, doc, restrict_mode=False)
+    with _MCP_FILES_LOCK:
+        if not config_path.is_file():
+            return False
+        doc = load_raw_mcp_document(config_path)
+        servers: dict[str, Any] = doc["mcpServers"]
+        if clean_name not in servers:
+            return False
+        servers.pop(clean_name, None)
+        _atomic_write_json(config_path, doc, restrict_mode=False)
     return True
 
 

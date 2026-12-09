@@ -876,7 +876,7 @@ export function McpSettingsTab({ conn, busy, onError, onInfo }: McpSettingsTabPr
             autoComplete="off"
             value={vaultValue}
             onChange={(e) => setVaultValue(e.target.value)}
-            placeholder="粘贴密钥明文（加密权限文件落盘）"
+            placeholder="粘贴密钥明文（受限权限文件落盘）"
             className="min-w-[160px] flex-1 rounded-lg border border-[#22303c] bg-[#17212b] px-2.5 py-1.5 font-mono text-[11px] text-white outline-none focus:border-[#5288c1]"
           />
           <button
