@@ -218,7 +218,7 @@ def _friendly_tool_status(tool_name: str, short_arg: str = "") -> str:
         return "正在整理截图..."
     if "email" in n or "mail" in n or n == "list_threads":
         return "正在查阅邮件..."
-    if n in {"web_fetch", "manage_browser"} or "ego-browser" in arg:
+    if n in {"web_fetch", "manage_browser", "browser_run"} or "ego-browser" in arg:
         return "正在查看网页..."
     if n in {"run_subagents", "dispatch_coding_task"}:
         return "正在协同处理..."
@@ -232,7 +232,7 @@ def _friendly_tool_status(tool_name: str, short_arg: str = "") -> str:
 def _short_arg_preview(args: Any) -> str:
     if not isinstance(args, dict):
         return ""
-    for key in ("path", "command", "pattern", "query", "url", "action", "subject", "to", "name", "task_id"):
+    for key in ("path", "command", "pattern", "query", "url", "action", "subject", "to", "name", "task_id", "script"):
         val = args.get(key)
         if isinstance(val, str) and val.strip():
             return redact_audit_text(" ".join(val.split()))[:80]
