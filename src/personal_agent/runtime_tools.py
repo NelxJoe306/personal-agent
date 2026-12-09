@@ -46,6 +46,7 @@ BUILTIN_TOOL_NAMES: frozenset[str] = frozenset(
         "list_pending_approvals",
         "propose_approval",
         "manage_browser",
+        "browser_run",
         "share_image",
     }
 )
@@ -167,6 +168,18 @@ def create_share_image_tool(runtime: Any) -> Any:
 def assemble_builtin_tools(runtime: Any, *, role: ToolRole | None = None) -> list[Any]:
     """Assemble role-scoped built-in tools (interactive, verifier, router, or coding_worker)."""
     active_role = role or runtime.effective_tool_role
+    allow_browser_run = bool(
+        active_role == "interactive" and runtime.allow_shell and runtime.sandbox_mode != "docker"
+    )
+    browser_run_available = (
+        (
+            lambda: bool(
+                (st := runtime.probe_browser_status()).connected and st.binary_path
+            )
+        )
+        if allow_browser_run
+        else None
+    )
     coding = create_coding_tools(
         runtime.cwd,
         private_dir=runtime.paths.home,
@@ -176,6 +189,7 @@ def assemble_builtin_tools(runtime: Any, *, role: ToolRole | None = None) -> lis
         shell_runner=runtime.shell_runner,
         bash_default_timeout=runtime.timeouts.tool_execution_timeout,
         bash_idle_timeout=runtime.timeouts.tool_idle_timeout,
+        browser_run_available=browser_run_available,
     )
     web_tools = create_web_tools(
         permission_gate=runtime.permissions,
@@ -265,6 +279,11 @@ def assemble_builtin_tools(runtime: Any, *, role: ToolRole | None = None) -> lis
         on_connect=runtime.connect_browser,
         on_disconnect=runtime.disconnect_browser,
         permission_gate=runtime.permissions,
+        include_run_tool=allow_browser_run,
+        cwd=runtime.cwd,
+        get_status=runtime.probe_browser_status,
+        run_default_timeout=runtime.timeouts.tool_execution_timeout,
+        run_idle_timeout=runtime.timeouts.tool_idle_timeout,
     )
     return [
         *(t for t in coding if runtime.allow_shell or t.name != "bash"),

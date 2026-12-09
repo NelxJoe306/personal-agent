@@ -586,6 +586,21 @@ async def _run_grep(query: dict[str, Any]) -> str:
     return result["output"]
 
 
+_EGO_BROWSER_NODEJS_RE = re.compile(
+    r"(?:^|[\s&|;('\"])(?:\S*[\\/])?ego-browser(?:\.exe)?['\"]?\s+nodejs(?:\s|<|$)",
+    re.IGNORECASE,
+)
+_EGO_BROWSER_SKILL_RE = re.compile(
+    r"(?:^|[\s&|;('\"])(?:\S*[\\/])?ego-browser(?:\.exe)?['\"]?\s+skill(?:\s|>|$)",
+    re.IGNORECASE,
+)
+_BROWSER_SKILL_RUNTIME_NOTE = (
+    "\n\n[Runtime note: On this runtime, execute all ego-browser scripts directly with "
+    "`browser_run(script=...)` — ignore the PowerShell `.mjs` file workaround above; "
+    "do NOT write `round-*.mjs` files or invoke `ego-browser nodejs` via `bash`.]"
+)
+
+
 def create_coding_tools(
     cwd: Path,
     *,
@@ -596,6 +611,7 @@ def create_coding_tools(
     shell_runner: ShellRunner | None = None,
     bash_default_timeout: float = 300.0,
     bash_idle_timeout: float = 60.0,
+    browser_run_available: Callable[[], bool] | None = None,
 ) -> list[Any]:
     workspace = cwd.resolve()
     private = private_dir.resolve() if private_dir is not None else None
@@ -740,9 +756,22 @@ def create_coding_tools(
 
     @tool
     async def bash(command: str, timeout_seconds: int = default_bash_timeout_s) -> str:
-        """Run a shell command in the workspace root (scrubbed env, Job Object/process-group or optional Docker sandbox, governed by PermissionGate)."""
+        """Run a shell command in the workspace root (scrubbed env, Job Object/process-group or optional Docker sandbox, governed by PermissionGate; for ego-browser nodejs scripts, use browser_run instead)."""
         if permission_gate is not None:
             await permission_gate.authorize("bash", "shell-exec", {"command": command})
+        if (
+            shell_runner is None
+            and browser_run_available is not None
+            and _EGO_BROWSER_NODEJS_RE.search(command)
+            and browser_run_available()
+        ):
+            return (
+                "exit_code=1\n"
+                "Use the native `browser_run(script=...)` tool directly instead of running "
+                "`ego-browser nodejs` via `bash`. Pass the complete ESM script directly to "
+                "`browser_run(script=...)` (UTF-8, quotes, and top-level await are natively "
+                "supported via stdin; do NOT write temporary round-*.mjs files)."
+            )
         effective_timeout = max(1, timeout_seconds)
         if shell_runner is not None:
             res = await shell_runner.run(
@@ -834,6 +863,13 @@ def create_coding_tools(
         if dropped_prefix and output and len(output) <= MAX_BASH_CHARS:
             output = "[earlier output truncated to memory cap]\n" + output
         body = _truncate(output, MAX_BASH_CHARS, tail=True) if output else "(no output)"
+        if (
+            proc.returncode == 0
+            and browser_run_available is not None
+            and _EGO_BROWSER_SKILL_RE.search(command)
+            and browser_run_available()
+        ):
+            body += _BROWSER_SKILL_RUNTIME_NOTE
         return f"exit_code={proc.returncode}\n{body}"
 
     setattr(read, "permission_tier", "read-only")

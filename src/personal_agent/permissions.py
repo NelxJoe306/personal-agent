@@ -419,6 +419,22 @@ def _has_sensitive_shell_path(token: str) -> bool:
     return False
 
 
+_JS_LITERAL_RE = re.compile(r"""(?:'([^'\n]{1,240})'|"([^"\n]{1,240})"|`([^`\n]{1,240})`)""")
+
+
+def _browser_script_references_sensitive_path(script: str) -> bool:
+    if _HARD_DENY_SENSITIVE_SHELL_RE.search(script):
+        return True
+    normalized = re.sub(r"[/\\]+", "/", script).lower()
+    if ".personal-agent" in normalized:
+        return True
+    for m in _JS_LITERAL_RE.finditer(script):
+        lit = next((g for g in m.groups() if g), "")
+        if lit and _has_sensitive_shell_path(re.sub(r"[/\\]+", "/", lit)):
+            return True
+    return False
+
+
 def _inline_code_references_sensitive_path(code: str) -> bool:
     if _HARD_DENY_SENSITIVE_SHELL_RE.search(code):
         return True
@@ -750,6 +766,8 @@ def _extract_subject(tool_name: str, args: dict[str, Any]) -> str:
         adapter = str(args.get("adapter", "")).strip()
         target_path = str(args.get("path", "")).strip()
         return " ".join(part for part in (act, adapter, target_path) if part).strip()
+    if name == "browser_run":
+        return str(args.get("script", "")).strip()
     return json.dumps(args, ensure_ascii=False, sort_keys=True)
 
 
@@ -808,6 +826,7 @@ def _session_allow_key(tool_name: str, subject: str) -> str:
         "reply_email",
         "manage_mail_account",
         "manage_browser",
+        "browser_run",
     }:
         # Never bulk-allow background worker dispatches, outbound emails, mailbox or browser config mutations across a session.
         return ""
@@ -833,6 +852,12 @@ class PermissionGate:
             hard_reason = _is_hard_denied_shell(subject)
             if hard_reason is not None:
                 return "deny", hard_reason
+        if canonical_tool == "browser_run":
+            if _browser_script_references_sensitive_path(subject):
+                return "deny", "hard-denied sensitive credential or agent state path (browser script)"
+            sys_prefix = str(Path(sys.prefix).resolve()).replace("\\", "/").lower()
+            if sys_prefix and len(sys_prefix) > 6 and sys_prefix in re.sub(r"[/\\]+", "/", subject).lower():
+                return "deny", "hard-denied agent runtime environment path (sys.prefix)"
         if canonical_tool in {"read", "write", "edit", "glob", "grep"} and is_sensitive_workspace_path(subject):
             return "deny", f"hard-denied sensitive secret path: {subject}"
         for rule in self.rules.deny:
@@ -882,7 +907,7 @@ class PermissionGate:
                 return "ask", "strict mode requires approval for file edits"
             return "allow", "workspace-scoped write allowed"
         if tier == "shell-exec":
-            if self.mode == "default" and _is_safe_readonly_shell(subject):
+            if self.mode == "default" and canonical_tool == "bash" and _is_safe_readonly_shell(subject):
                 return "allow", "safe read-only shell command"
             return "ask", "shell execution requires approval"
         return "ask", f"approval required ({tier})"

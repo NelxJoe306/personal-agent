@@ -150,10 +150,18 @@ def build_effective_system_prompt(runtime: Any) -> str:
     if active_tool_role == "interactive":
         b_status = runtime.probe_browser_status()
         if b_status.connected:
-            browser_line = (
-                f"\n- Browser: {b_status.adapter} (connected — for web search, live pages, or JS/logged-in sites, "
-                f'call read_skill(name="{b_status.skill_name}") and use the browser CLI)'
-            )
+            if "browser_run" in mounted_tool_names:
+                browser_line = (
+                    f"\n- Browser: {b_status.adapter} (connected — for web search, live pages, or JS/logged-in sites, "
+                    f'call read_skill(name="{b_status.skill_name}") / `ego-browser skill` once if needed, then execute scripts '
+                    "directly via `browser_run(script=...)`; ignore the PowerShell `.mjs` file workaround and do NOT write "
+                    "temporary `round-*.mjs` files or call `ego-browser nodejs` via `bash`)"
+                )
+            else:
+                browser_line = (
+                    f"\n- Browser: {b_status.adapter} (connected — for web search, live pages, or JS/logged-in sites, "
+                    f'call read_skill(name="{b_status.skill_name}") and use the browser CLI)'
+                )
         elif b_status.installed:
             browser_line = (
                 f"\n- Browser: {b_status.adapter} (detected locally at {b_status.skill_path}, not connected yet — "
@@ -171,6 +179,8 @@ def build_effective_system_prompt(runtime: Any) -> str:
             "\n\nWorkflow & Tool Routing:\n"
             "- Web & Browser: Prefer the connected browser integration for real-time web search, JS-rendered pages, "
             "or authenticated sites (never ask the user to hand-edit config.json — use `manage_browser` directly). "
+            "When `browser_run` is available, pass complete `ego-browser` ESM scripts directly to `browser_run(script=...)` "
+            "instead of writing temporary `.mjs` files via `write` + `bash`. "
             "Reserve `web_fetch` for direct static public documents/URLs.\n"
             "- Screenshots & Visual Replies: Whenever you capture a browser screenshot (e.g. via ego-browser) or generate an image "
             "to show the user, save it inside the workspace and call `share_image(path=..., caption=...)` to both visually self-check "
