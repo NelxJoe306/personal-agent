@@ -175,13 +175,13 @@ def test_memory_receipt_md_error_no_loop_enqueue_error_safe_and_33rd_job_not_sta
     assert good_state is not None and good_state.status == "done"
 
 
-def test_questions_not_distilled_and_completion_filters_before_limit(tmp_path: Path) -> None:
+def test_questions_not_distilled_and_fts_exclusion_filters_before_limit(tmp_path: Path) -> None:
     # Questions must never be distilled as semantic facts
     assert extract_candidate_facts("Which port does staging gateway listen on?") == []
     assert extract_candidate_facts("请问 staging 服务部署在哪个端口？") == []
     assert extract_candidate_facts("Staging gateway listens on port 18080.") != []
 
-    # Completion recall must exclude in-window message IDs in SQL BEFORE LIMIT
+    # FTS5 recall must exclude in-window message IDs in SQL BEFORE LIMIT
     ws = tmp_path / "ws"
     ws.mkdir()
     rt = AgentRuntime(cwd=ws, paths=AgentPaths(home=tmp_path / "home"), provider=_FakeProvider(), model="mock")
@@ -193,7 +193,7 @@ def test_questions_not_distilled_and_completion_filters_before_limit(tmp_path: P
             sess.id, [UserMessage(f"alpha_node alpha_node beta_target filler {i}")]
         )[0]
         in_window_ids.add(rec.id)
-    hits = rt.store.search_completion("alpha_node", exclude_message_ids=in_window_ids, limit=5)
+    hits = rt.store.search_ledger_fts("alpha_node", exclude_message_ids=in_window_ids, limit=5)
     assert any(h.message_id == old_msg.id for h in hits)
 
 

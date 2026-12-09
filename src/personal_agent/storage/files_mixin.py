@@ -297,8 +297,6 @@ class _FileAndAuditMixin:
                     continue
                 self._redact_payload(payload)
                 conn.execute("DELETE FROM ledger_fts WHERE message_id = ?;", (row["id"],))
-                conn.execute("DELETE FROM ledger_embeddings WHERE message_id = ?;", (row["id"],))
-                conn.execute("DELETE FROM memory_graph_edges WHERE message_id = ?;", (row["id"],))
                 conn.execute(
                     "UPDATE ledger_messages SET text_preview = ?, payload_json = ? WHERE id = ?;",
                     (REVOKED_FILE_NOTICE, json.dumps(payload, ensure_ascii=False), row["id"]),

@@ -66,7 +66,7 @@ def test_blob_store_put_get_integrity_and_path_guard(tmp_path: Path) -> None:
 
 def test_sqlite_fts5_search_dedup_and_compaction_records(tmp_path: Path) -> None:
     store = SQLiteSessionStore(tmp_path / "agent.db")
-    assert store.schema_version() == 3
+    assert store.schema_version() == 4
 
     s1 = store.create_session(tmp_path, title="ops")
     inserted = store.append_messages(
@@ -432,7 +432,7 @@ def test_fts5_v1_upgrade_backfill_and_cjk_trigram_search(tmp_path: Path) -> None
 
     # Open with SQLiteSessionStore -> auto-upgrades to v3 and backfills trigram FTS5
     store = SQLiteSessionStore(db_path)
-    assert store.schema_version() == 3
+    assert store.schema_version() == 4
 
     # Chinese 4-char substring match ("部署服务") works via trigram!
     cjk_hits = store.search_ledger_fts("部署服务")

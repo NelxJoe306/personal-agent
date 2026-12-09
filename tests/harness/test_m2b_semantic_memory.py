@@ -17,7 +17,11 @@ from pi_python import (
 )
 
 from personal_agent.commands import create_default_command_registry
-from personal_agent.harness.semantic import cosine_similarity, embed_text, extract_candidate_facts
+from personal_agent.harness.semantic import (
+    extract_candidate_facts,
+    extract_fact_terms,
+    score_fact_relevance,
+)
 from personal_agent.paths import AgentPaths
 from personal_agent.permissions import PermissionGate, PermissionRules, redact_audit_text
 from personal_agent.runtime import AgentRuntime
@@ -112,46 +116,39 @@ def test_pr10_polish_tui_markup_escape_with_brackets_in_title_and_model(tmp_path
     asyncio.run(_run())
 
 
-# --- M2-B: 3-Way Recall & Strict Deduplication ---
+# --- M2-B: FTS5 Ledger Recall & Strict Deduplication ---
 
 
-def test_m2b_three_way_recall_channels_and_strict_dedup(tmp_path: Path) -> None:
+def test_m2b_fts5_recall_and_strict_dedup(tmp_path: Path) -> None:
     rt, _ = _make_runtime(tmp_path)
     sess = rt.store.create_session(rt.cwd, title="history")
 
     m_fts = rt.store.append_messages(
         sess.id, [UserMessage("Encountered ERR_GATEWAY_502_TIMEOUT during upstream call")]
     )[0]
-    m_dense = rt.store.append_messages(
-        sess.id, [UserMessage("昨天的 staging 服务部署与上线流程一切正常")]
-    )[0]
-    rt.store.append_messages(
-        sess.id, [UserMessage("alpha_core routes traffic through beta_bridge")]
-    )
-    m_comp = rt.store.append_messages(
-        sess.id, [UserMessage("beta_bridge triggers gamma_probe every minute")]
+    m_cjk = rt.store.append_messages(
+        sess.id, [UserMessage("昨天的 staging 服务部署与上线流程一切正常，邮箱配置在 mail.json")]
     )[0]
 
     hits_fts = rt.harness.recall_three_way("ERR_GATEWAY_502_TIMEOUT")
     assert any(h.message_id == m_fts.id and "fts5" in h.channels for h in hits_fts)
 
-    hits_dense = rt.harness.recall_three_way("service rollout")
-    assert any(h.message_id == m_dense.id and "dense" in h.channels for h in hits_dense)
-
-    hits_comp = rt.harness.recall_three_way("alpha_core", limit=10)
-    assert any(h.message_id == m_comp.id and "completion" in h.channels for h in hits_comp)
+    # Natural Chinese question splits off conversational glue and hits via FTS5 BM25
+    hits_cjk = rt.harness.recall_three_way("帮我查一下最近服务部署和邮箱配置")
+    assert any(h.message_id == m_cjk.id and "fts5" in h.channels for h in hits_cjk)
 
     ids = [h.message_id for h in hits_fts]
     assert len(ids) == len(set(ids))
-    top_hit = next(h for h in hits_fts if h.message_id == m_fts.id)
-    assert len(top_hit.channels) >= 2
 
 
 def test_m2b_word_boundary_matching_and_no_false_positive_similarity() -> None:
     # "important" / "report" must not match "port"; "author" must not match "auth"
     assert extract_candidate_facts("This is an important point we should report to the author.") == []
-    sim = cosine_similarity(embed_text("how do I import numpy"), embed_text("服务监听端口 8080"))
-    assert sim < 0.35
+    sim = score_fact_relevance(
+        extract_fact_terms("how do I import numpy"),
+        extract_fact_terms("服务监听端口 8080"),
+    )
+    assert sim == 0.0
 
 
 # --- M2-B: Auto Background Worker, Restart Resume, Workspace Isolation & Job Fault Isolation ---
@@ -362,24 +359,41 @@ def test_m2b_only_user_facts_distilled_and_secrets_redacted(tmp_path: Path) -> N
     assert "[REDACTED]" in md_text
 
 
-def test_m2b_backfill_pre_upgrade_messages_on_open(tmp_path: Path) -> None:
+def test_m2b_v3_to_v4_upgrade_drops_legacy_vector_and_graph_tables(tmp_path: Path) -> None:
     ws = tmp_path / "ws_legacy"
     ws.mkdir()
     db_path = tmp_path / "legacy.db"
     store1 = SQLiteSessionStore(db_path, workspace=ws)
     sess = store1.create_session(ws, title="legacy")
     rec = store1.append_messages(sess.id, [UserMessage("历史老会话的 staging 服务部署记录")])[0]
-    # Simulate pre-M2-B state by deleting embedding & graph rows directly
-    with sqlite3.connect(db_path) as conn:
-        conn.execute("DELETE FROM ledger_embeddings WHERE message_id = ?;", (rec.id,))
-        conn.execute("DELETE FROM memory_graph_edges WHERE message_id = ?;", (rec.id,))
-        conn.commit()
-    assert store1.search_dense("service rollout") == []
+    store1.close()
 
-    # Re-opening store triggers automatic backfill
+    # Simulate a legacy v3 DB containing ledger_embeddings & memory_graph_edges
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            "CREATE TABLE ledger_embeddings (message_id TEXT PRIMARY KEY, session_id TEXT, vector_json TEXT, updated_at TEXT);"
+        )
+        conn.execute(
+            "CREATE TABLE memory_graph_edges (src_term TEXT, dst_term TEXT, message_id TEXT, session_id TEXT, weight REAL, created_at TEXT);"
+        )
+        conn.execute("UPDATE schema_meta SET value = '3' WHERE key = 'schema_version';")
+        conn.commit()
+
+    # Re-opening store upgrades v3 -> v4, drops legacy tables, and keeps FTS5 recall intact
     store2 = SQLiteSessionStore(db_path, workspace=ws)
-    hits = store2.search_dense("service rollout")
-    assert any(h.message_id == rec.id for h in hits)
+    try:
+        assert store2.schema_version() == 4
+        with store2._connect() as conn:
+            tables = {
+                str(r[0])
+                for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table';").fetchall()
+            }
+        assert "ledger_embeddings" not in tables
+        assert "memory_graph_edges" not in tables
+        hits = store2.search_ledger_fts("帮我找一下上次服务部署记录")
+        assert any(h.message_id == rec.id for h in hits)
+    finally:
+        store2.close()
 
 
 def test_m2b_revocation_blocks_and_invalidates_derived_semantic_facts_and_vectors(tmp_path: Path) -> None:

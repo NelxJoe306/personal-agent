@@ -1,17 +1,12 @@
 from __future__ import annotations
 
 import sqlite3
-from collections.abc import Callable
 
 from .models import SCHEMA_VERSION, LedgerMessageRecord
 
 
-def init_sqlite_schema(
-    conn: sqlite3.Connection,
-    *,
-    index_semantic_fn: Callable[[sqlite3.Connection, str, str, str, str], None],
-) -> None:
-    """Create or migrate all SQLite tables, indexes, FTS5 trigram index, and semantic backfills."""
+def init_sqlite_schema(conn: sqlite3.Connection) -> None:
+    """Create or migrate all SQLite tables, indexes, and FTS5 trigram index."""
     conn.execute("BEGIN IMMEDIATE;")
     try:
         conn.execute(
@@ -232,33 +227,7 @@ def init_sqlite_schema(
             "CREATE INDEX IF NOT EXISTS idx_tool_audit_created ON tool_audit_log(created_at DESC);"
         )
 
-        # Dense embeddings, associative completion graph, semantic facts (topics/), jobs & receipts
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS ledger_embeddings (
-                message_id TEXT PRIMARY KEY REFERENCES ledger_messages(id) ON DELETE CASCADE,
-                session_id TEXT NOT NULL,
-                vector_json TEXT NOT NULL,
-                updated_at TEXT NOT NULL
-            );
-            """
-        )
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS memory_graph_edges (
-                src_term TEXT NOT NULL,
-                dst_term TEXT NOT NULL,
-                message_id TEXT NOT NULL REFERENCES ledger_messages(id) ON DELETE CASCADE,
-                session_id TEXT NOT NULL,
-                weight REAL NOT NULL DEFAULT 1.0,
-                created_at TEXT NOT NULL,
-                PRIMARY KEY (src_term, dst_term, message_id)
-            );
-            """
-        )
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_memory_graph_src ON memory_graph_edges(src_term);"
-        )
+        # Semantic facts (topics/), jobs & receipts
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS semantic_facts (
@@ -303,42 +272,11 @@ def init_sqlite_schema(
             """
         )
 
-        # Backfill dense embeddings & associative graph edges for historical messages
-        unindexed = conn.execute(
-            """
-            SELECT m.id, m.session_id, m.text_preview, m.payload_json, m.created_at
-            FROM ledger_messages m
-            LEFT JOIN ledger_embeddings e ON e.message_id = m.id
-            WHERE e.message_id IS NULL
-              AND m.text_preview NOT LIKE '[REDACTED:%';
-            """
-        ).fetchall()
-        for urow in unindexed:
-            full_text = LedgerMessageRecord(
-                id=str(urow["id"]),
-                session_id=str(urow["session_id"]),
-                seq=0,
-                role="",
-                text_preview=str(urow["text_preview"]),
-                payload_json=str(urow["payload_json"]),
-                created_at=str(urow["created_at"]),
-            ).full_text()
-            if full_text and not full_text.startswith("[REDACTED:"):
-                index_semantic_fn(
-                    conn,
-                    str(urow["id"]),
-                    str(urow["session_id"]),
-                    full_text,
-                    str(urow["created_at"]),
-                )
-            else:
-                conn.execute(
-                    """
-                    INSERT OR IGNORE INTO ledger_embeddings(message_id, session_id, vector_json, updated_at)
-                    VALUES (?, ?, '[]', ?);
-                    """,
-                    (str(urow["id"]), str(urow["session_id"]), str(urow["created_at"])),
-                )
+        # v4 migration: drop legacy hash pseudo-vector and co-occurrence graph index tables
+        # (all authoritative messages remain untouched in ledger_messages + ledger_fts).
+        if prev_version < 4:
+            conn.execute("DROP TABLE IF EXISTS ledger_embeddings;")
+            conn.execute("DROP TABLE IF EXISTS memory_graph_edges;")
 
         conn.execute(
             "INSERT OR REPLACE INTO schema_meta(key, value) VALUES ('schema_version', ?);",

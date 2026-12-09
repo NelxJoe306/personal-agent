@@ -1,32 +1,28 @@
 from __future__ import annotations
 
-import hashlib
-import math
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-EMBEDDING_DIM = 128
-
-# Compact bilingual concept map so paraphrased queries (e.g. "deploy" <-> "发布/部署", "verify" <-> "健康检查/验证")
-# share dense vector dimensions even in fully offline mode without an external embedding API.
-_CONCEPT_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("concept_deploy", ("deploy", "deployment", "release", "publish", "rollout", "部署", "发布", "上线")),
-    ("concept_verify", ("verify", "verification", "health", "healthcheck", "check", "validate", "验证", "健康检查", "校验", "检查")),
-    ("concept_error", ("error", "fail", "failed", "failure", "exception", "timeout", "502", "429", "报错", "错误", "失败", "异常", "超时")),
-    ("concept_port", ("port", "listen", "bind", "endpoint", "socket", "端口", "监听", "地址")),
-    ("concept_env", ("python", "uv", "venv", "pip", "pytest", "dependency", "dependencies", "依赖", "环境", "测试")),
-    ("concept_db", ("sqlite", "database", "ledger", "fts", "wal", "schema", "数据库", "账本", "索引")),
-    ("concept_auth", ("auth", "token", "key", "secret", "credential", "login", "认证", "密钥", "凭证", "权限")),
-    ("concept_config", ("config", "setting", "profile", "model", "gateway", "magpie", "配置", "模型", "网关")),
-    ("concept_file", ("file", "attach", "attachment", "blob", "revoke", "document", "文件", "附件", "撤销", "文档")),
+# Topic classification patterns used strictly for organizing topics/<topic>.md files
+# (NOT injected into retrieval synonym expansion).
+_TOPIC_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("deploy", ("deploy", "deployment", "release", "publish", "rollout", "部署", "发布", "上线")),
+    ("verify", ("verify", "verification", "health", "healthcheck", "check", "validate", "验证", "健康检查", "校验", "检查")),
+    ("error", ("error", "fail", "failed", "failure", "exception", "timeout", "502", "429", "报错", "错误", "失败", "异常", "超时")),
+    ("port", ("port", "listen", "bind", "endpoint", "socket", "端口", "监听", "地址")),
+    ("env", ("python", "uv", "venv", "pip", "pytest", "dependency", "dependencies", "依赖", "环境", "测试")),
+    ("db", ("sqlite", "database", "ledger", "fts", "wal", "schema", "数据库", "账本", "索引")),
+    ("auth", ("auth", "token", "key", "secret", "credential", "login", "认证", "密钥", "凭证", "权限")),
+    ("config", ("config", "setting", "profile", "model", "gateway", "magpie", "配置", "模型", "网关")),
+    ("file", ("file", "attach", "attachment", "blob", "revoke", "document", "文件", "附件", "撤销", "文档")),
 )
 
 
-def _compile_concept_patterns() -> tuple[tuple[str, re.Pattern[str]], ...]:
+def _compile_topic_patterns() -> tuple[tuple[str, re.Pattern[str]], ...]:
     compiled: list[tuple[str, re.Pattern[str]]] = []
-    for concept, aliases in _CONCEPT_GROUPS:
+    for topic, aliases in _TOPIC_GROUPS:
         parts: list[str] = []
         for alias in aliases:
             escaped = re.escape(alias)
@@ -34,13 +30,23 @@ def _compile_concept_patterns() -> tuple[tuple[str, re.Pattern[str]], ...]:
                 parts.append(rf"\b{escaped}\b")
             else:
                 parts.append(escaped)
-        compiled.append((concept, re.compile("|".join(parts), re.IGNORECASE)))
+        compiled.append((topic, re.compile("|".join(parts), re.IGNORECASE)))
     return tuple(compiled)
 
 
-_CONCEPT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = _compile_concept_patterns()
+_TOPIC_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = _compile_topic_patterns()
 
-_TOKEN_RE = re.compile(r"[A-Za-z0-9_.\-/]{2,}|[\u4e00-\u9fff]{2,}")
+_FACT_TERM_RE = re.compile(r"[A-Za-z0-9_.\-/]{2,}|[\u4e00-\u9fff]{2,}")
+_FACT_CJK_RE = re.compile(r"[\u4e00-\u9fff]+")
+_FACT_STOPWORDS = frozenset(
+    {
+        "the", "and", "for", "with", "that", "this", "from", "have", "has", "had",
+        "was", "were", "are", "not", "but", "you", "your", "can", "could", "would",
+        "should", "what", "which", "how", "why", "where", "when", "who", "does",
+        "did", "will", "about", "into", "out", "use", "using", "used", "please",
+        "note", "remember", "always",
+    }
+)
 _FACT_SIGNAL_RE = re.compile(
     r"(?:\b(?:port|uv|pytest|sqlite|wal|deploy|deployment|release|rollout|health|healthcheck|"
     r"error|config|endpoint|gateway|magpie|staging|prod)\b|\berr_[a-z0-9_]+\b|"
@@ -49,74 +55,41 @@ _FACT_SIGNAL_RE = re.compile(
 )
 
 
-def extract_salient_terms(text: str, *, max_terms: int = 24) -> list[str]:
-    """Extract normalized ASCII/identifier/CJK terms and concept tags for vectors & associative graph."""
+def extract_fact_terms(text: str) -> frozenset[str]:
+    """Extract normalized lexical tokens and CJK 2-grams for lightweight semantic-fact matching."""
     if not text:
-        return []
-    lowered = text.lower()
-    terms: list[str] = []
-    seen: set[str] = set()
-
-    def _add(term: str) -> None:
-        if term and term not in seen and len(terms) < max_terms:
-            seen.add(term)
-            terms.append(term)
-
-    for concept, pattern in _CONCEPT_PATTERNS:
-        if pattern.search(text):
-            _add(concept)
-
-    for raw in _TOKEN_RE.findall(text):
+        return frozenset()
+    terms: set[str] = set()
+    for raw in _FACT_TERM_RE.findall(text):
         clean = raw.strip("._-/").lower()
-        if len(clean) < 2:
+        if len(clean) < 2 or clean in _FACT_STOPWORDS:
             continue
-        if re.fullmatch(r"[\u4e00-\u9fff]+", clean) and len(clean) > 4:
-            # Emit 2-char overlapping CJK bigrams so Chinese phrases share graph/vector features
-            for i in range(0, min(len(clean) - 1, 12)):
-                _add(clean[i : i + 2])
+        if _FACT_CJK_RE.fullmatch(clean):
+            if len(clean) == 2:
+                terms.add(clean)
+            else:
+                for i in range(0, min(len(clean) - 1, 24)):
+                    terms.add(clean[i : i + 2])
         else:
-            _add(clean)
-    return terms
+            terms.add(clean)
+    return frozenset(terms)
 
 
-def embed_text(text: str, *, dim: int = EMBEDDING_DIM) -> list[float]:
-    """Deterministic L2-normalized local dense vector using concept tags + word/char n-grams."""
-    vec = [0.0] * dim
-    terms = extract_salient_terms(text, max_terms=48)
-    if not terms:
-        return vec
-    for term in terms:
-        weight = 2.0 if term.startswith("concept_") else 1.0
-        digest = hashlib.blake2b(term.encode("utf-8"), digest_size=8).digest()
-        bucket = int.from_bytes(digest[:4], "little") % dim
-        sign = 1.0 if (digest[4] & 1) == 0 else -1.0
-        vec[bucket] += sign * weight
-        # Character 3-grams for fuzzy identifier/morphological similarity
-        if not term.startswith("concept_") and len(term) >= 4:
-            for i in range(min(len(term) - 2, 10)):
-                gram = term[i : i + 3]
-                gd = hashlib.blake2b(gram.encode("utf-8"), digest_size=8).digest()
-                gb = int.from_bytes(gd[:4], "little") % dim
-                gs = 1.0 if (gd[4] & 1) == 0 else -1.0
-                vec[gb] += gs * 0.35
-
-    norm = math.sqrt(sum(v * v for v in vec))
-    if norm <= 1e-12:
-        return vec
-    return [round(v / norm, 5) for v in vec]
-
-
-def cosine_similarity(a: Sequence[float], b: Sequence[float]) -> float:
-    if not a or not b or len(a) != len(b):
+def score_fact_relevance(query_terms: frozenset[str], fact_terms: frozenset[str]) -> float:
+    """Compute query-coverage lexical overlap score in [0.0, 1.0] without hash vectors."""
+    if not query_terms or not fact_terms:
         return 0.0
-    return float(sum(x * y for x, y in zip(a, b, strict=True)))
+    shared = len(query_terms & fact_terms)
+    if shared == 0:
+        return 0.0
+    return shared / len(query_terms)
 
 
 def infer_topic(text: str) -> str:
     """Classify a candidate semantic fact into a stable topic slug for topics/<topic>.md."""
-    for concept, pattern in _CONCEPT_PATTERNS:
+    for topic, pattern in _TOPIC_PATTERNS:
         if pattern.search(text):
-            return concept.removeprefix("concept_")
+            return topic
     return "general"
 
 
