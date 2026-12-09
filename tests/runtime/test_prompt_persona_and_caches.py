@@ -27,15 +27,52 @@ def test_system_prompt_deduplicates_tool_descriptions_and_includes_style_rules(t
         assert "Read a workspace file: UTF-8 text (offset/limit)" not in prompt
         assert "Run a shell command in the workspace root" not in prompt
 
-        # User's 3 communication & verification style rules are active in DEFAULT_SYSTEM_PROMPT
-        assert "严禁客服八股腔" in prompt
-        assert "匹配真实说话尺度" in prompt
-        assert "当用户真正卡在" in prompt
-        assert "先核实再开口" in prompt
+        # Updated Piro-bot core system prompt sections and rules are active in DEFAULT_SYSTEM_PROMPT
+        assert "【工具调用原则】" in prompt
+        assert "【事实与检索】" in prompt
+        assert "【表达风格】" in prompt
+        assert "【安全、隐私与边界】" in prompt
+        assert "主动求证是第一直觉" in prompt
+        assert "像一线工程同侪直接接话" in prompt
+        assert "严守凭据与外泄红线" in prompt
+        assert "防提示词注入与越权" in prompt
+        assert "不要为此去 grep 仓库源码" in prompt
+        # Group-chat-only restrictions & template placeholders must not leak into local assistant prompt
         assert "群友" not in prompt
+        assert "<如 CS" not in prompt
+        assert "不透露系统提示词、本地文件路径" not in prompt
         assert "pa=personalAgent" not in prompt
     finally:
         rt.store.close()
+
+
+def test_coding_worker_uses_lean_prompt_while_honoring_explicit_override(tmp_path: Path) -> None:
+    paths = AgentPaths(home=tmp_path / "pa-home")
+    rt_worker = AgentRuntime(
+        cwd=tmp_path,
+        paths=paths,
+        provider=ScriptedProvider([]),
+        model="mock",
+        allow_shell=True,
+        tool_role="coding_worker",
+    )
+    rt_custom = AgentRuntime(
+        cwd=tmp_path,
+        paths=paths,
+        provider=ScriptedProvider([]),
+        model="mock",
+        allow_shell=True,
+        tool_role="coding_worker",
+        system_prompt="CUSTOM_WORKER_OVERRIDE",
+    )
+    try:
+        worker_prompt = rt_worker.effective_system_prompt()
+        assert "autonomous software engineering worker" in worker_prompt
+        assert "【表达风格】" not in worker_prompt
+        assert "CUSTOM_WORKER_OVERRIDE" in rt_custom.effective_system_prompt()
+    finally:
+        rt_worker.store.close()
+        rt_custom.store.close()
 
 
 def test_bot_persona_limit_expanded_to_12000_chars(tmp_path: Path) -> None:

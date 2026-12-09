@@ -41,7 +41,7 @@ def test_system_prompt_includes_os_subagent_ui_channel_and_role_isolation(tmp_pa
     assert "Subagent UI & Observability" in prompt
     assert "run_subagents" in prompt
     assert "dispatch_coding_task" in prompt
-    assert "without grepping repository source code" in prompt
+    assert "不要为此去 grep 仓库源码" in prompt
     assert "do NOT load generic writing/style skills" in prompt
 
     interactive_tool_names = {name for name, _ in rt_interactive.list_tools()}
