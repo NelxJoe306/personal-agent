@@ -291,6 +291,48 @@ export interface WorkerActivityItem {
   summary?: string;
 }
 
+export interface BackgroundTaskSummary {
+  task_id: string;
+  title: string;
+  goal?: string;
+  scope_paths?: string[];
+  status: string;
+  attempts: string;
+  created_at?: string;
+  updated_at: string;
+  latest_run?: {
+    run_id: string;
+    attempt: number;
+    status: string;
+    branch?: string;
+    artifacts_hash?: string;
+    error?: string;
+  };
+  verdict?: {
+    passed: boolean;
+    failed_checks: string[];
+    summary: string;
+    artifacts_hash?: string;
+  };
+  receipt?: {
+    kind: string;
+    ref: string;
+    artifacts_hash?: string;
+    delivered_at?: string;
+  };
+  rework_feedback?: {
+    attempt: number;
+    failed_checks: string[];
+    summary: string;
+  };
+}
+
+export interface BackgroundTasksResponse {
+  tasks: BackgroundTaskSummary[];
+  active_count: number;
+  needs_human_count: number;
+}
+
 export interface ChatTurn {
   id: string;
   userText: string;

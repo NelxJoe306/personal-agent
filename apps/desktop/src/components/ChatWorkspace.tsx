@@ -7,6 +7,7 @@ import {
   Copy,
   Pencil,
   Quote,
+  RotateCcw,
   Settings2,
   Upload,
   X,
@@ -20,12 +21,14 @@ import {
   deleteBot,
   fetchHome,
   fetchStatus,
+  listBackgroundTasks,
   listBots,
   listFiles,
   listModels,
   markInboxRead,
   resetBot,
   resolveApproval,
+  resumeBackgroundTask,
   revokeFile,
   selectModel,
   sendChatMessage,
@@ -48,6 +51,7 @@ import { applyWorkerEvent, formatWorkerLiveStatus } from "@/lib/workerEvents";
 import type {
   ApprovalPayload,
   AttachedFile,
+  BackgroundTaskSummary,
   BotProfile,
   ChatTurn,
   ConnectionInfo,
@@ -58,14 +62,16 @@ import type {
   TurnTelemetry,
   UserAttachmentRef,
   UserProfile,
+  WorkerActivityItem,
 } from "@/lib/types";
 import { BotAvatar } from "./BotAvatar";
 import { BotEditorModal } from "./BotEditorModal";
-import { BotSidebar } from "./BotSidebar";
+import { type ActiveSidebarView, BotSidebar } from "./BotSidebar";
 import { ChatComposer } from "./ChatComposer";
 import { HomeDashboard } from "./HomeDashboard";
 import { MessageTurn } from "./MessageTurn";
 import { SettingsModal } from "./SettingsModal";
+import { TasksPanel } from "./TasksPanel";
 
 const STORAGE_KEY = "pa_desktop_connection_v1";
 const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
@@ -80,22 +86,24 @@ export function ChatWorkspace() {
   const [models, setModels] = useState<ModelsResponse | null>(null);
   const [attachedFiles, setAttachedFiles] = useState<AttachedFile[]>([]);
 
-  // Multi-Bot & Home state (null activeBotId = Home Dashboard!)
+  // Single-Bot Route-2 navigation state ("home" | "chat" | "tasks")
   const [bots, setBots] = useState<BotProfile[]>([]);
   const [userProfile, setUserProfile] = useState<UserProfile>({
     name: "你",
     avatar_artifact_id: "",
     avatar_color: "#2b5278",
   });
+  const [activeView, setActiveView] = useState<ActiveSidebarView>("home");
   const [activeBotId, setActiveBotId] = useState<string | null>(null);
   const [unreadByBot, setUnreadByBot] = useState<Record<string, number>>({});
   const [homeData, setHomeData] = useState<HomeDashboardData | null>(null);
   const [homeLoading, setHomeLoading] = useState(false);
+  const [bgTasks, setBgTasks] = useState<BackgroundTaskSummary[]>([]);
+  const [bgTasksLoading, setBgTasksLoading] = useState(false);
+  const [bgTasksBadgeCount, setBgTasksBadgeCount] = useState(0);
 
   // Sidebar & Modals
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
-  const [botSearchOpen, setBotSearchOpen] = useState(false);
-  const [botSearchQuery, setBotSearchQuery] = useState("");
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<"models" | "mcp" | "profile">("models");
   const [botEditorOpen, setBotEditorOpen] = useState(false);
@@ -149,6 +157,18 @@ export function ChatWorkspace() {
     () => (activeBotId ? pendingAttachmentsByBot[activeBotId] || [] : []),
     [activeBotId, pendingAttachmentsByBot]
   );
+  // Aggregate live/recent Workers across turns for the Tasks & Workers panel
+  const sessionWorkers = useMemo(() => {
+    const map = new Map<string, WorkerActivityItem>();
+    for (const botTurns of Object.values(turnsByBot)) {
+      for (const turn of botTurns) {
+        for (const w of turn.workers || []) {
+          map.set(w.key, w);
+        }
+      }
+    }
+    return Array.from(map.values());
+  }, [turnsByBot]);
   // Drafts are kept purely client-side until send, so attachedFiles strictly reflects already-sent session files
   const sessionFiles = attachedFiles;
 
@@ -263,15 +283,33 @@ export function ChatWorkspace() {
     };
   }, []);
 
+  const refreshTasks = useCallback(async (activeConn: ConnectionInfo) => {
+    setBgTasksLoading(true);
+    try {
+      const res = await listBackgroundTasks(activeConn);
+      setBgTasks(res.tasks);
+      setBgTasksBadgeCount(res.active_count + res.needs_human_count);
+    } catch {
+      // Ignore transient task fetch errors
+    } finally {
+      setBgTasksLoading(false);
+    }
+  }, []);
+
   const refreshCore = useCallback(async (activeConn: ConnectionInfo) => {
     setHomeLoading(true);
     try {
-      const [st, botsRes, mdls, files, home] = await Promise.all([
+      const [st, botsRes, mdls, files, home, tasksRes] = await Promise.all([
         fetchStatus(activeConn),
         listBots(activeConn),
         listModels(activeConn),
         listFiles(activeConn),
         fetchHome(activeConn),
+        listBackgroundTasks(activeConn).catch(() => ({
+          tasks: [] as BackgroundTaskSummary[],
+          active_count: 0,
+          needs_human_count: 0,
+        })),
       ]);
       setStatus(st);
       setBots(botsRes.bots);
@@ -293,6 +331,8 @@ export function ChatWorkspace() {
       setModels(mdls);
       setAttachedFiles(files.files);
       setHomeData(home);
+      setBgTasks(tasksRes.tasks);
+      setBgTasksBadgeCount(tasksRes.active_count + tasksRes.needs_human_count);
     } finally {
       setHomeLoading(false);
     }
@@ -309,6 +349,7 @@ export function ChatWorkspace() {
         const res = await activateBot(conn, botId);
         if (selectSeqRef.current !== reqSeq) return;
         setActiveBotId(botId);
+        setActiveView("chat");
         setUnreadByBot((prev) => {
           if (!prev[botId]) return prev;
           const next = { ...prev };
@@ -645,11 +686,7 @@ export function ChatWorkspace() {
   // Keyboard shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
-        e.preventDefault();
-        setSidebarCollapsed(false);
-        setBotSearchOpen(true);
-      } else if (e.key === "Escape") {
+      if (e.key === "Escape") {
         setSelectionPopup(null);
         setAttachOpen(false);
       }
@@ -1175,7 +1212,14 @@ export function ChatWorkspace() {
     });
     if (activeBotId === botId) {
       setActiveBotId(null);
+      setActiveView("home");
     }
+  };
+
+  const handleResumeTask = async (taskId: string, guidance: string, extraAttempts = 1) => {
+    if (!conn) return;
+    await resumeBackgroundTask(conn, taskId, guidance, extraAttempts);
+    await refreshTasks(conn);
   };
 
   const handleUpdateUserProfile = async (updates: Partial<UserProfile>) => {
@@ -1272,21 +1316,12 @@ export function ChatWorkspace() {
     );
   }
 
-  const pinnedBot = bots.find((b) => b.pinned) || null;
-  const otherBots = bots.filter((b) => b.id !== pinnedBot?.id);
-  const queryLow = botSearchQuery.trim().toLowerCase();
-  const filteredOtherBots = queryLow
-    ? otherBots.filter(
-        (b) =>
-          b.name.toLowerCase().includes(queryLow) ||
-          (b.tagline || "").toLowerCase().includes(queryLow)
-      )
-    : otherBots;
-  const showPinnedHero =
-    pinnedBot &&
-    (!queryLow ||
-      pinnedBot.name.toLowerCase().includes(queryLow) ||
-      (pinnedBot.tagline || "").toLowerCase().includes(queryLow));
+  const chiefBot = bots.find((b) => b.pinned) || bots[0] || null;
+  const legacyBots = bots.filter((b) => b.id !== chiefBot?.id);
+  const runningSessionWorkers = sessionWorkers.filter(
+    (w) => w.status === "running" || w.status === "rework"
+  ).length;
+  const totalTasksBadgeCount = bgTasksBadgeCount + runningSessionWorkers;
 
   const activeModelShort = status?.resolved_model || status?.model || "未配置模型";
   const modeBadge = status?.permission_mode || "default";
@@ -1295,7 +1330,7 @@ export function ChatWorkspace() {
     <div
       className="relative flex h-screen w-screen overflow-hidden bg-[#0e1621] text-[#f1f5f9]"
       onDragOver={(e) => {
-        if (activeBot && e.dataTransfer?.types?.includes("Files")) {
+        if (activeView === "chat" && activeBot && e.dataTransfer?.types?.includes("Files")) {
           e.preventDefault();
           if (!dragActive) setDragActive(true);
         }
@@ -1308,7 +1343,7 @@ export function ChatWorkspace() {
       onDrop={handleDrop}
     >
       {/* Drag & Drop File Upload Overlay */}
-      {dragActive && activeBot && (
+      {dragActive && activeView === "chat" && activeBot && (
         <div className="pointer-events-none fixed inset-0 z-50 flex items-center justify-center bg-[#0e1621]/85 backdrop-blur-sm">
           <div className="flex flex-col items-center rounded-3xl border-2 border-dashed border-[#5288c1] bg-[#17212b]/95 px-12 py-10 text-center shadow-2xl">
             <Upload className="mb-3 h-10 w-10 text-[#6ab2f2]" />
@@ -1322,36 +1357,33 @@ export function ChatWorkspace() {
         </div>
       )}
 
-      {/* Left Collapsible Bot Roster Sidebar */}
+      {/* Left Collapsible Streamlined Route-2 Sidebar */}
       <BotSidebar
         conn={conn}
         sidebarCollapsed={sidebarCollapsed}
         onToggleCollapse={() => setSidebarCollapsed((v) => !v)}
-        botSearchOpen={botSearchOpen}
-        onToggleSearch={() => setBotSearchOpen((v) => !v)}
-        botSearchQuery={botSearchQuery}
-        onSearchQueryChange={setBotSearchQuery}
+        activeView={activeView}
         activeBotId={activeBotId}
-        pinnedBot={pinnedBot}
-        showPinnedHero={Boolean(showPinnedHero)}
-        filteredOtherBots={filteredOtherBots}
+        chiefBot={chiefBot}
+        legacyBots={legacyBots}
         busyByBot={busyByBot}
         unreadByBot={unreadByBot}
         liveStatusByBot={liveStatusByBot}
+        activeTasksBadgeCount={totalTasksBadgeCount}
         userProfile={userProfile}
         onSelectHome={() => {
-          setActiveBotId(null);
+          setActiveView("home");
           if (conn) {
             fetchHome(conn)
               .then((h) => setHomeData(h))
               .catch(() => {});
           }
         }}
-        onSelectBot={(botId) => void handleSelectBot(botId)}
-        onCreateBot={() => {
-          setEditingBot(null);
-          setBotEditorOpen(true);
+        onSelectTasks={() => {
+          setActiveView("tasks");
+          if (conn) void refreshTasks(conn);
         }}
+        onSelectBot={(botId) => void handleSelectBot(botId)}
         onEditBot={(bot) => {
           setEditingBot(bot);
           setBotEditorOpen(true);
@@ -1362,9 +1394,18 @@ export function ChatWorkspace() {
         }}
       />
 
-      {/* Right Main Area: Home Dashboard OR Selected Bot IM Chat */}
+      {/* Right Main Area: Home Dashboard OR Tasks/Workers Panel OR Piro-bot Chat */}
       <div className="relative flex min-h-0 min-w-0 flex-1 flex-col bg-[#0e1621]">
-        {!activeBot ? (
+        {activeView === "tasks" ? (
+          <TasksPanel
+            tasks={bgTasks}
+            loading={bgTasksLoading}
+            sessionWorkers={sessionWorkers}
+            onRefresh={() => (conn ? refreshTasks(conn) : Promise.resolve())}
+            onResumeTask={handleResumeTask}
+            onOpenChiefChat={handleOpenPushBot}
+          />
+        ) : activeView === "home" || !activeBot ? (
           <HomeDashboard
             data={homeData}
             loading={homeLoading}
@@ -1425,12 +1466,32 @@ export function ChatWorkspace() {
               <div className="flex items-center gap-1">
                 <button
                   type="button"
+                  disabled={activeBotBusy}
+                  onClick={() => {
+                    if (
+                      typeof window !== "undefined" &&
+                      !window.confirm(
+                        `确定要重置「${activeBot.name}」的当前对话上下文吗？\n\n重置后会开启干净的新会话；旧聊天记录仍会保留在长期记忆与历史账本中。`
+                      )
+                    ) {
+                      return;
+                    }
+                    void handleResetBot(activeBot.id);
+                  }}
+                  className="inline-flex items-center gap-1 rounded-lg px-2 py-1.5 text-xs text-[#8ea1b5] transition hover:bg-white/[0.06] hover:text-white disabled:opacity-40"
+                  title="开启新对话（清空当前上下文窗口，保留长期记忆）"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" />
+                  <span className="hidden sm:inline">新对话</span>
+                </button>
+                <button
+                  type="button"
                   onClick={() => {
                     setEditingBot(activeBot);
                     setBotEditorOpen(true);
                   }}
                   className="rounded-lg p-2 text-[#8ea1b5] transition hover:bg-white/[0.06] hover:text-white"
-                  title="编辑此 Bot 的名字、头像与人设"
+                  title="编辑此助手的名字、头像与人设"
                 >
                   <Pencil className="h-4 w-4" />
                 </button>
@@ -1441,7 +1502,7 @@ export function ChatWorkspace() {
                     setSettingsOpen(true);
                   }}
                   className="rounded-lg p-2 text-[#8ea1b5] transition hover:bg-white/[0.06] hover:text-white"
-                  title="模型与权限设置"
+                  title="模型、MCP 与权限设置"
                 >
                   <Settings2 className="h-4 w-4" />
                 </button>

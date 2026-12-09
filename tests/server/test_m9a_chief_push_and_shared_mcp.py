@@ -355,7 +355,8 @@ def test_bot_store_quarantines_corrupt_json_instead_of_overwriting(
 
     bot_store = BotStore(agent_paths.bots_config_path, store, cwd=tmp_path)
     _user, bots = bot_store.load()
-    assert len(bots) == 3
+    assert len(bots) == 1
+    assert bots[0].id == "bot_chief"
 
     quarantined = list(agent_paths.bots_config_path.parent.glob("bots.json.corrupt-*"))
     assert len(quarantined) == 1
