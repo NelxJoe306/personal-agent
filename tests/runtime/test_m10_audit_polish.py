@@ -174,77 +174,69 @@ def test_commands_escape_dynamic_rich_markup() -> None:
             assert rendered is not None
 
 
-def test_zero_vector_sentinel_prevents_repeated_startup_backfill(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_v4_schema_has_no_legacy_vector_or_graph_tables(tmp_path: Path) -> None:
     db_path = tmp_path / "memory.db"
     store = SQLiteSessionStore(db_path, workspace=tmp_path)
-    sess = store.create_session(provider="p", model="m", cwd=tmp_path, title="t")
-    # Message with only punctuation produces a zero embedding vector
-    rec_zero, rec_real = store.append_messages(
-        sess.id,
-        [
-            UserMessage("!!! ??? ..."),
-            UserMessage("Deploy kubernetes ingress controller with TLS certificate"),
-        ],
-    )
+    try:
+        sess = store.create_session(provider="p", model="m", cwd=tmp_path, title="t")
+        rec_zero, rec_real = store.append_messages(
+            sess.id,
+            [
+                UserMessage("!!! ??? ..."),
+                UserMessage("Deploy kubernetes ingress controller with TLS certificate"),
+            ],
+        )
 
-    with store._connect() as conn:
-        row = conn.execute(
-            "SELECT vector_json FROM ledger_embeddings WHERE message_id = ?;",
-            (rec_zero.id,),
-        ).fetchone()
-        assert row is not None
-        assert row["vector_json"] == "[]"
+        with store._connect() as conn:
+            tables = {
+                str(r[0])
+                for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table';").fetchall()
+            }
+        assert "ledger_embeddings" not in tables
+        assert "memory_graph_edges" not in tables
 
-    # Re-opening the store must NOT call _index_semantic_structures again for either message
-    reindexed: list[str] = []
-    orig_index = SQLiteSessionStore._index_semantic_structures
-
-    @staticmethod
-    def _spy_index(conn: Any, mid: str, sid: str, full_text: str, now: str) -> None:
-        reindexed.append(mid)
-        orig_index(conn, mid, sid, full_text, now)
-
-    monkeypatch.setattr(SQLiteSessionStore, "_index_semantic_structures", _spy_index)
-    store2 = SQLiteSessionStore(db_path, workspace=tmp_path)
-    assert reindexed == []
-
-    # search_dense must skip sentinel "[]" rows and still return the real match + populate cache
-    hits = store2.search_dense("kubernetes ingress TLS", limit=5, min_score=0.1)
-    assert any(h.message_id == rec_real.id for h in hits)
-    assert all(h.message_id != rec_zero.id for h in hits)
-    assert getattr(store2, "_dense_vec_cache", None)
+        hits = store.search_ledger_fts("kubernetes ingress TLS", limit=5)
+        assert any(h.message_id == rec_real.id for h in hits)
+        assert all(h.message_id != rec_zero.id for h in hits)
+    finally:
+        store.close()
 
 
-def test_context_engine_caches_semantic_fact_embeddings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_context_engine_caches_semantic_fact_terms(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     store = SQLiteSessionStore(tmp_path / "ctx.db", workspace=tmp_path)
-    blobs = LocalBlobStore(tmp_path / "blobs")
-    engine = ContextHarness(store=store, blobs=blobs, memory_md_path=tmp_path / "MEMORY.md")
-    sess = store.create_session(provider="p", model="m", cwd=tmp_path, title="t")
-    msg = store.append_messages(sess.id, [UserMessage("Always use uv and pytest for verification")])[0]
-    job = store.enqueue_memory_job(sess.id, [msg.id])
-    store.commit_memory_job_facts(
-        job_id=job.id,
-        session_id=sess.id,
-        processed_msg_ids=[msg.id],
-        facts=[("workflow", "Always use uv and pytest for verification", msg.id, ())],
-    )
+    try:
+        blobs = LocalBlobStore(tmp_path / "blobs")
+        engine = ContextHarness(store=store, blobs=blobs, memory_md_path=tmp_path / "MEMORY.md")
+        sess = store.create_session(provider="p", model="m", cwd=tmp_path, title="t")
+        msg = store.append_messages(sess.id, [UserMessage("Always use uv and pytest for verification")])[0]
+        job = store.enqueue_memory_job(sess.id, [msg.id])
+        store.commit_memory_job_facts(
+            job_id=job.id,
+            session_id=sess.id,
+            processed_msg_ids=[msg.id],
+            facts=[("workflow", "Always use uv and pytest for verification", msg.id, ())],
+        )
 
-    import personal_agent.harness.context as ctx_mod
+        import personal_agent.harness.context as ctx_mod
 
-    calls: list[str] = []
-    real_embed = ctx_mod.embed_text
+        calls: list[str] = []
+        real_extract = ctx_mod.extract_fact_terms
 
-    def _spy_embed(text: str) -> list[float]:
-        calls.append(text)
-        return real_embed(text)
+        def _spy_extract(text: str) -> frozenset[str]:
+            calls.append(text)
+            return real_extract(text)
 
-    monkeypatch.setattr(ctx_mod, "embed_text", _spy_embed)
-    engine._select_relevant_semantic_facts("how should we run pytest")
-    first_count = calls.count("Always use uv and pytest for verification")
-    assert first_count == 1
-    engine._select_relevant_semantic_facts("run pytest verification again")
-    second_count = calls.count("Always use uv and pytest for verification")
-    assert second_count == 1
+        monkeypatch.setattr(ctx_mod, "extract_fact_terms", _spy_extract)
+        matched1 = engine._select_relevant_semantic_facts("how should we run pytest")
+        assert len(matched1) == 1
+        first_count = calls.count("Always use uv and pytest for verification")
+        assert first_count == 1
+        matched2 = engine._select_relevant_semantic_facts("run pytest verification again")
+        assert len(matched2) == 1
+        second_count = calls.count("Always use uv and pytest for verification")
+        assert second_count == 1
+    finally:
+        store.close()
 
 
 def test_worker_cleans_up_worktree_on_external_cancellation(

@@ -3,6 +3,8 @@ from __future__ import annotations
 import contextlib
 import json
 import sqlite3
+import threading
+import weakref
 from collections.abc import Iterator, Sequence
 from dataclasses import asdict
 from pathlib import Path
@@ -33,6 +35,7 @@ from .models import (
     TaskCheckpointRecord,
     ToolAuditRecord,
     _compact_images_for_ledger,
+    _extract_fts_and_short_terms,
     _extract_full_text,
     _extract_preview,
     _extract_query_terms,
@@ -40,6 +43,19 @@ from .models import (
     _utc_now,
 )
 from .schema import init_sqlite_schema
+
+
+def _close_tracked_connections(
+    conns: set[sqlite3.Connection], lock: threading.Lock
+) -> None:
+    with lock:
+        snapshot = list(conns)
+        conns.clear()
+    for conn in snapshot:
+        try:
+            conn.close()
+        except Exception:
+            pass
 
 __all__ = [
     "REVOKED_FILE_NOTICE",
@@ -66,6 +82,12 @@ class SQLiteSessionStore(_FileAndAuditMixin, _SemanticMemoryMixin):
         self.db_path = db_path
         self.workspace = str(workspace.resolve()) if workspace is not None else None
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._conn_local = threading.local()
+        self._conn_lock = threading.Lock()
+        self._open_conns: set[sqlite3.Connection] = set()
+        self._finalizer = weakref.finalize(
+            self, _close_tracked_connections, self._open_conns, self._conn_lock
+        )
         self._init_schema()
 
     def _workspace_filter(self, session_column: str = "session_id") -> tuple[str, tuple[str, ...]]:
@@ -73,21 +95,62 @@ class SQLiteSessionStore(_FileAndAuditMixin, _SemanticMemoryMixin):
             return "", ()
         return f" AND {session_column} IN (SELECT id FROM sessions WHERE cwd = ?)", (self.workspace,)
 
+    def _get_thread_connection(self) -> sqlite3.Connection:
+        conn: sqlite3.Connection | None = getattr(self._conn_local, "conn", None)
+        if conn is not None:
+            with self._conn_lock:
+                still_tracked = conn in self._open_conns
+            if still_tracked:
+                return conn
+            self._conn_local.conn = None
+        # Each connection is strictly bound to one thread via threading.local during use;
+        # check_same_thread=False allows close() on shutdown to cleanly release worker-thread connections.
+        conn = sqlite3.connect(
+            str(self.db_path),
+            timeout=15.0,
+            isolation_level=None,
+            check_same_thread=False,
+        )
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout=15000;")
+        conn.execute("PRAGMA foreign_keys=ON;")
+        with self._conn_lock:
+            self._open_conns.add(conn)
+        self._conn_local.conn = conn
+        return conn
+
+    def _discard_thread_connection(self, conn: sqlite3.Connection) -> None:
+        if getattr(self._conn_local, "conn", None) is conn:
+            self._conn_local.conn = None
+        with self._conn_lock:
+            self._open_conns.discard(conn)
+        try:
+            conn.close()
+        except Exception:
+            pass
+
     @contextlib.contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
-        conn = sqlite3.connect(str(self.db_path), timeout=15.0, isolation_level=None)
-        conn.row_factory = sqlite3.Row
+        conn = self._get_thread_connection()
         try:
-            conn.execute("PRAGMA busy_timeout=15000;")
-            conn.execute("PRAGMA foreign_keys=ON;")
             yield conn
-        finally:
-            conn.close()
+        except Exception:
+            try:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK;")
+            except sqlite3.Error:
+                self._discard_thread_connection(conn)
+            raise
+
+    def close(self) -> None:
+        """Close all cached per-thread SQLite WAL connections owned by this store."""
+        self._conn_local.conn = None
+        _close_tracked_connections(self._open_conns, self._conn_lock)
 
     def _init_schema(self) -> None:
         with self._connect() as conn:
             conn.execute("PRAGMA journal_mode=WAL;")
-            init_sqlite_schema(conn, index_semantic_fn=self._index_semantic_structures)
+            init_sqlite_schema(conn)
 
     def schema_version(self) -> int:
         with self._connect() as conn:
@@ -330,7 +393,6 @@ class SQLiteSessionStore(_FileAndAuditMixin, _SemanticMemoryMixin):
                             "INSERT INTO ledger_fts(message_id, session_id, role, body) VALUES (?, ?, ?, ?);",
                             (mid, session_id, role, full_text),
                         )
-                        self._index_semantic_structures(conn, mid, session_id, full_text, now)
                     inserted.append(
                         LedgerMessageRecord(
                             id=mid,
@@ -494,8 +556,8 @@ class SQLiteSessionStore(_FileAndAuditMixin, _SemanticMemoryMixin):
         exclude_message_ids: set[str] | frozenset[str] = frozenset(),
         limit: int = 10,
     ) -> list[FtsHit]:
-        terms = _extract_query_terms(query)
-        if not terms:
+        fts_terms, short_terms = _extract_fts_and_short_terms(query)
+        if not fts_terms and not short_terms:
             return []
         excluded = sorted({mid.strip() for mid in exclude_message_ids if mid and mid.strip()})
         excl_sql = ""
@@ -511,29 +573,10 @@ class SQLiteSessionStore(_FileAndAuditMixin, _SemanticMemoryMixin):
         sess_sql += workspace_sql
         sess_params.extend(workspace_params)
 
-        match_expr = _fts_trigram_expr(terms)
-        _SHORT_STOPWORDS = frozenset(
-            {"a", "an", "as", "at", "be", "by", "do", "he", "if", "in", "is", "it", "me", "my", "no", "of", "on", "or", "so", "to", "up", "us", "we"}
-        )
-        short_terms = [
-            t for t in terms if len(t) < 3 and (not match_expr or t.lower() not in _SHORT_STOPWORDS)
-        ]
+        match_expr = _fts_trigram_expr(fts_terms)
         rows: list[sqlite3.Row] = []
         with self._connect() as conn:
-            if match_expr and not short_terms:
-                sql = (
-                    "SELECT f.message_id, f.session_id, m.seq, m.role, m.text_preview, "
-                    "       m.created_at, bm25(ledger_fts) AS rank "
-                    "FROM ledger_fts f "
-                    "JOIN ledger_messages m ON m.id = f.message_id "
-                    f"WHERE ledger_fts MATCH ?{sess_sql}{excl_sql} "
-                    "ORDER BY rank ASC, m.created_at DESC "
-                    "LIMIT ?;"
-                )
-                params = [match_expr, *sess_params, *excl_params, limit]
-                rows = conn.execute(sql, tuple(params)).fetchall()
-            elif match_expr and short_terms:
-                # Mixed query: combine FTS5 trigram hits (long terms) with parameterized LIKE hits (short terms)
+            if match_expr:
                 sql_fts = (
                     "SELECT f.message_id, f.session_id, m.seq, m.role, m.text_preview, "
                     "       m.created_at, bm25(ledger_fts) AS rank "
@@ -543,7 +586,11 @@ class SQLiteSessionStore(_FileAndAuditMixin, _SemanticMemoryMixin):
                     "ORDER BY rank ASC, m.created_at DESC "
                     "LIMIT ?;"
                 )
-                fts_rows = conn.execute(sql_fts, tuple([match_expr, *sess_params, *excl_params, limit])).fetchall()
+                rows = list(conn.execute(sql_fts, tuple([match_expr, *sess_params, *excl_params, limit])).fetchall())
+            if short_terms and len(rows) < limit:
+                # Top up with parameterized LIKE for 1-2 char tokens (e.g. "uv", "端口", "邮件")
+                # which cannot be indexed by FTS5 trigram directly.
+                remaining = limit - len(rows)
                 like_clauses = " OR ".join("LOWER(f.body) LIKE ? ESCAPE '\\'" for _ in short_terms)
                 like_params = [
                     "%"
@@ -551,37 +598,21 @@ class SQLiteSessionStore(_FileAndAuditMixin, _SemanticMemoryMixin):
                     + "%"
                     for t in short_terms
                 ]
+                like_rank = -0.5 if match_expr else -1.0
                 sql_like = (
                     "SELECT f.message_id, f.session_id, m.seq, m.role, m.text_preview, "
-                    "       m.created_at, -0.5 AS rank "
+                    f"       m.created_at, {like_rank} AS rank "
                     "FROM ledger_fts f "
                     "JOIN ledger_messages m ON m.id = f.message_id "
                     f"WHERE ({like_clauses}){sess_sql}{excl_sql} "
                     "ORDER BY m.created_at DESC, m.seq DESC "
                     "LIMIT ?;"
                 )
-                like_rows = conn.execute(sql_like, tuple([*like_params, *sess_params, *excl_params, limit])).fetchall()
-                rows = [*fts_rows, *like_rows]
-            else:
-                # Short-token fallback (1-2 char terms like "uv" or "端口" cannot use trigram MATCH)
-                like_clauses = " OR ".join("LOWER(f.body) LIKE ? ESCAPE '\\'" for _ in terms)
-                like_params = [
-                    "%"
-                    + t.lower().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-                    + "%"
-                    for t in terms
-                ]
-                sql = (
-                    "SELECT f.message_id, f.session_id, m.seq, m.role, m.text_preview, "
-                    "       m.created_at, -1.0 AS rank "
-                    "FROM ledger_fts f "
-                    "JOIN ledger_messages m ON m.id = f.message_id "
-                    f"WHERE ({like_clauses}){sess_sql}{excl_sql} "
-                    "ORDER BY m.created_at DESC, m.seq DESC "
-                    "LIMIT ?;"
-                )
-                params = [*like_params, *sess_params, *excl_params, limit]
-                rows = conn.execute(sql, tuple(params)).fetchall()
+                like_rows = conn.execute(
+                    sql_like,
+                    tuple([*like_params, *sess_params, *excl_params, max(remaining * 2, limit)]),
+                ).fetchall()
+                rows.extend(like_rows)
 
         hits: list[FtsHit] = []
         seen: set[str] = set()

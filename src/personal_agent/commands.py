@@ -355,7 +355,7 @@ def create_default_command_registry() -> CommandRegistry:
         hits = await asyncio.to_thread(runtime.recall_three_way, args, limit=8)
         if not hits:
             return CommandResult(output=f"未在账本中检索到匹配：{escape_markup(args)}")
-        lines = [f"[bold #a7f3f0]三路账本召回结果（{len(hits)} 条）[/]"]
+        lines = [f"[bold #a7f3f0]账本召回结果（{len(hits)} 条）[/]"]
         for h in hits:
             ch = "+".join(h.channels)
             lines.append(

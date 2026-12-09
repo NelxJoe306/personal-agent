@@ -919,6 +919,7 @@ class AgentRuntime(_RuntimeMemoryAndFilesMixin):
         self.undo_stack.clear()
         self.set_active_task("")
         self._clear_plan()
+        self.harness.reset_turn_ref_cache()
         self.harness.active_session_id = self.session.id
         self._tools = self._assemble_tools()
         if self._provider is not None:
@@ -953,6 +954,7 @@ class AgentRuntime(_RuntimeMemoryAndFilesMixin):
         self.undo_stack.clear()
         self.set_active_task("")
         self._clear_plan()
+        self.harness.reset_turn_ref_cache()
         self.harness.active_session_id = record.id
         self._tools = self._assemble_tools()
         has_restorable_model = bool(
@@ -1452,4 +1454,5 @@ class AgentRuntime(_RuntimeMemoryAndFilesMixin):
                     pass
         await self.extensions.aclose_all(grace_timeout=self.timeouts.shutdown_grace_timeout)
         await self._close_agent_and_provider()
+        self.store.close()
         self.undo_stack.clear()

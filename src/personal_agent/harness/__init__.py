@@ -6,9 +6,9 @@ from .context import (
 )
 from .semantic import (
     RecallHit,
-    cosine_similarity,
-    embed_text,
     extract_candidate_facts,
+    extract_fact_terms,
+    score_fact_relevance,
     sync_topic_markdown,
 )
 
@@ -17,9 +17,9 @@ __all__ = [
     "ContextHarness",
     "MemoryPreferencesStore",
     "RecallHit",
-    "cosine_similarity",
-    "embed_text",
     "estimate_text_tokens",
     "extract_candidate_facts",
+    "extract_fact_terms",
+    "score_fact_relevance",
     "sync_topic_markdown",
 ]

@@ -7,7 +7,6 @@ from typing import Any, Literal
 from uuid import uuid4
 
 from .models import (
-    FtsHit,
     MemoryJobRecord,
     MemoryReceiptRecord,
     SemanticFactRecord,
@@ -16,189 +15,12 @@ from .models import (
 
 
 class _SemanticMemoryMixin:
-    """Dense vector indexing, associative completion graph, semantic facts, memory jobs, and receipts."""
+    """Semantic facts, background memory distillation jobs, and receipts."""
 
     workspace: str | None
     _connect: Any
     _workspace_filter: Any
     _has_revoked_source: Any
-
-    @staticmethod
-    def _index_semantic_structures(
-        conn: sqlite3.Connection, message_id: str, session_id: str, full_text: str, now: str
-    ) -> None:
-        from ..harness.semantic import embed_text, extract_salient_terms
-
-        vec = embed_text(full_text)
-        # Always persist a sentinel "[]" for zero-vector messages so startup backfill never re-scans them forever.
-        vec_json = json.dumps(vec) if any(v != 0.0 for v in vec) else "[]"
-        conn.execute(
-            """
-            INSERT OR REPLACE INTO ledger_embeddings(message_id, session_id, vector_json, updated_at)
-            VALUES (?, ?, ?, ?);
-            """,
-            (message_id, session_id, vec_json, now),
-        )
-        terms = extract_salient_terms(full_text, max_terms=14)
-        for i in range(len(terms)):
-            for j in range(i + 1, min(len(terms), i + 6)):
-                a, b = terms[i], terms[j]
-                conn.execute(
-                    """
-                    INSERT OR IGNORE INTO memory_graph_edges(src_term, dst_term, message_id, session_id, weight, created_at)
-                    VALUES (?, ?, ?, ?, 1.0, ?);
-                    """,
-                    (a, b, message_id, session_id, now),
-                )
-                conn.execute(
-                    """
-                    INSERT OR IGNORE INTO memory_graph_edges(src_term, dst_term, message_id, session_id, weight, created_at)
-                    VALUES (?, ?, ?, ?, 1.0, ?);
-                    """,
-                    (b, a, message_id, session_id, now),
-                )
-
-    def search_dense(
-        self,
-        query: str,
-        *,
-        exclude_message_ids: set[str] | frozenset[str] = frozenset(),
-        limit: int = 5,
-        min_score: float = 0.35,
-    ) -> list[FtsHit]:
-        from ..harness.semantic import cosine_similarity, embed_text
-
-        q_vec = embed_text(query)
-        if not any(v != 0.0 for v in q_vec):
-            return []
-        excluded = {mid.strip() for mid in exclude_message_ids if mid and mid.strip()}
-        ws_sql, ws_params = self._workspace_filter("e.session_id")
-        scan_cap = max(2000, limit * 50)
-        with self._connect() as conn:
-            rows = conn.execute(
-                f"""
-                SELECT e.message_id, e.session_id, e.vector_json, e.updated_at, m.seq, m.role, m.text_preview, m.created_at
-                FROM ledger_embeddings e
-                JOIN ledger_messages m ON m.id = e.message_id
-                WHERE e.vector_json != '[]'{ws_sql}
-                ORDER BY m.created_at DESC
-                LIMIT ?;
-                """,
-                (*ws_params, scan_cap),
-            ).fetchall()
-
-        vec_cache: dict[tuple[str, str], list[float]] | None = getattr(self, "_dense_vec_cache", None)
-        if vec_cache is None:
-            vec_cache = {}
-            setattr(self, "_dense_vec_cache", vec_cache)
-
-        scored: list[FtsHit] = []
-        for r in rows:
-            mid = str(r["message_id"])
-            if mid in excluded:
-                continue
-            preview = str(r["text_preview"])
-            if preview.startswith("[REDACTED:"):
-                continue
-            cache_key = (mid, str(r["updated_at"]))
-            vec = vec_cache.get(cache_key)
-            if vec is None:
-                vec = json.loads(str(r["vector_json"]))
-                if len(vec_cache) >= 2000:
-                    vec_cache.clear()
-                vec_cache[cache_key] = vec
-            if not vec:
-                continue
-            sim = cosine_similarity(q_vec, vec)
-            if sim >= min_score:
-                scored.append(
-                    FtsHit(
-                        message_id=mid,
-                        session_id=str(r["session_id"]),
-                        seq=int(r["seq"]),
-                        role=str(r["role"]),
-                        preview=preview,
-                        score=round(sim, 4),
-                        created_at=str(r["created_at"]),
-                    )
-                )
-        scored.sort(key=lambda h: (h.score, h.created_at), reverse=True)
-        return scored[:limit]
-
-    def search_completion(
-        self,
-        query: str,
-        *,
-        recent_context: str = "",
-        exclude_message_ids: set[str] | frozenset[str] = frozenset(),
-        limit: int = 5,
-    ) -> list[FtsHit]:
-        from ..harness.semantic import extract_salient_terms
-
-        seed_terms = extract_salient_terms(f"{query} {recent_context}".strip(), max_terms=16)
-        if not seed_terms:
-            return []
-        excluded = sorted({mid.strip() for mid in exclude_message_ids if mid and mid.strip()})
-        excl_sql = ""
-        excl_params: list[Any] = []
-        if excluded:
-            excl_ph = ",".join("?" for _ in excluded)
-            excl_sql = f" AND g.message_id NOT IN ({excl_ph})"
-            excl_params.extend(excluded)
-        term_ph = ",".join("?" for _ in seed_terms)
-        ws_sql, ws_params = self._workspace_filter("g.session_id")
-        with self._connect() as conn:
-            # 1-hop associative expansion: seed terms + neighbor terms linked via memory_graph_edges
-            neighbor_rows = conn.execute(
-                f"""
-                SELECT dst_term, SUM(weight) AS total_w
-                FROM memory_graph_edges g
-                WHERE g.src_term IN ({term_ph}){ws_sql}
-                GROUP BY dst_term
-                ORDER BY total_w DESC
-                LIMIT 16;
-                """,
-                (*seed_terms, *ws_params),
-            ).fetchall()
-            expanded_terms = list(dict.fromkeys([*seed_terms, *(str(r["dst_term"]) for r in neighbor_rows)]))
-            exp_ph = ",".join("?" for _ in expanded_terms)
-            rows = conn.execute(
-                f"""
-                SELECT g.message_id, g.session_id, m.seq, m.role, m.text_preview, m.created_at,
-                       SUM(CASE WHEN g.src_term IN ({term_ph}) THEN g.weight ELSE g.weight * 0.4 END) AS graph_score
-                FROM memory_graph_edges g
-                JOIN ledger_messages m ON m.id = g.message_id
-                WHERE g.src_term IN ({exp_ph}){ws_sql}{excl_sql}
-                  AND m.text_preview NOT LIKE '[REDACTED:%'
-                GROUP BY g.message_id
-                ORDER BY graph_score DESC, m.created_at DESC
-                LIMIT ?;
-                """,
-                (*seed_terms, *expanded_terms, *ws_params, *excl_params, max(limit * 2, 10)),
-            ).fetchall()
-
-        hits: list[FtsHit] = []
-        for r in rows:
-            mid = str(r["message_id"])
-            if mid in excluded:
-                continue
-            preview = str(r["text_preview"])
-            if preview.startswith("[REDACTED:"):
-                continue
-            hits.append(
-                FtsHit(
-                    message_id=mid,
-                    session_id=str(r["session_id"]),
-                    seq=int(r["seq"]),
-                    role=str(r["role"]),
-                    preview=preview,
-                    score=float(r["graph_score"]),
-                    created_at=str(r["created_at"]),
-                )
-            )
-            if len(hits) >= limit:
-                break
-        return hits
 
     @staticmethod
     def _insert_memory_job(

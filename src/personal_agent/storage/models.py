@@ -15,7 +15,7 @@ from pi_python import (
     UserMessage,
 )
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 REVOKED_FILE_NOTICE = "[REDACTED: attached file source was revoked]"
 
 
@@ -71,9 +71,94 @@ def _extract_preview(message: Any, *, max_chars: int = 160) -> str:
     return compact
 
 
+_CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff]+")
+_CJK_STOP_SPLIT_RE = re.compile(
+    r"(?:帮我|给我|发给我|告诉我|请问|麻烦|请先|一下|一下子|看看|看一下|查一下|找一下|"
+    r"怎么|怎么样|如何|什么|哪些|哪个|哪几个|都有|有没有|是不是|是否|能不能|可不可以|"
+    r"可以吗|为什么|为何|上次|上一次|刚才|刚刚|之前|以前|最近|现在|目前|关于|以及|"
+    r"或者|还是|然后|这个|那个|这些|那些|我的|你的|我们的|你们的|没有|不是|可以|需要|"
+    r"[的了呢吗吧啊呀哦哈和与及或把被我你他她它这那哪也都就还再请])+"
+)
+_ASCII_QUERY_STOPWORDS = frozenset(
+    {
+        "the", "and", "for", "with", "that", "this", "from", "have", "has", "had",
+        "was", "were", "are", "not", "but", "you", "your", "can", "could", "would",
+        "should", "what", "which", "how", "why", "where", "when", "who", "does",
+        "did", "will", "about", "into", "out", "please", "tell", "show",
+        "a", "an", "as", "at", "be", "by", "do", "he", "if", "in", "is", "it",
+        "me", "my", "no", "of", "on", "or", "so", "to", "up", "us", "we",
+    }
+)
+
+
 def _extract_query_terms(raw_query: str) -> list[str]:
     """Extract searchable ASCII/identifier/CJK tokens from a user query."""
     return re.findall(r"[A-Za-z0-9_.\-/:]+|[\u4e00-\u9fff]+", raw_query)[:12]
+
+
+def _extract_fts_and_short_terms(raw_query: str) -> tuple[list[str], list[str]]:
+    """Split a natural Chinese/English query into FTS5 trigram terms (>=3 chars) and LIKE short terms (2 chars).
+
+    Natural Chinese sentences are split on conversational glue and structural particles so a
+    13-char Chinese question becomes content chunks + 3-grams instead of an impossible exact phrase.
+    """
+    fts_terms: list[str] = []
+    short_terms: list[str] = []
+    seen_fts: set[str] = set()
+    seen_short: set[str] = set()
+
+    def _add_fts(term: str) -> None:
+        key = term.lower()
+        if len(term) >= 3 and key not in seen_fts and key not in _ASCII_QUERY_STOPWORDS:
+            seen_fts.add(key)
+            fts_terms.append(term)
+
+    def _add_short(term: str) -> None:
+        key = term.lower()
+        if len(term) == 2 and key not in seen_short and key not in _ASCII_QUERY_STOPWORDS:
+            # Skip pure 2-digit numbers (e.g. "26") during normal LIKE scanning so timestamps/IDs don't flood results
+            if term.isascii() and term.isdigit():
+                return
+            seen_short.add(key)
+            short_terms.append(term)
+
+    raw_tokens = re.findall(r"[A-Za-z0-9_.\-/:]+|[\u4e00-\u9fff]+", raw_query)
+    for raw in raw_tokens[:24]:
+        if _CJK_RUN_RE.fullmatch(raw):
+            chunks = [c for c in _CJK_STOP_SPLIT_RE.split(raw) if len(c) >= 2]
+            for chunk in chunks:
+                if len(chunk) == 2:
+                    _add_short(chunk)
+                elif len(chunk) == 3:
+                    _add_fts(chunk)
+                elif len(chunk) == 4:
+                    _add_fts(chunk)
+                    _add_fts(chunk[:3])
+                    _add_fts(chunk[1:])
+                else:
+                    for i in range(0, min(len(chunk) - 2, 8)):
+                        _add_fts(chunk[i : i + 3])
+        else:
+            clean = raw.strip("._-/:")
+            if len(clean) >= 3:
+                _add_fts(clean)
+            elif len(clean) == 2:
+                _add_short(clean)
+
+    # Fallback only when the entire query consisted of stopwords or short digits/single tokens
+    if not fts_terms and not short_terms and raw_tokens:
+        for raw in raw_tokens[:6]:
+            clean = raw.strip("._-/:")
+            if len(clean) >= 3:
+                if clean.lower() not in seen_fts:
+                    seen_fts.add(clean.lower())
+                    fts_terms.append(clean)
+            elif len(clean) >= 1:
+                if clean.lower() not in seen_short:
+                    seen_short.add(clean.lower())
+                    short_terms.append(clean)
+
+    return fts_terms[:16], short_terms[:8]
 
 
 def _fts_trigram_expr(terms: Sequence[str]) -> str:

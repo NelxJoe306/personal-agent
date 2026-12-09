@@ -71,6 +71,7 @@ class _RuntimeMemoryAndFilesMixin:
         return revoked
 
     def _reload_history(self) -> None:
+        self.harness.reset_turn_ref_cache()
         if self._session_persisted and self._provider is not None:
             messages = self.store.load_messages(self.session.id)
             self._window_message_ids = [
