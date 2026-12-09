@@ -5,6 +5,7 @@ import hashlib
 import logging
 import mimetypes
 import re
+import stat
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -184,7 +185,7 @@ class MemoryPreferencesStore:
             self._cache_stat = None
             self._cache_text = ""
             return ""
-        if not self.path.is_file():
+        if not stat.S_ISREG(st.st_mode):
             self._cache_stat = None
             self._cache_text = ""
             return ""

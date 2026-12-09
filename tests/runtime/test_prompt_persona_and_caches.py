@@ -30,8 +30,10 @@ def test_system_prompt_deduplicates_tool_descriptions_and_includes_style_rules(t
         # User's 3 communication & verification style rules are active in DEFAULT_SYSTEM_PROMPT
         assert "严禁客服八股腔" in prompt
         assert "匹配真实说话尺度" in prompt
+        assert "当用户真正卡在" in prompt
         assert "先核实再开口" in prompt
-        assert "pa=personalAgent" in prompt
+        assert "群友" not in prompt
+        assert "pa=personalAgent" not in prompt
     finally:
         rt.store.close()
 
