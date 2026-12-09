@@ -144,6 +144,69 @@ export interface ModelsResponse {
   providers?: Record<string, ProviderMeta>;
 }
 
+export interface McpSecretRef {
+  name: string;
+  configured: boolean;
+}
+
+export interface McpServerRecord {
+  name: string;
+  transport: "stdio" | "http";
+  command: string;
+  args: string[];
+  cwd: string;
+  url: string;
+  env: Record<string, string>;
+  headers: Record<string, string>;
+  prefix: string;
+  names: string[] | null;
+  enabled: boolean;
+  init_timeout: number;
+  has_inline_secret: boolean;
+  secret_refs: McpSecretRef[];
+  state: "connected" | "disabled" | "error" | "not_loaded";
+  tool_names: string[];
+  detail: string;
+}
+
+export interface McpSecretSummary {
+  name: string;
+  configured: boolean;
+}
+
+export interface McpPresetSecretField {
+  name: string;
+  label: string;
+  placeholder: string;
+  hint: string;
+}
+
+export interface McpPresetTemplate {
+  id: string;
+  label: string;
+  description: string;
+  name: string;
+  transport: "stdio" | "http";
+  command: string;
+  args: string[];
+  url: string;
+  env: Record<string, string>;
+  headers: Record<string, string>;
+  prefix: string;
+  required_secrets: McpPresetSecretField[];
+}
+
+export interface McpSnapshotResponse {
+  config_path: string;
+  secrets_path: string;
+  servers: McpServerRecord[];
+  secrets: McpSecretSummary[];
+  diagnostics: string[];
+  presets: McpPresetTemplate[];
+  reloaded?: boolean;
+  reload_deferred?: boolean;
+}
+
 export interface AttachedFile {
   id: string;
   filename: string;

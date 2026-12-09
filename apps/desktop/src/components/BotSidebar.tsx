@@ -33,7 +33,7 @@ interface BotSidebarProps {
   onSelectBot: (botId: string) => void;
   onCreateBot: () => void;
   onEditBot: (bot: BotProfile) => void;
-  onOpenSettings: (tab: "models" | "profile") => void;
+  onOpenSettings: (tab: "models" | "mcp" | "profile") => void;
 }
 
 export function BotSidebar({

@@ -96,7 +96,7 @@ export function ChatWorkspace() {
   const [botSearchOpen, setBotSearchOpen] = useState(false);
   const [botSearchQuery, setBotSearchQuery] = useState("");
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [settingsTab, setSettingsTab] = useState<"models" | "profile">("models");
+  const [settingsTab, setSettingsTab] = useState<"models" | "mcp" | "profile">("models");
   const [botEditorOpen, setBotEditorOpen] = useState(false);
   const [editingBot, setEditingBot] = useState<BotProfile | null>(null);
 

@@ -104,6 +104,10 @@ class AgentPaths:
         return self.home / "mcp.json"
 
     @property
+    def mcp_secrets_path(self) -> Path:
+        return self.home / "mcp_secrets.json"
+
+    @property
     def trusted_workspaces_path(self) -> Path:
         return self.home / "trusted_workspaces.json"
 

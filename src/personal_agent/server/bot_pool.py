@@ -121,6 +121,11 @@ class BotPool:
             return self.slots[self._primary_owner_bot_id].busy
         return False
 
+    def is_any_busy(self) -> bool:
+        if self._chat_busy[0]:
+            return True
+        return any(slot.busy for slot in self.slots.values())
+
     def slot_for(self, bot_id: str) -> BotSlot | None:
         return self.slots.get(bot_id)
 

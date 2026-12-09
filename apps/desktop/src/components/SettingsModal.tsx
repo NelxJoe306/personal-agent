@@ -4,6 +4,7 @@ import React, { useEffect, useRef, useState } from "react";
 import {
   Camera,
   Check,
+  Plug,
   Plus,
   RefreshCw,
   Trash2,
@@ -24,10 +25,11 @@ import type {
   UserProfile,
 } from "@/lib/types";
 import { BOT_AVATAR_COLORS, UserAvatar } from "./BotAvatar";
+import { McpSettingsTab } from "./McpSettingsTab";
 
 interface SettingsModalProps {
   open: boolean;
-  initialTab?: "models" | "profile";
+  initialTab?: "models" | "mcp" | "profile";
   conn: ConnectionInfo;
   status: ServerStatus | null;
   models: ModelsResponse | null;
@@ -56,7 +58,7 @@ export function SettingsModal({
   onUpdateUserProfile,
   onUploadUserAvatar,
 }: SettingsModalProps) {
-  const [tab, setTab] = useState<"models" | "profile">(initialTab);
+  const [tab, setTab] = useState<"models" | "mcp" | "profile">(initialTab);
   const [error, setError] = useState("");
   const [info, setInfo] = useState("");
   const [switching, setSwitching] = useState(false);
@@ -253,7 +255,11 @@ export function SettingsModal({
           <div className="flex items-center gap-2">
             <button
               type="button"
-              onClick={() => setTab("models")}
+              onClick={() => {
+                setTab("models");
+                setError("");
+                setInfo("");
+              }}
               className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
                 tab === "models"
                   ? "bg-[#2b5278] text-white"
@@ -264,7 +270,27 @@ export function SettingsModal({
             </button>
             <button
               type="button"
-              onClick={() => setTab("profile")}
+              onClick={() => {
+                setTab("mcp");
+                setError("");
+                setInfo("");
+              }}
+              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+                tab === "mcp"
+                  ? "bg-[#2b5278] text-white"
+                  : "text-[#8ea1b5] hover:bg-white/[0.05] hover:text-white"
+              }`}
+            >
+              <Plug className="h-3.5 w-3.5" />
+              MCP / 连接器
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setTab("profile");
+                setError("");
+                setInfo("");
+              }}
               className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
                 tab === "profile"
                   ? "bg-[#2b5278] text-white"
@@ -617,6 +643,13 @@ export function SettingsModal({
                 </form>
               )}
             </>
+          ) : tab === "mcp" ? (
+            <McpSettingsTab
+              conn={conn}
+              busy={busy}
+              onError={setError}
+              onInfo={setInfo}
+            />
           ) : (
             /* User Profile & Custom Avatar Tab */
             <div className="space-y-5">
