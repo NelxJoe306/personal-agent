@@ -44,6 +44,7 @@ import {
 } from "@/lib/chatHistory";
 import { fileToBase64 } from "@/lib/files";
 import { extractArtifactIds, isLoopbackHttpUrl } from "@/lib/sse";
+import { applyWorkerEvent, formatWorkerLiveStatus } from "@/lib/workerEvents";
 import type {
   ApprovalPayload,
   AttachedFile,
@@ -490,8 +491,13 @@ export function ChatWorkspace() {
             return { ...t, liveStatus: "思考中...", artifactIds: Array.from(arts) };
           });
         } else if (frame.event === "bot_subagent_event") {
-          setLiveStatusByBot((prev) => ({ ...prev, [botId]: "正在协同处理..." }));
-          updateBotTurn(botId, turnId, (t) => ({ ...t, liveStatus: "正在协同处理..." }));
+          const workerStatus = formatWorkerLiveStatus(d);
+          setLiveStatusByBot((prev) => ({ ...prev, [botId]: workerStatus }));
+          updateBotTurn(botId, turnId, (t) => ({
+            ...t,
+            liveStatus: workerStatus,
+            workers: applyWorkerEvent(t.workers, d),
+          }));
         } else if (frame.event === "bot_steered") {
           needBreakAfterToolRef.current[botId] = true;
         } else if (frame.event === "bot_approval_required") {

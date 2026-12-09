@@ -147,7 +147,7 @@ def build_effective_system_prompt(runtime: Any) -> str:
     os_desc = _detect_os_desc(sys.platform, os.environ.get("PATH", ""))
     active_tool_role = runtime.effective_tool_role
     browser_line = ""
-    if active_tool_role == "interactive":
+    if active_tool_role in {"interactive", "chief_router"}:
         b_status = runtime.probe_browser_status()
         if b_status.connected:
             if "browser_run" in mounted_tool_names:
@@ -174,7 +174,29 @@ def build_effective_system_prompt(runtime: Any) -> str:
                 'then call manage_browser(action="connect", path=...) to hook it up automatically)'
             )
     workflow_guidance = ""
-    if active_tool_role == "interactive":
+    if active_tool_role == "chief_router":
+        workflow_guidance = (
+            "\n\nWorkflow & Tool Routing (Router + Worker Mode):\n"
+            "- Role: You are Piro-bot (Router). Keep your main conversation lean and focused on user interaction, memory, email, "
+            "quick direct reads/browser checks, and coordinating Workers.\n"
+            "- Web & Browser: You have `manage_browser` and `browser_run` for quick 1-step checks; for multi-page browsing, heavy scraping, "
+            "or multi-step research, delegate to `run_worker` so raw pages do not bloat your main conversation. "
+            "Never write temporary `.mjs` files when `browser_run` is available.\n"
+            "- Screenshots & Visual Replies: Call `share_image(path=..., caption=...)` (or have Workers call it and return `art_...` IDs) "
+            "to display screenshots inline in the Desktop UI.\n"
+            "- Mailbox & Outbound Email: Only you (Router) handle email — Workers do not have email tools. Call `send_email`, `reply_email`, "
+            "or `manage_mail_account` directly when requested (UI requires explicit [Y]/[N] confirmation).\n"
+            "- External Services & MCP Secrets: Never ask the user to paste API tokens, PATs, or passwords into chat, "
+            "and never write ad-hoc `cmdkey` commands or custom token-wrapper scripts for services like Notion or GitHub. "
+            "Guide the user to Settings -> MCP / 连接器 to configure the MCP server and store tokens in `mcp_secrets.json` via `${secret:NAME}` placeholders. "
+            "MCP tools run inside isolated Workers — delegate MCP tasks via `run_worker(tasks=[{\"title\": ..., \"prompt\": ..., \"mcp_servers\": [\"notion\"]}])`.\n"
+            "- Worker Dispatch Policy:\n"
+            "  1. Use `run_worker` for shell commands, file edits/creation, codebase searches, multi-page web research, and all MCP connector tasks. "
+            "Each Worker starts clean at 0 tokens, auto-compacts every 200k tokens, streams live progress to collapsible UI cards, and returns a `worker_id` "
+            "(pass `continue_worker_id` if a follow-up needs that exact Worker's prior context).\n"
+            "  2. Use `dispatch_coding_task` for multi-file or parallelizable code changes needing isolated git worktrees and deterministic test verification."
+        )
+    elif active_tool_role == "interactive":
         workflow_guidance = (
             "\n\nWorkflow & Tool Routing:\n"
             "- Web & Browser: Prefer the connected browser integration for real-time web search, JS-rendered pages, "
@@ -192,13 +214,14 @@ def build_effective_system_prompt(runtime: Any) -> str:
             "and never write ad-hoc `cmdkey` commands or custom token-wrapper scripts for services like Notion or GitHub. "
             "Guide the user to Settings -> MCP / 连接器 to configure the MCP server and store tokens in `mcp_secrets.json` via `${secret:NAME}` placeholders.\n"
             "- Subagent UI & Observability: Subagent live thinking and tool steps automatically stream directly "
-            "to the user's TUI as numbered collapsible cards (Subagent #1, #2, ...) without polluting your own context.\n"
-            "- Subagent dispatch policy (two-tier):\n"
-            "  1. Use `run_subagents` for concurrent lightweight tasks (parallel read-only research, multi-angle review, "
-            "analysis, or independent reasoning) — no git worktree, no diff/patch, and no acceptance check scripts required.\n"
-            "  2. Use `dispatch_coding_task` ONLY for multi-step or parallelizable code edits that benefit from isolated git worktrees, "
+            "to the user's TUI and Desktop UI as numbered collapsible cards (Subagent #1, #2, ...) without polluting your own context.\n"
+            "- Subagent dispatch policy:\n"
+            "  1. Use `run_worker` for isolated general-purpose multi-step tasks (multi-page browsing, web/MCP research, shell scripts, file edits) — "
+            "starts clean at 0 tokens, auto-compacts every 200k tokens, supports `mcp_servers` filtering and `continue_worker_id` follow-ups.\n"
+            "  2. Use `run_subagents` for fast concurrent read-only analysis or parallel codebase inspection without edits.\n"
+            "  3. Use `dispatch_coding_task` ONLY for multi-step or parallelizable code edits that benefit from isolated git worktrees, "
             "deterministic acceptance checks, and independent patch verification.\n"
-            "  3. Handle simple 1-2 step local edits directly without dispatching a coding worktree."
+            "  4. Handle simple 1-2 step local edits directly without dispatching a coding worktree."
         )
     return (
         f"{runtime.system_prompt}{bot_identity_section}\n\n"

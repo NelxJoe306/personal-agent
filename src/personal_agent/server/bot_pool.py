@@ -154,6 +154,7 @@ class BotPool:
                 shared_mcp_ext=self._runtime.mcp_ext,
                 sandbox_mode=self._runtime.sandbox_mode,
                 docker_image=self._runtime._docker_image,
+                tool_role=self._runtime.tool_role,
                 orchestrator_store=self._runtime.orchestrator_store,
                 auto_start_orchestrator=False,
                 on_orchestrator_task_ready=lambda _tid: self._runtime.ensure_orchestrator_running(),

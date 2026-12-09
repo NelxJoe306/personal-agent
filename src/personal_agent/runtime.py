@@ -654,7 +654,7 @@ class AgentRuntime(_RuntimeMemoryAndFilesMixin):
     def _assemble_tools(self, *, role: ToolRole | None = None) -> list[Any]:
         active_role = role or self.effective_tool_role
         builtin = self._assemble_builtin_tools(role=active_role)
-        if active_role in {"verifier", "coding_worker", "router"}:
+        if active_role in {"verifier", "coding_worker", "router", "chief_router"}:
             return builtin
         builtin_names = {t.name for t in builtin}
         mcp_tools: list[Any] = []
@@ -776,6 +776,27 @@ class AgentRuntime(_RuntimeMemoryAndFilesMixin):
             expanded_list.append(msg)
         return expanded_list
 
+    def _format_router_mcp_connectors_summary(self) -> str:
+        if self.effective_tool_role != "chief_router":
+            return ""
+        summaries = self.mcp_ext.connected_server_summaries()
+        if not summaries:
+            return ""
+        parts: list[str] = []
+        for item in summaries:
+            t_names = list(item.get("tool_names") or [])
+            preview = ", ".join(t_names[:6])
+            if len(t_names) > 6:
+                preview += f", +{len(t_names) - 6} more"
+            if preview:
+                parts.append(f"{item['name']} ({item['tool_count']} tools: {preview})")
+            else:
+                parts.append(f"{item['name']} ({item['tool_count']} tools)")
+        return (
+            "Connected MCP connectors (delegate via `run_worker` with `mcp_servers=[...]`): "
+            + "; ".join(parts)
+        )
+
     def _transform_context(self, messages: list[Message], *_args: Any) -> list[Message]:
         if self.store.revocation_revision() != self._revocation_revision:
             raise RuntimeError("附件状态已变更，请重试当前请求。")
@@ -786,6 +807,7 @@ class AgentRuntime(_RuntimeMemoryAndFilesMixin):
             task_id=self.active_task_id,
             history_message_ids=self._window_message_ids,
             active_bot_name=self.active_bot_name,
+            mcp_connectors_summary=self._format_router_mcp_connectors_summary(),
         )
         return annotate_tool_stall_advisory(built)
 

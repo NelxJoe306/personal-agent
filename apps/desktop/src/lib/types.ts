@@ -270,6 +270,27 @@ export interface SteeredInterjection {
   timestamp: number;
 }
 
+export interface WorkerStepEntry {
+  id: string;
+  kind: "tool" | "compacted" | "verifying" | "note";
+  label: string;
+  status: "running" | "ok" | "error" | "compacted";
+}
+
+export interface WorkerActivityItem {
+  key: string;
+  index: number;
+  taskId: string;
+  title: string;
+  attempt: number;
+  status: "running" | "done" | "failed" | "cancelled" | "rework";
+  currentStep: string;
+  toolCount: number;
+  compactionCount: number;
+  steps: WorkerStepEntry[];
+  summary?: string;
+}
+
 export interface ChatTurn {
   id: string;
   userText: string;
@@ -281,6 +302,7 @@ export interface ChatTurn {
   assistantTimestamp: number;
   isPush?: boolean;
   liveStatus?: string;
+  workers?: WorkerActivityItem[];
   approvals: ApprovalPayload[];
   artifactIds: string[];
   telemetry?: TurnTelemetry;

@@ -10,10 +10,10 @@ export function friendlyToolStatus(toolName: string, shortArg = ""): string {
   const arg = shortArg.toLowerCase();
   if (n === "share_image") return "正在整理截图...";
   if (n.includes("email") || n.includes("mail") || n === "list_threads") return "正在查阅邮件...";
-  if (n === "web_fetch" || n === "manage_browser" || arg.includes("ego-browser")) {
+  if (n === "web_fetch" || n === "manage_browser" || n === "browser_run" || arg.includes("ego-browser")) {
     return "正在查看网页...";
   }
-  if (n === "run_subagents" || n === "dispatch_coding_task") return "正在协同处理...";
+  if (n === "run_worker" || n === "run_subagents" || n === "dispatch_coding_task") return "正在协同处理...";
   if (n === "search_ledger" || n === "fetch_messages") return "正在回忆记忆...";
   if (n === "read" || n === "read_attached_file") return "正在查阅内容...";
   return "正在处理...";
