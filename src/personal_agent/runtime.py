@@ -243,6 +243,7 @@ class AgentRuntime(_RuntimeMemoryAndFilesMixin):
         else:
             self.mcp_ext = MCPManagerExtension(
                 config_path=self.paths.mcp_config_path,
+                secrets_path=self.paths.mcp_secrets_path,
                 reserved_tool_names=BUILTIN_TOOL_NAMES | {tool.name for tool in builtin_tools},
                 permission_gate=self.permissions,
                 connector=mcp_connector,

@@ -5,6 +5,7 @@ import type {
   ConnectionInfo,
   HomeDashboardData,
   HomeEmailSummary,
+  McpSnapshotResponse,
   ModelsResponse,
   ServerStatus,
   StoredMessage,
@@ -219,6 +220,76 @@ export async function setPermissionMode(
     method: "POST",
     body: JSON.stringify({ mode, persist: true }),
   });
+}
+
+// --- MCP Connectors & Isolated Secrets ---
+
+export async function fetchMcpSnapshot(conn: ConnectionInfo): Promise<McpSnapshotResponse> {
+  return requestJson<McpSnapshotResponse>(conn, "/api/mcp");
+}
+
+export async function upsertMcpServer(
+  conn: ConnectionInfo,
+  payload: {
+    name: string;
+    transport: "stdio" | "http";
+    command?: string;
+    args?: string[];
+    cwd?: string;
+    url?: string;
+    env?: Record<string, string>;
+    headers?: Record<string, string>;
+    prefix?: string;
+    enabled?: boolean;
+    init_timeout?: number;
+    secrets?: Record<string, string>;
+    reload?: boolean;
+  }
+): Promise<McpSnapshotResponse> {
+  return requestJson<McpSnapshotResponse>(conn, "/api/mcp/servers", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function deleteMcpServer(
+  conn: ConnectionInfo,
+  serverName: string,
+  reload = true
+): Promise<McpSnapshotResponse> {
+  const qs = reload ? "" : "?reload=false";
+  return requestJson<McpSnapshotResponse>(
+    conn,
+    `/api/mcp/servers/${encodeURIComponent(serverName)}${qs}`,
+    { method: "DELETE" }
+  );
+}
+
+export async function upsertMcpSecret(
+  conn: ConnectionInfo,
+  payload: { name: string; value: string; reload?: boolean }
+): Promise<McpSnapshotResponse> {
+  return requestJson<McpSnapshotResponse>(conn, "/api/mcp/secrets", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function deleteMcpSecret(
+  conn: ConnectionInfo,
+  secretName: string,
+  reload = true
+): Promise<McpSnapshotResponse> {
+  const qs = reload ? "" : "?reload=false";
+  return requestJson<McpSnapshotResponse>(
+    conn,
+    `/api/mcp/secrets/${encodeURIComponent(secretName)}${qs}`,
+    { method: "DELETE" }
+  );
+}
+
+export async function reloadMcp(conn: ConnectionInfo): Promise<McpSnapshotResponse> {
+  return requestJson<McpSnapshotResponse>(conn, "/api/mcp/reload", { method: "POST" });
 }
 
 // --- Files & Artifacts ---

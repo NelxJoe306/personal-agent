@@ -41,6 +41,7 @@ from .auth import (
 )
 from .bot_pool import BotPool, GlobalEventHub, ServerEventHubNotifier
 from .routes_bots import build_bot_and_home_routes
+from .routes_mcp import build_mcp_routes
 from .routes_workspace import build_workspace_routes
 from .serializers import (
     MAX_UPLOAD_BODY_BYTES,
@@ -553,6 +554,11 @@ def create_server_app(
             bot_store=bot_store,
             bot_pool=bot_pool,
             broker=broker,
+            require_auth=_require_auth,
+        ),
+        *build_mcp_routes(
+            runtime=runtime,
+            bot_pool=bot_pool,
             require_auth=_require_auth,
         ),
         Route("/api/chat/send", api_chat_send, methods=["POST"]),

@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 from collections.abc import Callable, Iterable, Mapping
 from contextlib import AbstractAsyncContextManager, AsyncExitStack
 from dataclasses import dataclass, field, replace
@@ -13,6 +14,8 @@ from typing import Any, Literal
 from pi_python import Tool, ToolContext, ToolResult
 from pi_python.mcp import connect_http, connect_stdio
 
+from ..mail.models import _atomic_write_json
+from ..permissions import _SECRET_FIELD_RE, _SECRET_REDACT_PATTERNS
 from ..runtime_ext import ExtensionHealth
 from ..tools import scrub_subprocess_env
 
@@ -282,6 +285,433 @@ def playwright_mcp_template(
     }
 
 
+_MCP_SERVER_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+_MCP_SECRET_NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,63}$")
+_SECRET_PLACEHOLDER_RE = re.compile(r"\$\{secret:([A-Za-z][A-Za-z0-9_]{0,63})\}")
+INLINE_SECRET_REDACTED = "[INLINE_SECRET_REDACTED]"
+
+
+MCP_PRESET_TEMPLATES: tuple[dict[str, Any], ...] = (
+    {
+        "id": "notion",
+        "label": "Notion",
+        "description": "读写 Notion 页面、搜索数据库与追加内容（官方 MCP）",
+        "name": "notion",
+        "transport": "stdio",
+        "command": "npx",
+        "args": ["-y", "@notionhq/notion-mcp-server"],
+        "url": "",
+        "env": {"NOTION_TOKEN": "${secret:NOTION_TOKEN}"},
+        "headers": {},
+        "prefix": "notion",
+        "required_secrets": [
+            {
+                "name": "NOTION_TOKEN",
+                "label": "Notion Internal Integration Secret",
+                "placeholder": "ntn_...",
+                "hint": "在 notion.so/profile/integrations 创建内部集成获取 Token，并把需要访问的页面/数据库 Share 给该集成。",
+            }
+        ],
+    },
+    {
+        "id": "github",
+        "label": "GitHub",
+        "description": "检索仓库代码、读写 Issue / PR 与评审信息",
+        "name": "github",
+        "transport": "stdio",
+        "command": "npx",
+        "args": ["-y", "@modelcontextprotocol/server-github"],
+        "url": "",
+        "env": {"GITHUB_PERSONAL_ACCESS_TOKEN": "${secret:GITHUB_TOKEN}"},
+        "headers": {},
+        "prefix": "github",
+        "required_secrets": [
+            {
+                "name": "GITHUB_TOKEN",
+                "label": "GitHub Personal Access Token",
+                "placeholder": "ghp_... / github_pat_...",
+                "hint": "在 GitHub Settings -> Developer settings -> Personal access tokens 生成最小权限 Token。",
+            }
+        ],
+    },
+    {
+        "id": "playwright",
+        "label": "Playwright 隔离浏览器",
+        "description": "无状态隔离浏览器自动化（自动强制 --isolated，不碰宿主机登录态）",
+        "name": "playwright",
+        "transport": "stdio",
+        "command": "npx",
+        "args": ["-y", DEFAULT_PLAYWRIGHT_MCP_PACKAGE, "--isolated", "--headless"],
+        "url": "",
+        "env": {},
+        "headers": {},
+        "prefix": "pw",
+        "required_secrets": [],
+    },
+    {
+        "id": "custom_http",
+        "label": "自定义远程 HTTP MCP",
+        "description": "连接任意远程 Streamable HTTP / SSE MCP 服务",
+        "name": "custom-http",
+        "transport": "http",
+        "command": "",
+        "args": [],
+        "url": "https://example.com/mcp",
+        "env": {},
+        "headers": {"Authorization": "Bearer ${secret:CUSTOM_MCP_TOKEN}"},
+        "prefix": "custom",
+        "required_secrets": [
+            {
+                "name": "CUSTOM_MCP_TOKEN",
+                "label": "Bearer Token（无需鉴权可删除 Header）",
+                "placeholder": "粘贴服务 Token",
+                "hint": "密钥单独存入 mcp_secrets.json，不会写入 mcp.json。",
+            }
+        ],
+    },
+    {
+        "id": "custom_stdio",
+        "label": "自定义本地 Stdio MCP",
+        "description": "通过 npx / uvx / python / node 启动任意本地 MCP Server",
+        "name": "custom-stdio",
+        "transport": "stdio",
+        "command": "npx",
+        "args": ["-y", "@modelcontextprotocol/server-everything"],
+        "url": "",
+        "env": {},
+        "headers": {},
+        "prefix": "custom",
+        "required_secrets": [],
+    },
+)
+
+
+def validate_mcp_server_name(name: str) -> str:
+    clean = str(name or "").strip()
+    if not clean or not _MCP_SERVER_NAME_RE.fullmatch(clean):
+        raise ValueError(
+            "Invalid MCP server name: use 1-64 ASCII letters, digits, '_', '-', or '.' (starting with letter/digit)."
+        )
+    return clean
+
+
+def validate_mcp_secret_name(name: str) -> str:
+    clean = str(name or "").strip()
+    if not clean or not _MCP_SECRET_NAME_RE.fullmatch(clean):
+        raise ValueError(
+            "Invalid MCP secret name: use 1-64 ASCII letters, digits, or '_' (starting with a letter, e.g. NOTION_TOKEN)."
+        )
+    return clean
+
+
+def load_mcp_secrets(path: Path) -> dict[str, str]:
+    """Load isolated MCP secret values stored separately from mcp.json."""
+    if not path.is_file():
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, str] = {}
+    for k, v in raw.items():
+        if isinstance(k, str) and isinstance(v, str) and v:
+            clean_k = k.strip()
+            if _MCP_SECRET_NAME_RE.fullmatch(clean_k):
+                out[clean_k] = v
+    return out
+
+
+def list_mcp_secret_names(path: Path) -> list[str]:
+    """Return sorted secret names stored in mcp_secrets.json (never exposes secret values)."""
+    return sorted(load_mcp_secrets(path).keys())
+
+
+def save_mcp_secret(path: Path, name: str, value: str) -> str:
+    """Persist a single MCP secret atomically into mcp_secrets.json with restricted file ACL/mode."""
+    clean_name = validate_mcp_secret_name(name)
+    clean_val = str(value or "").strip()
+    if not clean_val:
+        raise ValueError(f"Secret value for '{clean_name}' must not be empty.")
+    secrets_map = load_mcp_secrets(path)
+    secrets_map[clean_name] = clean_val
+    _atomic_write_json(path, secrets_map, restrict_mode=True)
+    return clean_name
+
+
+def delete_mcp_secret(path: Path, name: str) -> bool:
+    """Remove a secret from mcp_secrets.json while preserving restricted file ACL/mode."""
+    clean_name = validate_mcp_secret_name(name)
+    secrets_map = load_mcp_secrets(path)
+    if clean_name not in secrets_map:
+        return False
+    secrets_map.pop(clean_name, None)
+    _atomic_write_json(path, secrets_map, restrict_mode=True)
+    return True
+
+
+def extract_secret_refs(cfg: MCPServerConfig) -> tuple[str, ...]:
+    """Return sorted unique secret names referenced via `${secret:NAME}` in cfg.env and cfg.headers."""
+    found: set[str] = set()
+    for mapping in (cfg.env, cfg.headers):
+        for val in mapping.values():
+            for match in _SECRET_PLACEHOLDER_RE.finditer(val):
+                found.add(match.group(1))
+    return tuple(sorted(found))
+
+
+def _scrub_secret_values(text: str, secret_values: Iterable[str]) -> str:
+    """Replace any resolved secret values (len >= 4) with [REDACTED] before logging or UI surfacing."""
+    cleaned = text
+    unique_vals = sorted({v for v in secret_values if isinstance(v, str) and len(v) >= 4}, key=len, reverse=True)
+    for val in unique_vals:
+        if val in cleaned:
+            cleaned = cleaned.replace(val, "[REDACTED]")
+    return cleaned
+
+
+def _is_sensitive_mcp_key(key: str) -> bool:
+    normalized = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", key)
+    normalized = re.sub(r"[^a-z0-9]+", "_", normalized.lower())
+    return bool(_SECRET_FIELD_RE.search(normalized)) or normalized in {"authorization", "x_api_key", "cookie"}
+
+
+def _contains_inline_raw_secret(key: str, val: str) -> bool:
+    clean_val = val.strip()
+    if not clean_val:
+        return False
+    stripped_placeholders = _SECRET_PLACEHOLDER_RE.sub("", clean_val).strip()
+    if _SECRET_PLACEHOLDER_RE.search(clean_val):
+        # Value uses ${secret:...}; check whether a literal token was ALSO hardcoded alongside it.
+        for pattern, _repl in _SECRET_REDACT_PATTERNS:
+            if pattern.search(stripped_placeholders):
+                return True
+        return False
+    if _is_sensitive_mcp_key(key):
+        return True
+    for pattern, _repl in _SECRET_REDACT_PATTERNS:
+        if pattern.search(clean_val):
+            return True
+    return False
+
+
+def redact_mcp_mapping_for_display(mapping: Mapping[str, str]) -> tuple[dict[str, str], bool]:
+    """Keep `${secret:NAME}` placeholders visible while redacting any inline plaintext secrets from mcp.json."""
+    display: dict[str, str] = {}
+    has_inline_secret = False
+    for key, val in mapping.items():
+        if _contains_inline_raw_secret(key, val):
+            display[key] = INLINE_SECRET_REDACTED
+            has_inline_secret = True
+        else:
+            display[key] = val
+    return display, has_inline_secret
+
+
+def resolve_mcp_config_secrets(
+    cfg: MCPServerConfig,
+    secrets: Mapping[str, str],
+) -> tuple[MCPServerConfig | None, list[str]]:
+    """Expand `${secret:NAME}` placeholders in env and headers transiently in memory (fail-closed if missing)."""
+    missing: list[str] = []
+
+    def _expand_value(raw: str) -> str:
+        def _repl(match: re.Match[str]) -> str:
+            sec_name = match.group(1)
+            sec_val = secrets.get(sec_name, "")
+            if not sec_val:
+                if sec_name not in missing:
+                    missing.append(sec_name)
+                return match.group(0)
+            return sec_val
+
+        return _SECRET_PLACEHOLDER_RE.sub(_repl, raw)
+
+    resolved_env = {k: _expand_value(v) for k, v in cfg.env.items()}
+    resolved_headers = {k: _expand_value(v) for k, v in cfg.headers.items()}
+    if missing:
+        return None, [
+            f"MCP server '{cfg.name}': missing secret(s): {', '.join(missing)}. "
+            "Configure them in Settings -> MCP / 连接器 (stored in mcp_secrets.json)."
+        ]
+
+    # Defense-in-depth: ensure secret expansion did not smuggle a falsy PLAYWRIGHT_MCP_ISOLATED.
+    if is_playwright_mcp_config(cfg) and not cfg.allow_unsafe_browser_state:
+        for key, val in resolved_env.items():
+            ukey = key.strip().upper()
+            if ukey in _UNSAFE_PLAYWRIGHT_ENV_KEYS and val.strip():
+                return None, [
+                    f"MCP server '{cfg.name}': blocked unsafe browser env var '{key}' after secret expansion."
+                ]
+            if ukey == "PLAYWRIGHT_MCP_ISOLATED" and not _parse_bool(val.strip(), default=False):
+                return None, [
+                    f"MCP server '{cfg.name}': blocked unsafe browser env var '{key}' (disabling --isolated is forbidden)."
+                ]
+
+    return replace(cfg, env=resolved_env, headers=resolved_headers), []
+
+
+def load_raw_mcp_document(config_path: Path) -> dict[str, Any]:
+    """Load ~/.personal-agent/mcp.json as a mutable dict, preserving unknown top-level keys."""
+    if not config_path.is_file():
+        return {"mcpServers": {}}
+    try:
+        raw = json.loads(config_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise ValueError(f"Invalid mcp.json: {type(exc).__name__}: {exc}") from exc
+    if not isinstance(raw, dict):
+        raise ValueError("Invalid mcp.json: root must be a JSON object.")
+    doc = dict(raw)
+    if "mcpServers" in doc:
+        if not isinstance(doc["mcpServers"], dict):
+            raise ValueError("Invalid mcp.json: 'mcpServers' must be an object.")
+        doc["mcpServers"] = dict(doc["mcpServers"])
+    elif "servers" in doc:
+        if not isinstance(doc["servers"], dict):
+            raise ValueError("Invalid mcp.json: 'servers' must be an object.")
+        doc["mcpServers"] = dict(doc.pop("servers"))
+    else:
+        doc["mcpServers"] = {}
+    return doc
+
+
+def save_mcp_server_entry(
+    config_path: Path,
+    name: str,
+    entry: Mapping[str, Any],
+) -> MCPServerConfig:
+    """Validate and atomically upsert an MCP server declaration into ~/.personal-agent/mcp.json."""
+    clean_name = validate_mcp_server_name(name)
+    doc = load_raw_mcp_document(config_path)
+    servers: dict[str, Any] = doc["mcpServers"]
+    existing_raw = servers.get(clean_name) if isinstance(servers.get(clean_name), dict) else {}
+
+    raw_transport = str(entry.get("transport", "")).strip().lower()
+    command = str(entry.get("command", "")).strip()
+    url = str(entry.get("url", "")).strip()
+    if not raw_transport:
+        raw_transport = "http" if url and not command else "stdio"
+    if raw_transport not in {"stdio", "http"}:
+        raise ValueError(f"Unsupported MCP transport '{raw_transport}' (expected 'stdio' or 'http').")
+    if raw_transport == "stdio" and not command:
+        raise ValueError("Stdio MCP server requires a non-empty 'command'.")
+    if raw_transport == "http":
+        if not url:
+            raise ValueError("HTTP MCP server requires a non-empty 'url'.")
+        if not (url.startswith("http://") or url.startswith("https://")):
+            raise ValueError("HTTP MCP server 'url' must start with http:// or https://.")
+
+    raw_args = entry.get("args", [])
+    if isinstance(raw_args, str):
+        args_list = [part for part in raw_args.split() if part]
+    elif isinstance(raw_args, list):
+        args_list = [str(a) for a in raw_args if str(a) != ""]
+    else:
+        raise ValueError("'args' must be a list of strings.")
+
+    def _clean_str_map(field_name: str, existing_map: dict[str, Any]) -> dict[str, str]:
+        raw_map = entry.get(field_name, {})
+        if raw_map is None:
+            return {}
+        if not isinstance(raw_map, dict):
+            raise ValueError(f"'{field_name}' must be a JSON object of string key/value pairs.")
+        out: dict[str, str] = {}
+        for k, v in raw_map.items():
+            ck = str(k).strip()
+            if not ck:
+                continue
+            cv = str(v)
+            if cv == INLINE_SECRET_REDACTED and isinstance(existing_map.get(ck), str):
+                out[ck] = existing_map[ck]
+            else:
+                out[ck] = cv
+        return out
+
+    existing_env = existing_raw.get("env") if isinstance(existing_raw.get("env"), dict) else {}
+    existing_headers = existing_raw.get("headers") if isinstance(existing_raw.get("headers"), dict) else {}
+    env = _clean_str_map("env", existing_env)
+    headers = _clean_str_map("headers", existing_headers)
+
+    cwd = str(entry.get("cwd", "")).strip()
+    prefix_raw = str(entry.get("prefix", "")).strip()
+    prefix = prefix_raw or clean_name
+    enabled = _parse_bool(entry.get("enabled", True), default=True)
+    raw_names = entry["names"] if "names" in entry else existing_raw.get("names")
+    names_list: list[str] | None = None
+    if isinstance(raw_names, list):
+        cleaned_names = [str(n).strip() for n in raw_names if str(n).strip()]
+        names_list = cleaned_names or None
+    raw_timeout = entry["init_timeout"] if "init_timeout" in entry else existing_raw.get("init_timeout", 15.0)
+    try:
+        init_timeout = max(1.0, min(120.0, float(raw_timeout)))
+    except (TypeError, ValueError) as exc:
+        raise ValueError("'init_timeout' must be a number between 1 and 120.") from exc
+
+    allow_unsafe = (
+        _parse_bool(entry["allow_unsafe_browser_state"], default=False)
+        if "allow_unsafe_browser_state" in entry
+        else _parse_bool(existing_raw.get("allow_unsafe_browser_state", False), default=False)
+    )
+
+    stored_entry: dict[str, Any] = {
+        "transport": raw_transport,
+        "prefix": prefix,
+        "enabled": enabled,
+    }
+    if raw_transport == "stdio":
+        stored_entry["command"] = command
+        if args_list:
+            stored_entry["args"] = args_list
+        if cwd:
+            stored_entry["cwd"] = cwd
+        if env:
+            stored_entry["env"] = env
+    else:
+        stored_entry["url"] = url
+        if headers:
+            stored_entry["headers"] = headers
+    if names_list is not None:
+        stored_entry["names"] = names_list
+    if init_timeout != 15.0:
+        stored_entry["init_timeout"] = init_timeout
+    if allow_unsafe:
+        stored_entry["allow_unsafe_browser_state"] = True
+
+    servers[clean_name] = stored_entry
+    _atomic_write_json(config_path, doc, restrict_mode=False)
+
+    return MCPServerConfig(
+        name=clean_name,
+        transport=raw_transport,  # type: ignore[arg-type]
+        command=command if raw_transport == "stdio" else "",
+        args=tuple(args_list) if raw_transport == "stdio" else (),
+        env=env if raw_transport == "stdio" else {},
+        cwd=cwd if raw_transport == "stdio" else "",
+        url=url if raw_transport == "http" else "",
+        headers=headers if raw_transport == "http" else {},
+        prefix=prefix,
+        names=tuple(names_list) if names_list is not None else None,
+        enabled=enabled,
+        init_timeout=init_timeout,
+        allow_unsafe_browser_state=allow_unsafe,
+    )
+
+
+def delete_mcp_server_entry(config_path: Path, name: str) -> bool:
+    """Remove an MCP server declaration from ~/.personal-agent/mcp.json."""
+    clean_name = validate_mcp_server_name(name)
+    if not config_path.is_file():
+        return False
+    doc = load_raw_mcp_document(config_path)
+    servers: dict[str, Any] = doc["mcpServers"]
+    if clean_name not in servers:
+        return False
+    servers.pop(clean_name, None)
+    _atomic_write_json(config_path, doc, restrict_mode=False)
+    return True
+
+
 @dataclass(frozen=True, slots=True)
 class MCPServerStatus:
     name: str
@@ -440,11 +870,13 @@ class MCPManagerExtension:
         self,
         *,
         config_path: Path,
+        secrets_path: Path | None = None,
         permission_gate: Any | None = None,
         connector: MCPConnector | None = None,
         reserved_tool_names: Iterable[str] = (),
     ) -> None:
         self.config_path = config_path
+        self.secrets_path = secrets_path if secrets_path is not None else (config_path.parent / "mcp_secrets.json")
         self.permission_gate = permission_gate
         self._connector: MCPConnector = connector or _default_connector
         self._reserved_tool_names = frozenset(reserved_tool_names)
@@ -488,6 +920,7 @@ class MCPManagerExtension:
                                 logger.warning("Error closing prior MCP exit stack during reload: %s", close_exc)
                                 self.statuses = []
                         configs, diagnostics = load_mcp_configs(self.config_path)
+                        secrets_map = load_mcp_secrets(self.secrets_path)
                         new_diagnostics = list(diagnostics)
                         new_statuses: list[MCPServerStatus] = []
                         new_tools: list[Tool] = []
@@ -512,7 +945,15 @@ class MCPManagerExtension:
                                             MCPServerStatus(cfg.name, cfg.transport, "error", detail=detail)
                                         )
                                         continue
-                                    raw_tools = await stack.enter_async_context(self._connector(effective_cfg))
+                                    resolved_cfg, secret_notes = resolve_mcp_config_secrets(effective_cfg, secrets_map)
+                                    new_diagnostics.extend(secret_notes)
+                                    if resolved_cfg is None:
+                                        detail = secret_notes[0] if secret_notes else "missing required MCP secret"
+                                        new_statuses.append(
+                                            MCPServerStatus(cfg.name, cfg.transport, "error", detail=detail)
+                                        )
+                                        continue
+                                    raw_tools = await stack.enter_async_context(self._connector(resolved_cfg))
                                     exposed: list[str] = []
                                     for raw_tool in raw_tools:
                                         if raw_tool.name in self._reserved_tool_names:
@@ -544,7 +985,7 @@ class MCPManagerExtension:
                                         )
                                     )
                                 except Exception as exc:
-                                    msg = f"{type(exc).__name__}: {exc}"
+                                    msg = _scrub_secret_values(f"{type(exc).__name__}: {exc}", secrets_map.values())
                                     logger.warning("Failed to connect MCP server '%s': %s", cfg.name, msg)
                                     new_diagnostics.append(f"MCP '{cfg.name}': {msg}")
                                     new_statuses.append(
@@ -596,13 +1037,44 @@ class MCPManagerExtension:
             self.statuses = []
             self._initialized = False
 
-    def tools_for_gate(self, permission_gate: Any | None) -> list[Tool]:
-        """Return MCP tools wrapped with a caller-specific PermissionGate over the shared connection pool."""
+    def tools_for_gate(
+        self,
+        permission_gate: Any | None,
+        *,
+        server_names: Iterable[str] | None = None,
+    ) -> list[Tool]:
+        """Return MCP tools wrapped with a caller-specific PermissionGate, optionally filtered by server names."""
+        if server_names is None:
+            if permission_gate is self.permission_gate:
+                return list(self.tools)
+            return [
+                _wrap_mcp_tool(raw_tool, server_name=server_name, permission_gate=permission_gate)
+                for server_name, raw_tool in self._raw_tools
+            ]
+        allowed = {str(name).strip().lower() for name in server_names if str(name).strip()}
+        if not allowed:
+            return []
         if permission_gate is self.permission_gate:
-            return list(self.tools)
+            return [
+                t for t in self.tools if str(getattr(t, "mcp_server", "")).strip().lower() in allowed
+            ]
         return [
             _wrap_mcp_tool(raw_tool, server_name=server_name, permission_gate=permission_gate)
             for server_name, raw_tool in self._raw_tools
+            if server_name.strip().lower() in allowed
+        ]
+
+    def connected_server_summaries(self) -> list[dict[str, Any]]:
+        """Return compact summaries of connected MCP servers (server name, transport, tool count/names)."""
+        return [
+            {
+                "name": s.name,
+                "transport": s.transport,
+                "tool_count": len(s.tool_names),
+                "tool_names": list(s.tool_names),
+            }
+            for s in self.statuses
+            if s.state == "connected"
         ]
 
     async def ensure_initialized(self) -> None:
