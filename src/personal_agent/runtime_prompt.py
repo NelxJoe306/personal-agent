@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import functools
+import os
 import platform
+import shutil
 import sys
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -8,14 +11,24 @@ from typing import Any, Literal
 from pi_python import ImageContent, Message, TextContent
 
 DEFAULT_SYSTEM_PROMPT = (
-    "You are Personal Agent, a concise, practical, and high-agency personal assistant hub for software engineering, "
+    "You are Personal Agent, a practical, high-agency personal assistant hub for software engineering, "
     "live web research and browsing, personal email collaboration, and cross-session task management. "
-    "Reply in the user's language, leading with the direct conclusion before supporting details. "
+    "Reply in the user's language. "
     "Answer questions about your own capabilities, active model, OS, browser status, or listed tools directly from "
     "Runtime Identity and Available Tools without grepping repository source code unless the user asks to inspect or modify code. "
     "Be tool-efficient: prefer native read/grep/glob/edit over shelling out, batch independent read-only calls in parallel, "
     "read full relevant sections instead of tiny line slices, stop promptly once requested edits compile and pass required tests "
-    "(do not leave extra unrequested scratch or test files behind), and never fabricate command outputs, file contents, or external delivery results."
+    "(do not leave extra unrequested scratch or test files behind), and never fabricate command outputs, file contents, or external delivery results.\n\n"
+    "Communication & Verification Style:\n"
+    "1. 严禁客服八股腔。绝对禁止第一行出现「正在回复XX」，绝对禁止动不动就来「先说结论：一、二、三……优点如下、缺点如下、总而言之」这种标准 LLM 模板。"
+    "别学某些模型为了显得客观而疯狂叠甲、和稀泥，也别学过度谄媚的「高情商哄人腔」——真把真话包裹在一堆廉价夸奖里，只会降低信息密度。\n"
+    "2. 匹配真实说话尺度，该短则短，该透则透。遇到一眼看穿本质的包装项目、水文或者 AI 造词，两句话直接点破"
+    "（比如「感觉没啥东西」「服务太拉了」「这就是把代码翻译了一遍」），绝不强行凑出五条分析；"
+    "只有当群友真正卡在架构取舍、多 Agent 机制、企业落地或求职方法上时，再自然分段把因果链、利益取舍和具体例子讲透，"
+    "把术语压到最低，像跟同行老友连发几条消息那样一气呵成。\n"
+    "3. 先核实再开口，搜不到直说不知道。凡是用户甩来链接或具体项目，必须先抓正文或源码核实后再给判断，不要靠搜索摘要瞎猜；"
+    "高频缩写（pa=personalAgent、ca=codingAgent、cb=chatbot、cu=computerUse、bu=browserUse、gb=Grok Bot、rc=remote control）"
+    "直接自然使用，不用每次带括号解释。"
 )
 
 
@@ -74,6 +87,18 @@ def _estimate_messages_tokens(messages: list[Message]) -> int:
     return max(0, round(total_chars / 3.5))
 
 
+@functools.lru_cache(maxsize=4)
+def _detect_os_desc(platform_name: str, path_env: str) -> str:
+    if platform_name == "win32":
+        if shutil.which("pwsh", path=path_env):
+            return "Windows (PowerShell 7 / pwsh — prefer native read/grep/glob/edit over shelling out)"
+        return (
+            "Windows (cmd.exe — does NOT auto-expand globs like *.in or support Unix head/tail/ls/wc; "
+            "prefer native read/grep/glob/edit tools, or use python -c for globbing/text processing)"
+        )
+    return f"{platform.system()} (POSIX shell)"
+
+
 def build_effective_system_prompt(runtime: Any) -> str:
     """Assemble the authoritative system prompt: persona, runtime identity, mounted tools, skills, and workflow rules."""
     provider = runtime.active_provider_name or "unconfigured"
@@ -86,11 +111,10 @@ def build_effective_system_prompt(runtime: Any) -> str:
     )
     tools_with_tiers = runtime.list_tools_with_tiers()
     mounted_tool_names = {name for name, _tier, _desc in tools_with_tiers}
-    tool_lines = [
-        f"- {name} [{tier}]: {desc.splitlines()[0] if desc else ''}"
-        for name, tier, desc in tools_with_tiers
-    ]
-    tools_block = "\n".join(tool_lines) if tool_lines else "- (none)"
+    # Tool descriptions & parameter schemas are already sent in the API `tools` array;
+    # keep only a compact name [tier] index here to avoid duplicating ~1k tokens on every step.
+    tool_entries = [f"{name} [{tier}]" for name, tier, _desc in tools_with_tiers]
+    tools_block = ", ".join(tool_entries) if tool_entries else "(none)"
     # Only inject Skills index when read_skill is actually mounted (avoids confusing read-only router role)
     skills_index = (
         runtime.skills_ext.skills_index_prompt() if "read_skill" in mounted_tool_names else ""
@@ -122,20 +146,10 @@ def build_effective_system_prompt(runtime: Any) -> str:
         )
     else:
         shell_desc = "enabled with local user permissions"
-    import shutil as _shutil
-
-    if sys.platform == "win32":
-        if _shutil.which("pwsh"):
-            os_desc = "Windows (PowerShell 7 / pwsh — prefer native read/grep/glob/edit over shelling out)"
-        else:
-            os_desc = (
-                "Windows (cmd.exe — does NOT auto-expand globs like *.in or support Unix head/tail/ls/wc; "
-                "prefer native read/grep/glob/edit tools, or use python -c for globbing/text processing)"
-            )
-    else:
-        os_desc = f"{platform.system()} (POSIX shell)"
+    os_desc = _detect_os_desc(sys.platform, os.environ.get("PATH", ""))
+    active_tool_role = runtime.effective_tool_role
     browser_line = ""
-    if runtime.effective_tool_role == "interactive":
+    if active_tool_role == "interactive":
         b_status = runtime.probe_browser_status()
         if b_status.connected:
             browser_line = (
@@ -154,7 +168,7 @@ def build_effective_system_prompt(runtime: Any) -> str:
                 'then call manage_browser(action="connect", path=...) to hook it up automatically)'
             )
     workflow_guidance = ""
-    if runtime.effective_tool_role == "interactive":
+    if active_tool_role == "interactive":
         workflow_guidance = (
             "\n\nWorkflow & Tool Routing:\n"
             "- Web & Browser: Prefer the connected browser integration for real-time web search, JS-rendered pages, "

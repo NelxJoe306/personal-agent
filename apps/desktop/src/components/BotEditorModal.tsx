@@ -28,6 +28,8 @@ interface BotEditorModalProps {
   onDeleteBot?: (botId: string) => Promise<void>;
 }
 
+const MAX_BOT_PERSONA_CHARS = 12000;
+
 export function BotEditorModal({
   open,
   conn,
@@ -239,13 +241,23 @@ export function BotEditorModal({
           </div>
 
           <div>
-            <label className="mb-1 block text-[#8ea1b5]">人设与专属指令（共享全局长期记忆）</label>
+            <div className="mb-1 flex items-center justify-between">
+              <label className="block text-[#8ea1b5]">人设与专属指令（共享全局长期记忆）</label>
+              <span
+                className={`text-[11px] tabular-nums ${
+                  persona.length >= MAX_BOT_PERSONA_CHARS ? "text-amber-400" : "text-[#6c7f93]"
+                }`}
+              >
+                {persona.length} / {MAX_BOT_PERSONA_CHARS}
+              </span>
+            </div>
             <textarea
-              rows={3}
+              rows={6}
+              maxLength={MAX_BOT_PERSONA_CHARS}
               value={persona}
               onChange={(e) => setPersona(e.target.value)}
               placeholder="描述这个 Bot 的说话风格、擅长领域和工作习惯..."
-              className="w-full resize-none rounded-xl border border-[#22303c] bg-[#0e1621] px-3 py-2 text-white outline-none focus:border-[#5288c1]"
+              className="w-full resize-y rounded-xl border border-[#22303c] bg-[#0e1621] px-3 py-2 text-white outline-none focus:border-[#5288c1]"
             />
           </div>
 

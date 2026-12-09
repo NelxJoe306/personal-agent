@@ -27,6 +27,7 @@ VALID_AVATAR_SHAPES: tuple[AvatarShape, ...] = (
     "clover",
 )
 _AVATAR_ARTIFACT_RE = re.compile(r"^art_[0-9a-f]{16}$")
+MAX_BOT_PERSONA_CHARS = 12_000
 logger = logging.getLogger(__name__)
 
 
@@ -130,7 +131,7 @@ class BotProfile:
             avatar_shape=shape,
             avatar_color=str(raw.get("avatar_color") or "#1e293b").strip()[:24] or "#1e293b",
             avatar_artifact_id=art_id,
-            persona=str(raw.get("persona") or "").strip()[:2000],
+            persona=str(raw.get("persona") or "").strip()[:MAX_BOT_PERSONA_CHARS],
             session_id=str(raw.get("session_id") or "").strip(),
             pinned=bool(raw.get("pinned", False)),
             receives_push=bool(raw.get("receives_push", False)),
@@ -403,7 +404,7 @@ class BotStore:
                 tagline=tagline.strip()[:120],
                 avatar_shape=shape,
                 avatar_color=avatar_color.strip()[:24] or "#3b82f6",
-                persona=persona.strip()[:2000],
+                persona=persona.strip()[:MAX_BOT_PERSONA_CHARS],
                 session_id=rec.id,
                 pinned=bool(pinned),
                 receives_push=bool(receives_push),
@@ -452,7 +453,7 @@ class BotStore:
             if "avatar_artifact_id" in updates:
                 target.avatar_artifact_id = validate_avatar_artifact_id(str(updates["avatar_artifact_id"] or ""))
             if "persona" in updates:
-                target.persona = str(updates["persona"] or "").strip()[:2000]
+                target.persona = str(updates["persona"] or "").strip()[:MAX_BOT_PERSONA_CHARS]
             if "pinned" in updates:
                 want_pin = bool(updates["pinned"])
                 if want_pin:

@@ -179,6 +179,7 @@ class AgentRuntime(_RuntimeMemoryAndFilesMixin):
         self.config: AppConfig = load_config(self.paths)
         self.timeouts: RuntimeTimeouts = self.config.timeouts
         self.browser_registry: BrowserRegistry = browser_registry or BrowserRegistry()
+        self._browser_status_cache: dict[tuple[str, BrowserConfig | None], BrowserStatus] = {}
         if self.config.browser is not None and self.config.browser.binary_dir:
             ensure_binary_dir_on_path(self.config.browser.binary_dir)
         self.store = SQLiteSessionStore(self.paths.database_path, workspace=self.cwd)
@@ -536,9 +537,21 @@ class AgentRuntime(_RuntimeMemoryAndFilesMixin):
                 paths.append(sp)
         return paths
 
-    def probe_browser_status(self, adapter_name: str | None = None) -> BrowserStatus:
-        name = adapter_name or (self.config.browser.adapter if self.config.browser else "ego_lite")
-        return self.browser_registry.get(name).probe(self.config.browser)
+    def invalidate_browser_status_cache(self) -> None:
+        self._browser_status_cache.clear()
+
+    def probe_browser_status(
+        self, adapter_name: str | None = None, *, force_refresh: bool = False
+    ) -> BrowserStatus:
+        name = (adapter_name or (self.config.browser.adapter if self.config.browser else "ego_lite")).strip().lower()
+        cache_key = (name, self.config.browser)
+        if not force_refresh:
+            cached = self._browser_status_cache.get(cache_key)
+            if cached is not None:
+                return cached
+        status = self.browser_registry.get(name).probe(self.config.browser)
+        self._browser_status_cache[cache_key] = status
+        return status
 
     def connect_browser(self, browser_cfg: BrowserConfig) -> BrowserStatus:
         def _apply(cfg: AppConfig) -> bool:
@@ -546,12 +559,13 @@ class AgentRuntime(_RuntimeMemoryAndFilesMixin):
             return True
 
         self.config = update_config(self.paths, _apply, initial=self.config)
+        self.invalidate_browser_status_cache()
         if browser_cfg.binary_dir:
             ensure_binary_dir_on_path(browser_cfg.binary_dir)
         self.skills_ext.set_extra_skill_paths(self._configured_extra_skill_paths(self.config))
         self.skills_ext.reload()
         self._rebuild_agent_tools()
-        return self.probe_browser_status(browser_cfg.adapter)
+        return self.probe_browser_status(browser_cfg.adapter, force_refresh=True)
 
     def disconnect_browser(self) -> BrowserStatus:
         prev_adapter = self.config.browser.adapter if self.config.browser else "ego_lite"
@@ -561,10 +575,11 @@ class AgentRuntime(_RuntimeMemoryAndFilesMixin):
             return True
 
         self.config = update_config(self.paths, _clear, initial=self.config)
+        self.invalidate_browser_status_cache()
         self.skills_ext.set_extra_skill_paths(self._configured_extra_skill_paths(self.config))
         self.skills_ext.reload()
         self._rebuild_agent_tools()
-        return self.probe_browser_status(prev_adapter)
+        return self.probe_browser_status(prev_adapter, force_refresh=True)
 
     def reload_mail_config(self) -> MailConfig:
         """Hot-reload ~/.personal-agent/mail.json unless a MailConfig was explicitly injected."""
@@ -1078,6 +1093,7 @@ class AgentRuntime(_RuntimeMemoryAndFilesMixin):
             self.config.extra_skill_paths = []
             self.config.browser = None
             self.skills_ext.set_extra_skill_paths(())
+        self.invalidate_browser_status_cache()
         skills, prompts, skill_diags = self.skills_ext.reload()
         statuses = await self.mcp_ext.reload() if self._owns_mcp_ext else list(self.mcp_ext.statuses)
         self._rebuild_agent_tools()
