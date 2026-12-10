@@ -478,3 +478,31 @@ def test_commands_escape_dynamic_rich_markup() -> None:
         if res.output_markup:
             rendered = render_rich_markup(res.output)
             assert rendered is not None
+
+
+@pytest.mark.asyncio
+async def test_shell_timeout_terminates_child_after_parent_exits(tmp_path: Path) -> None:
+    import shlex
+    import subprocess
+
+    marker = tmp_path / "child-finished"
+    started = tmp_path / "child-started"
+    executable = getattr(sys, "_base_executable", sys.executable)
+    child = (
+        "from pathlib import Path; import time; "
+        f"Path({str(started)!r}).touch(); time.sleep(2.0); Path({str(marker)!r}).touch()"
+    )
+    script = tmp_path / "fixture.py"
+    script.write_text(
+        f"import subprocess\nsubprocess.Popen([{executable!r}, '-c', {child!r}])\n",
+        encoding="utf-8",
+    )
+    args = [executable, str(script)]
+    command = subprocess.list2cmdline(args) if os.name == "nt" else shlex.join(args)
+    if os.name == "nt" and shutil.which("pwsh") and command.startswith('"'):
+        command = f"& {command}"
+    bash = next(tool for tool in tools_mod.create_coding_tools(tmp_path) if tool.name == "bash")
+    assert await bash(command, timeout_seconds=1) == "exit_code=timeout (1s)"
+    assert started.exists()
+    await asyncio.sleep(2.0)
+    assert not marker.exists()
