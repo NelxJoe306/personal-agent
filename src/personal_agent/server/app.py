@@ -29,6 +29,7 @@ from ..daemon import (
     load_daemon_config,
 )
 from ..daemon.router import EventRouter
+from ..feeds import BriefingScheduler
 from ..mail import MailEventIngestor
 from ..runtime import AgentRuntime
 from .approvals import ApprovalBroker
@@ -173,6 +174,30 @@ def create_server_app(
         transport=runtime._web_transport,
         dns_resolver=runtime._web_dns_resolver,
     )
+    briefing_scheduler = BriefingScheduler(
+        runtime=runtime,
+        daemon_store=runtime.daemon_store,
+        feeds_config_path=runtime.paths.feeds_config_path,
+        get_target_session_id=_resolve_push_session_id,
+        notifiers=wakeup_notifiers,
+        on_subagent_event=runtime._emit_subagent_event,
+        next_subagent_index=runtime._next_subagent_index,
+    )
+
+    def _trigger_briefing_from_tool(job: Any) -> dict[str, Any]:
+        started, _t = briefing_scheduler.trigger_job(job, reason="manual")
+        return {
+            "status": "started" if started else "already_running",
+            "job_id": job.id,
+            "name": job.name,
+            "message": (
+                f"已启动后台 Worker 查询「{job.name}」，完成后会自动推送到对话中。"
+                if started
+                else f"「{job.name}」正在后台查询中，请稍候。"
+            ),
+        }
+
+    runtime._briefing_trigger_hook = _trigger_briefing_from_tool
     webhook_processor = WebhookProcessor(
         sources=cfg.webhook_sources,
         delivery_store=webhook_store,
@@ -600,6 +625,7 @@ def create_server_app(
             runtime=runtime,
             feeds_store=feeds_store,
             wakeup=wakeup_coordinator,
+            briefing_scheduler=briefing_scheduler,
             require_auth=_require_auth,
         ),
         Route("/api/chat/send", api_chat_send, methods=["POST"]),
@@ -616,9 +642,16 @@ def create_server_app(
     async def _lifespan(_app: Starlette) -> AsyncIterator[None]:
         daemon_stop: asyncio.Event | None = None
         daemon_task: asyncio.Task[None] | None = None
+        briefing_stop: asyncio.Event | None = None
+        briefing_task: asyncio.Task[None] | None = None
 
         if cfg.embedded_daemon:
             daemon_stop = asyncio.Event()
+            briefing_stop = asyncio.Event()
+            briefing_task = asyncio.create_task(
+                briefing_scheduler.run_loop(briefing_stop),
+                name="server:briefing-scheduler",
+            )
 
             async def _tail_notifications(stop_ev: asyncio.Event) -> None:
                 seen_ids = {n.id for n in runtime.daemon_store.list_notifications(limit=100)}
@@ -700,6 +733,17 @@ def create_server_app(
         try:
             yield
         finally:
+            if briefing_stop is not None:
+                briefing_stop.set()
+            if briefing_task is not None and not briefing_task.done():
+                try:
+                    await asyncio.wait_for(asyncio.shield(briefing_task), timeout=2.0)
+                except TimeoutError:
+                    briefing_task.cancel()
+                    await asyncio.gather(briefing_task, return_exceptions=True)
+                except Exception:
+                    pass
+            await briefing_scheduler.aclose()
             if daemon_stop is not None:
                 daemon_stop.set()
             if daemon_task is not None:
@@ -775,6 +819,7 @@ def create_server_app(
     app.state.bot_store = bot_store
     app.state.feeds_store = feeds_store
     app.state.wakeup_coordinator = wakeup_coordinator
+    app.state.briefing_scheduler = briefing_scheduler
     return app
 
 

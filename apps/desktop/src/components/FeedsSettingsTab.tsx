@@ -3,7 +3,13 @@
 import React, { useCallback, useEffect, useState } from "react";
 import {
   AlertCircle,
+  CalendarClock,
+  ChevronDown,
+  ChevronRight,
+  Edit3,
   ExternalLink,
+  Loader2,
+  Play,
   Plus,
   RefreshCw,
   Rss,
@@ -11,14 +17,19 @@ import {
   Trash2,
 } from "lucide-react";
 import {
+  deleteBriefingJob,
   deleteFeedSource,
   fetchFeedsSnapshot,
+  runBriefingJobNow,
   syncFeedsNow,
   triggerLifecycleWakeup,
   updateFeedsSettings,
+  upsertBriefingJob,
   upsertFeedSource,
 } from "@/lib/api";
 import type {
+  BriefingJobSummary,
+  BriefingScheduleKind,
   ConnectionInfo,
   FeedKind,
   FeedPresetTemplate,
@@ -33,14 +44,34 @@ interface FeedsSettingsTabProps {
 }
 
 const COOLDOWN_OPTIONS = [15, 30, 60, 120] as const;
+const WEEKDAY_LABELS = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"] as const;
+
+function formatScheduleBadge(job: BriefingJobSummary): string {
+  if (job.schedule_kind === "weekly") {
+    const wd = WEEKDAY_LABELS[job.weekday] ?? "周一";
+    return `每${wd} ${job.time_of_day}`;
+  }
+  return `每天 ${job.time_of_day}`;
+}
 
 export function FeedsSettingsTab({ conn, onError, onInfo }: FeedsSettingsTabProps) {
   const [snap, setSnap] = useState<FeedsSnapshotResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [busyAction, setBusyAction] = useState(false);
 
-  // Add/edit source form
-  const [showForm, setShowForm] = useState(false);
+  // Briefing job create/edit form
+  const [showBriefingForm, setShowBriefingForm] = useState(false);
+  const [bId, setBId] = useState("");
+  const [bName, setBName] = useState("");
+  const [bScheduleKind, setBScheduleKind] = useState<BriefingScheduleKind>("daily");
+  const [bTime, setBTime] = useState("07:00");
+  const [bWeekday, setBWeekday] = useState(0);
+  const [bCatchUp, setBCatchUp] = useState(true);
+  const [bContent, setBContent] = useState("");
+
+  // Collapsible legacy RSS section
+  const [rssOpen, setRssOpen] = useState(false);
+  const [showRssForm, setShowRssForm] = useState(false);
   const [formId, setFormId] = useState("");
   const [formName, setFormName] = useState("");
   const [formKind, setFormKind] = useState<FeedKind>("rss");
@@ -64,16 +95,131 @@ export function FeedsSettingsTab({ conn, onError, onInfo }: FeedsSettingsTabProp
     void loadSnapshot();
   }, [loadSnapshot]);
 
-  const applyPreset = (preset: FeedPresetTemplate) => {
-    setFormId(preset.default_id);
-    setFormName(preset.default_name);
-    setFormKind(preset.kind);
-    setFormUrl(preset.default_url);
-    setFormPlaceholder(preset.placeholder);
-    setFormTags(preset.tags.join(", "));
-    setShowForm(true);
+  // Poll gently while any briefing Worker is running so status flips to done automatically
+  const hasRunningBriefing = Boolean(snap?.briefings?.some((b) => b.running));
+  useEffect(() => {
+    if (!hasRunningBriefing) return;
+    const timer = setInterval(() => {
+      void fetchFeedsSnapshot(conn, 20)
+        .then(setSnap)
+        .catch(() => {});
+    }, 3000);
+    return () => clearInterval(timer);
+  }, [conn, hasRunningBriefing]);
+
+  const openNewBriefing = () => {
+    setBId("");
+    setBName("");
+    setBScheduleKind("daily");
+    setBTime("07:00");
+    setBWeekday(0);
+    setBCatchUp(true);
+    setBContent("");
+    setShowBriefingForm(true);
     onError("");
     onInfo("");
+  };
+
+  const openEditBriefing = (job: BriefingJobSummary) => {
+    setBId(job.id);
+    setBName(job.name);
+    setBScheduleKind(job.schedule_kind);
+    setBTime(job.time_of_day);
+    setBWeekday(job.weekday);
+    setBCatchUp(job.catch_up_on_wakeup);
+    setBContent(job.content);
+    setShowBriefingForm(true);
+    onError("");
+    onInfo("");
+  };
+
+  const handleSaveBriefing = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (busyAction) return;
+    if (!bName.trim() || !bContent.trim()) {
+      onError("请填写简报名称和订阅源/查询规则内容。");
+      return;
+    }
+    setBusyAction(true);
+    onError("");
+    try {
+      const next = await upsertBriefingJob(conn, {
+        id: bId.trim() || undefined,
+        name: bName.trim(),
+        schedule_kind: bScheduleKind,
+        time_of_day: bTime.trim() || "08:00",
+        weekday: bWeekday,
+        enabled: true,
+        catch_up_on_wakeup: bCatchUp,
+        content: bContent.trim(),
+      });
+      setSnap(next);
+      setShowBriefingForm(false);
+      onInfo(`已保存定时简报「${bName.trim()}」。`);
+    } catch (err) {
+      onError(err instanceof Error ? err.message : "保存定时简报失败");
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
+  const handleToggleBriefing = async (job: BriefingJobSummary) => {
+    if (busyAction) return;
+    setBusyAction(true);
+    onError("");
+    try {
+      const next = await upsertBriefingJob(conn, {
+        id: job.id,
+        name: job.name,
+        schedule_kind: job.schedule_kind,
+        time_of_day: job.time_of_day,
+        weekday: job.weekday,
+        enabled: !job.enabled,
+        catch_up_on_wakeup: job.catch_up_on_wakeup,
+        content: job.content,
+      });
+      setSnap(next);
+    } catch (err) {
+      onError(err instanceof Error ? err.message : "切换状态失败");
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
+  const handleDeleteBriefing = async (job: BriefingJobSummary) => {
+    if (busyAction) return;
+    setBusyAction(true);
+    onError("");
+    try {
+      const next = await deleteBriefingJob(conn, job.id);
+      setSnap(next);
+      if (bId === job.id) setShowBriefingForm(false);
+      onInfo(`已删除定时简报「${job.name}」。`);
+    } catch (err) {
+      onError(err instanceof Error ? err.message : "删除失败");
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
+  const handleRunBriefingNow = async (job: BriefingJobSummary) => {
+    if (busyAction) return;
+    setBusyAction(true);
+    onError("");
+    onInfo("");
+    try {
+      const res = await runBriefingJobNow(conn, job.id);
+      setSnap(res);
+      onInfo(
+        res.status === "started"
+          ? `已启动后台 Worker 查询「${job.name}」，完成后会自动推送到主对话（可在后台任务面板查看进度）。`
+          : `「${job.name}」正在后台查询中。`
+      );
+    } catch (err) {
+      onError(err instanceof Error ? err.message : "启动查询失败");
+    } finally {
+      setBusyAction(false);
+    }
   };
 
   const handleToggleDaily = async () => {
@@ -85,7 +231,7 @@ export function FeedsSettingsTab({ conn, onError, onInfo }: FeedsSettingsTabProp
         daily_brief_enabled: !snap.daily_brief_enabled,
       });
       setSnap(next);
-      onInfo(next.daily_brief_enabled ? "已开启每日首开自动简报。" : "已关闭每日首开自动简报。");
+      onInfo(next.daily_brief_enabled ? "已开启唤醒自动检查。" : "已关闭唤醒自动检查。");
     } catch (err) {
       onError(err instanceof Error ? err.message : "更新设置失败");
     } finally {
@@ -100,7 +246,7 @@ export function FeedsSettingsTab({ conn, onError, onInfo }: FeedsSettingsTabProp
     try {
       const next = await updateFeedsSettings(conn, { cooldown_minutes: minutes });
       setSnap(next);
-      onInfo(`重连增量检查冷却时间已设为 ${minutes} 分钟。`);
+      onInfo(`重连冷却时间已设为 ${minutes} 分钟。`);
     } catch (err) {
       onError(err instanceof Error ? err.message : "更新冷却时间失败");
     } finally {
@@ -117,40 +263,45 @@ export function FeedsSettingsTab({ conn, onError, onInfo }: FeedsSettingsTabProp
       const res = await triggerLifecycleWakeup(conn, "manual", true);
       await loadSnapshot();
       if (res.status === "delivered") {
-        onInfo(
-          `已生成并推送「${res.briefing_title}」（邮件 ${res.total_emails} · 信息源 ${res.total_feed_items}）。`
-        );
+        onInfo(`已推送「${res.briefing_title}」（邮件 ${res.total_emails} · 订阅 ${res.total_feed_items}）。`);
       } else {
-        onInfo("已完成同步检查，当前没有新邮件、信息源更新或待处理任务（0 次模型调用）。");
+        onInfo("检查完成：当前无新邮件或待办（0 次模型调用）。");
       }
     } catch (err) {
-      onError(err instanceof Error ? err.message : "触发简报失败");
+      onError(err instanceof Error ? err.message : "检查失败");
     } finally {
       setBusyAction(false);
     }
+  };
+
+  const applyPreset = (preset: FeedPresetTemplate) => {
+    setFormId(preset.default_id);
+    setFormName(preset.default_name);
+    setFormKind(preset.kind);
+    setFormUrl(preset.default_url);
+    setFormPlaceholder(preset.placeholder);
+    setFormTags(preset.tags.join(", "));
+    setShowRssForm(true);
+    onError("");
+    onInfo("");
   };
 
   const handleSyncFeedsOnly = async () => {
     if (busyAction) return;
     setBusyAction(true);
     onError("");
-    onInfo("");
     try {
       const res = await syncFeedsNow(conn);
       setSnap(res);
-      const errCount = Object.keys(res.errors || {}).length;
-      onInfo(
-        `已检查 ${res.sources_checked} 个信息源，新增 ${res.new_items_count} 条` +
-          (errCount > 0 ? `（${errCount} 个源失败）` : "。")
-      );
+      onInfo(`已拉取 ${res.sources_checked} 个 RSS 源，新增 ${res.new_items_count} 条。`);
     } catch (err) {
-      onError(err instanceof Error ? err.message : "同步信息源失败");
+      onError(err instanceof Error ? err.message : "同步失败");
     } finally {
       setBusyAction(false);
     }
   };
 
-  const handleSaveSource = async (e: React.FormEvent) => {
+  const handleSaveRssSource = async (e: React.FormEvent) => {
     e.preventDefault();
     if (busyAction) return;
     const cleanUrl = formUrl.trim();
@@ -174,76 +325,268 @@ export function FeedsSettingsTab({ conn, onError, onInfo }: FeedsSettingsTabProp
           .filter(Boolean),
       });
       setSnap(next);
-      setShowForm(false);
+      setShowRssForm(false);
       setFormId("");
       setFormName("");
       setFormUrl("");
       setFormTags("");
-      onInfo(`已保存信息源「${cleanName}」。`);
+      onInfo(`已保存 RSS 源「${cleanName}」。`);
     } catch (err) {
-      onError(err instanceof Error ? err.message : "保存信息源失败");
+      onError(err instanceof Error ? err.message : "保存失败");
     } finally {
       setBusyAction(false);
     }
   };
 
-  const handleToggleSource = async (src: FeedSourceSummary) => {
-    if (busyAction) return;
-    setBusyAction(true);
-    onError("");
-    try {
-      const next = await upsertFeedSource(conn, {
-        id: src.id,
-        name: src.name,
-        kind: src.kind,
-        url: src.url,
-        enabled: !src.enabled,
-        max_items: src.max_items,
-        tags: src.tags,
-      });
-      setSnap(next);
-    } catch (err) {
-      onError(err instanceof Error ? err.message : "切换状态失败");
-    } finally {
-      setBusyAction(false);
-    }
-  };
-
-  const handleDeleteSource = async (src: FeedSourceSummary) => {
+  const handleDeleteRssSource = async (src: FeedSourceSummary) => {
     if (busyAction) return;
     setBusyAction(true);
     onError("");
     try {
       const next = await deleteFeedSource(conn, src.id);
       setSnap(next);
-      onInfo(`已删除信息源「${src.name}」。`);
+      onInfo(`已删除 RSS 源「${src.name}」。`);
     } catch (err) {
-      onError(err instanceof Error ? err.message : "删除信息源失败");
+      onError(err instanceof Error ? err.message : "删除失败");
     } finally {
       setBusyAction(false);
     }
   };
 
   if (loading && !snap) {
-    return <div className="py-8 text-center text-[#8ea1b5]">正在加载信息源与简报配置...</div>;
+    return <div className="py-8 text-center text-[#8ea1b5]">正在加载订阅与简报配置...</div>;
   }
+
+  const briefings = snap?.briefings || [];
+  const rssSources = snap?.sources || [];
 
   return (
     <div className="space-y-4">
-      {/* Wakeup & Daily Brief Controls */}
-      <div className="space-y-3 rounded-xl border border-[#22303c] bg-[#0e1621]/80 p-3.5">
+      {/* Main Section: Scheduled Natural-Language Briefings */}
+      <div className="space-y-2.5">
+        <div className="flex items-center justify-between gap-2">
+          <div>
+            <div className="font-semibold text-white">定时简报与订阅内容</div>
+            <div className="mt-0.5 text-[11px] text-[#8ea1b5]">
+              直接用自然语言写信息源、X 账号、排除名单与推送格式；到点自动派后台 Worker 查询并推送，也可以直接发消息让 Piro-bot 帮你修改。
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={openNewBriefing}
+            className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-[#2b5278] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#386996]"
+          >
+            <Plus className="h-3.5 w-3.5" />
+            新建简报
+          </button>
+        </div>
+
+        {/* Create / Edit Briefing Form */}
+        {showBriefingForm && (
+          <form
+            onSubmit={(e) => void handleSaveBriefing(e)}
+            className="space-y-2.5 rounded-xl border border-[#2b5278]/70 bg-[#0e1621] p-3.5"
+          >
+            <div className="grid grid-cols-12 gap-2">
+              <div className="col-span-5">
+                <label className="mb-1 block text-[11px] text-[#8ea1b5]">简报名称</label>
+                <input
+                  value={bName}
+                  onChange={(e) => setBName(e.target.value)}
+                  placeholder="如 AI 早报 / 夹夹日报 / AI 周报"
+                  className="w-full rounded-lg border border-[#22303c] bg-[#17212b] px-2.5 py-1.5 text-xs text-white outline-none focus:border-[#5288c1]"
+                />
+              </div>
+              <div className="col-span-3">
+                <label className="mb-1 block text-[11px] text-[#8ea1b5]">周期</label>
+                <select
+                  value={bScheduleKind}
+                  onChange={(e) => setBScheduleKind(e.target.value as BriefingScheduleKind)}
+                  className="w-full rounded-lg border border-[#22303c] bg-[#17212b] px-2 py-1.5 text-xs text-white outline-none focus:border-[#5288c1]"
+                >
+                  <option value="daily">每天</option>
+                  <option value="weekly">每周</option>
+                </select>
+              </div>
+              {bScheduleKind === "weekly" && (
+                <div className="col-span-2">
+                  <label className="mb-1 block text-[11px] text-[#8ea1b5]">星期</label>
+                  <select
+                    value={bWeekday}
+                    onChange={(e) => setBWeekday(Number(e.target.value))}
+                    className="w-full rounded-lg border border-[#22303c] bg-[#17212b] px-1.5 py-1.5 text-xs text-white outline-none focus:border-[#5288c1]"
+                  >
+                    {WEEKDAY_LABELS.map((lbl, idx) => (
+                      <option key={lbl} value={idx}>
+                        {lbl}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+              <div className={bScheduleKind === "weekly" ? "col-span-2" : "col-span-4"}>
+                <label className="mb-1 block text-[11px] text-[#8ea1b5]">时间</label>
+                <input
+                  type="time"
+                  value={bTime}
+                  onChange={(e) => setBTime(e.target.value)}
+                  className="w-full rounded-lg border border-[#22303c] bg-[#17212b] px-2 py-1.5 text-xs text-white outline-none focus:border-[#5288c1]"
+                />
+              </div>
+            </div>
+
+            <div>
+              <label className="mb-1 block text-[11px] text-[#8ea1b5]">
+                信息源、账号清单与推送规则（支持自由 Markdown）
+              </label>
+              <textarea
+                rows={7}
+                value={bContent}
+                onChange={(e) => setBContent(e.target.value)}
+                placeholder={
+                  "示例：\n- 资讯：TLDR AI、Hugging Face Blog、OpenAI News\n- X 重点账号（每人最多 3 条）：@poteto、@mattpocockuk\n- 排除账号：@xxx\n- 要求：只保留近 24 小时新动态，附原链接"
+                }
+                className="w-full resize-y rounded-lg border border-[#22303c] bg-[#17212b] px-3 py-2 text-xs leading-relaxed text-white outline-none focus:border-[#5288c1]"
+              />
+            </div>
+
+            <div className="flex items-center justify-between gap-2 pt-0.5">
+              <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-[#8ea1b5]">
+                <input
+                  type="checkbox"
+                  checked={bCatchUp}
+                  onChange={(e) => setBCatchUp(e.target.checked)}
+                  className="rounded border-[#22303c] bg-[#17212b]"
+                />
+                电脑关机/休眠错过时间点时，唤醒后自动补跑一次
+              </label>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShowBriefingForm(false)}
+                  className="rounded-lg px-3 py-1.5 text-xs text-[#8ea1b5] hover:text-white"
+                >
+                  取消
+                </button>
+                <button
+                  type="submit"
+                  disabled={busyAction}
+                  className="rounded-lg bg-[#2b5278] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#386996] disabled:opacity-40"
+                >
+                  保存简报
+                </button>
+              </div>
+            </div>
+          </form>
+        )}
+
+        {/* Briefing Jobs List */}
+        {briefings.length === 0 ? (
+          <div className="rounded-xl border border-dashed border-[#22303c] px-4 py-6 text-center text-[#6d8299]">
+            <CalendarClock className="mx-auto mb-1.5 h-5 w-5 opacity-60" />
+            <div>还没有定时简报任务。</div>
+            <div className="mt-1 text-[11px]">
+              点右上角「新建简报」，或直接在聊天框里把你的信息源清单发给 Piro-bot 让它帮你建。
+            </div>
+          </div>
+        ) : (
+          <div className="space-y-2">
+            {briefings.map((job) => (
+              <div
+                key={job.id}
+                className="rounded-xl border border-[#22303c] bg-[#0e1621]/80 p-3.5"
+              >
+                <div className="flex items-start justify-between gap-3">
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-semibold text-white">{job.name}</span>
+                      <span className="inline-flex items-center gap-1 rounded bg-[#2b5278]/40 px-2 py-0.5 text-[10px] font-medium text-[#9ec7f0]">
+                        <CalendarClock className="h-3 w-3" />
+                        {formatScheduleBadge(job)}
+                      </span>
+                      {job.running ? (
+                        <span className="inline-flex items-center gap-1 rounded bg-amber-500/15 px-2 py-0.5 text-[10px] text-amber-300">
+                          <Loader2 className="h-3 w-3 animate-spin" />
+                          正在查询...
+                        </span>
+                      ) : job.last_slot ? (
+                        <span className="text-[10px] text-[#6d8299]">上次完成：{job.last_slot}</span>
+                      ) : null}
+                    </div>
+                    <pre className="mt-2 line-clamp-3 whitespace-pre-wrap font-sans text-[11px] leading-relaxed text-[#9cb0c4]">
+                      {job.content}
+                    </pre>
+                    {job.last_error && !job.running && (
+                      <div className="mt-1.5 flex items-center gap-1 text-[11px] text-rose-300">
+                        <AlertCircle className="h-3 w-3 shrink-0" />
+                        <span className="truncate">{job.last_error}</span>
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="flex shrink-0 items-center gap-1">
+                    <button
+                      type="button"
+                      disabled={busyAction || job.running}
+                      onClick={() => void handleRunBriefingNow(job)}
+                      className="inline-flex items-center gap-1 rounded-md bg-[#2b5278]/80 px-2 py-1 text-[11px] font-medium text-white hover:bg-[#386996] disabled:opacity-40"
+                      title="立即启动后台 Worker 查询并推送"
+                    >
+                      <Play className="h-3 w-3" />
+                      立即查
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busyAction}
+                      onClick={() => openEditBriefing(job)}
+                      className="rounded-md p-1.5 text-[#8ea1b5] hover:bg-white/[0.06] hover:text-white"
+                      title="编辑信息源与定时"
+                    >
+                      <Edit3 className="h-3.5 w-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busyAction}
+                      onClick={() => void handleToggleBriefing(job)}
+                      className={`rounded-md px-2 py-1 text-[11px] font-medium transition ${
+                        job.enabled
+                          ? "bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25"
+                          : "bg-white/[0.06] text-[#8ea1b5] hover:text-white"
+                      }`}
+                    >
+                      {job.enabled ? "启用" : "停用"}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busyAction}
+                      onClick={() => void handleDeleteBriefing(job)}
+                      className="rounded-md p-1.5 text-[#8ea1b5] hover:bg-rose-500/15 hover:text-rose-300"
+                      title="删除"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {/* Compact Wakeup Card (Mail + Missed Briefing Catch-up) */}
+      <div className="space-y-2.5 rounded-xl border border-[#22303c] bg-[#0e1621]/70 p-3.5">
         <div className="flex items-center justify-between gap-3">
           <div>
-            <div className="font-semibold text-white">电脑唤醒 / 每日首开自动简报</div>
+            <div className="font-semibold text-white">电脑唤醒 / 每日首开检查（邮箱与待办）</div>
             <div className="mt-0.5 text-[11px] text-[#8ea1b5]">
-              每天首次打开自动汇总邮件、订阅源与待办；后续休眠唤醒/重连按冷却间隔静默去重，无新内容 0 Token 消耗。
+              开机、休眠恢复或重连时自动查新邮件并补跑错过的定时简报；无新内容 0 Token 静默。
             </div>
           </div>
           <button
             type="button"
             disabled={busyAction}
             onClick={() => void handleToggleDaily()}
-            className={`shrink-0 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+            className={`shrink-0 rounded-lg px-3 py-1 text-xs font-semibold transition ${
               snap?.daily_brief_enabled
                 ? "bg-emerald-500/20 text-emerald-300 hover:bg-emerald-500/30"
                 : "bg-white/[0.06] text-[#8ea1b5] hover:text-white"
@@ -253,7 +596,7 @@ export function FeedsSettingsTab({ conn, onError, onInfo }: FeedsSettingsTabProp
           </button>
         </div>
 
-        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#22303c]/80 pt-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#22303c]/80 pt-2">
           <div className="flex items-center gap-1.5">
             <span className="text-[11px] text-[#8ea1b5]">重连冷却：</span>
             {COOLDOWN_OPTIONS.map((m) => (
@@ -262,7 +605,7 @@ export function FeedsSettingsTab({ conn, onError, onInfo }: FeedsSettingsTabProp
                 type="button"
                 disabled={busyAction}
                 onClick={() => void handleCooldownChange(m)}
-                className={`rounded-md px-2 py-1 text-[11px] font-medium transition ${
+                className={`rounded-md px-2 py-0.5 text-[11px] font-medium transition ${
                   snap?.cooldown_minutes === m
                     ? "bg-[#2b5278] text-white"
                     : "bg-white/[0.04] text-[#8ea1b5] hover:bg-white/[0.08] hover:text-white"
@@ -272,217 +615,153 @@ export function FeedsSettingsTab({ conn, onError, onInfo }: FeedsSettingsTabProp
               </button>
             ))}
           </div>
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              disabled={busyAction}
-              onClick={() => void handleSyncFeedsOnly()}
-              className="inline-flex items-center gap-1 rounded-lg border border-[#22303c] px-2.5 py-1.5 text-[11px] text-[#c7d6e6] hover:bg-white/[0.06] disabled:opacity-40"
-            >
-              <RefreshCw className={`h-3 w-3 ${busyAction ? "animate-spin" : ""}`} />
-              仅拉取订阅
-            </button>
-            <button
-              type="button"
-              disabled={busyAction}
-              onClick={() => void handleManualWakeup()}
-              className="inline-flex items-center gap-1 rounded-lg bg-[#2b5278] px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-[#386996] disabled:opacity-40"
-            >
-              <Sparkles className="h-3 w-3" />
-              立即检查并生成简报
-            </button>
-          </div>
-        </div>
-
-        {snap?.wakeup && (
-          <div className="flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-[#6d8299]">
-            <span>上次早报日期：{snap.wakeup.last_daily_date || "尚未触发"}</span>
-            <span>上次检查：{snap.wakeup.last_check_at || "尚未检查"}</span>
-          </div>
-        )}
-      </div>
-
-      {/* Presets */}
-      <div>
-        <div className="mb-2 flex items-center justify-between">
-          <span className="font-semibold text-white">Tier-1 订阅源（RSS / Atom / GitHub Releases）</span>
           <button
             type="button"
-            onClick={() => {
-              setFormId("");
-              setFormName("");
-              setFormKind("rss");
-              setFormUrl("");
-              setFormPlaceholder("https://example.com/feed.xml");
-              setFormTags("");
-              setShowForm((v) => !v);
-            }}
-            className="inline-flex items-center gap-1 rounded-lg bg-white/[0.06] px-2.5 py-1 text-[11px] font-medium text-white hover:bg-white/[0.12]"
+            disabled={busyAction}
+            onClick={() => void handleManualWakeup()}
+            className="inline-flex items-center gap-1 rounded-lg border border-[#22303c] px-2.5 py-1 text-[11px] text-[#c7d6e6] hover:bg-white/[0.06] disabled:opacity-40"
           >
-            <Plus className="h-3 w-3" />
-            添加订阅
+            <Sparkles className="h-3 w-3" />
+            立即检查邮箱
           </button>
-        </div>
-        <div className="flex flex-wrap gap-1.5">
-          {(snap?.presets || []).map((preset) => (
-            <button
-              key={preset.preset_id}
-              type="button"
-              onClick={() => applyPreset(preset)}
-              className="rounded-lg border border-[#22303c] bg-[#0e1621]/70 px-2.5 py-1 text-[11px] text-[#b7c9dc] transition hover:border-[#5288c1] hover:text-white"
-            >
-              + {preset.label}
-            </button>
-          ))}
         </div>
       </div>
 
-      {/* Add Source Form */}
-      {showForm && (
-        <form
-          onSubmit={(e) => void handleSaveSource(e)}
-          className="space-y-2.5 rounded-xl border border-[#2b5278]/60 bg-[#0e1621] p-3.5"
+      {/* Collapsible Advanced: Pure RSS / Atom Fast Sources */}
+      <div className="rounded-xl border border-[#22303c]/80 bg-[#0e1621]/40">
+        <button
+          type="button"
+          onClick={() => setRssOpen((v) => !v)}
+          className="flex w-full items-center justify-between px-3.5 py-2.5 text-left text-[11px] font-medium text-[#8ea1b5] hover:text-white"
         >
-          <div className="grid grid-cols-2 gap-2.5">
-            <div>
-              <label className="mb-1 block text-[11px] text-[#8ea1b5]">名称</label>
-              <input
-                value={formName}
-                onChange={(e) => setFormName(e.target.value)}
-                placeholder="如 Hacker News / Claude Code"
-                className="w-full rounded-lg border border-[#22303c] bg-[#17212b] px-2.5 py-1.5 text-xs text-white outline-none focus:border-[#5288c1]"
-              />
-            </div>
-            <div>
-              <label className="mb-1 block text-[11px] text-[#8ea1b5]">类型</label>
-              <select
-                value={formKind}
-                onChange={(e) => setFormKind(e.target.value as FeedKind)}
-                className="w-full rounded-lg border border-[#22303c] bg-[#17212b] px-2.5 py-1.5 text-xs text-white outline-none focus:border-[#5288c1]"
-              >
-                <option value="rss">RSS / Atom</option>
-                <option value="github_releases">GitHub Releases (owner/repo)</option>
-                <option value="json_feed">JSON Feed</option>
-              </select>
-            </div>
-          </div>
-
-          <div>
-            <label className="mb-1 block text-[11px] text-[#8ea1b5]">
-              {formKind === "github_releases" ? "GitHub 仓库（owner/repo 或链接）" : "订阅 URL"}
-            </label>
-            <input
-              value={formUrl}
-              onChange={(e) => setFormUrl(e.target.value)}
-              placeholder={formPlaceholder}
-              className="w-full rounded-lg border border-[#22303c] bg-[#17212b] px-2.5 py-1.5 text-xs text-white outline-none focus:border-[#5288c1]"
-            />
-          </div>
-
-          <div className="flex items-center justify-end gap-2 pt-1">
-            <button
-              type="button"
-              onClick={() => setShowForm(false)}
-              className="rounded-lg px-3 py-1.5 text-xs text-[#8ea1b5] hover:text-white"
+          <span className="inline-flex items-center gap-1.5">
+            {rssOpen ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
+            <Rss className="h-3.5 w-3.5" />
+            高级：直连 RSS / Atom / GitHub Releases 快速源（{rssSources.length}）
+          </span>
+          {rssOpen && rssSources.length > 0 && (
+            <span
+              role="button"
+              tabIndex={0}
+              onClick={(e) => {
+                e.stopPropagation();
+                void handleSyncFeedsOnly();
+              }}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" || e.key === " ") {
+                  e.stopPropagation();
+                  void handleSyncFeedsOnly();
+                }
+              }}
+              className="inline-flex items-center gap-1 rounded border border-[#22303c] px-2 py-0.5 text-[10px] text-[#b7c9dc] hover:bg-white/[0.06]"
             >
-              取消
-            </button>
-            <button
-              type="submit"
-              disabled={busyAction}
-              className="rounded-lg bg-[#2b5278] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#386996] disabled:opacity-40"
-            >
-              保存订阅
-            </button>
-          </div>
-        </form>
-      )}
+              <RefreshCw className="h-2.5 w-2.5" />
+              拉取 RSS
+            </span>
+          )}
+        </button>
 
-      {/* Configured Sources List */}
-      <div className="space-y-2">
-        {(!snap?.sources || snap.sources.length === 0) ? (
-          <div className="rounded-xl border border-dashed border-[#22303c] px-4 py-5 text-center text-[#6d8299]">
-            <Rss className="mx-auto mb-1.5 h-5 w-5 opacity-50" />
-            还没有订阅信息源。点击上方预设一键添加，或只保留邮箱每日简报。
-          </div>
-        ) : (
-          snap.sources.map((src) => (
-            <div
-              key={src.id}
-              className="flex items-start justify-between gap-3 rounded-xl border border-[#22303c] bg-[#0e1621]/70 px-3.5 py-2.5"
-            >
-              <div className="min-w-0 flex-1">
-                <div className="flex items-center gap-2">
-                  <span className="truncate font-semibold text-white">{src.name}</span>
-                  <span className="rounded bg-white/[0.06] px-1.5 py-0.5 text-[10px] text-[#8ea1b5]">
-                    {src.kind}
-                  </span>
-                  <span className="text-[10px] text-[#6d8299]">已缓存 {src.item_count} 条</span>
-                </div>
-                <div className="mt-0.5 truncate text-[11px] text-[#6d8299]">{src.url}</div>
-                {src.last_error && (
-                  <div className="mt-1 flex items-center gap-1 text-[11px] text-rose-300">
-                    <AlertCircle className="h-3 w-3 shrink-0" />
-                    <span className="truncate">{src.last_error}</span>
-                  </div>
-                )}
-              </div>
-              <div className="flex shrink-0 items-center gap-1.5">
+        {rssOpen && (
+          <div className="space-y-3 border-t border-[#22303c]/70 p-3.5">
+            <div className="flex flex-wrap gap-1.5">
+              {(snap?.presets || []).map((preset) => (
                 <button
+                  key={preset.preset_id}
                   type="button"
-                  disabled={busyAction}
-                  onClick={() => void handleToggleSource(src)}
-                  className={`rounded-md px-2 py-1 text-[11px] font-medium transition ${
-                    src.enabled
-                      ? "bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25"
-                      : "bg-white/[0.06] text-[#8ea1b5] hover:text-white"
-                  }`}
+                  onClick={() => applyPreset(preset)}
+                  className="rounded-lg border border-[#22303c] bg-[#0e1621]/70 px-2 py-1 text-[11px] text-[#b7c9dc] hover:border-[#5288c1] hover:text-white"
                 >
-                  {src.enabled ? "启用" : "停用"}
+                  + {preset.label}
                 </button>
+              ))}
+            </div>
+
+            {showRssForm && (
+              <form
+                onSubmit={(e) => void handleSaveRssSource(e)}
+                className="space-y-2 rounded-xl border border-[#2b5278]/60 bg-[#0e1621] p-3"
+              >
+                <div className="grid grid-cols-2 gap-2">
+                  <input
+                    value={formName}
+                    onChange={(e) => setFormName(e.target.value)}
+                    placeholder="名称"
+                    className="rounded-lg border border-[#22303c] bg-[#17212b] px-2.5 py-1.5 text-xs text-white outline-none focus:border-[#5288c1]"
+                  />
+                  <select
+                    value={formKind}
+                    onChange={(e) => setFormKind(e.target.value as FeedKind)}
+                    className="rounded-lg border border-[#22303c] bg-[#17212b] px-2.5 py-1.5 text-xs text-white outline-none focus:border-[#5288c1]"
+                  >
+                    <option value="rss">RSS / Atom</option>
+                    <option value="github_releases">GitHub Releases (owner/repo)</option>
+                    <option value="json_feed">JSON Feed</option>
+                  </select>
+                </div>
+                <input
+                  value={formUrl}
+                  onChange={(e) => setFormUrl(e.target.value)}
+                  placeholder={formPlaceholder}
+                  className="w-full rounded-lg border border-[#22303c] bg-[#17212b] px-2.5 py-1.5 text-xs text-white outline-none focus:border-[#5288c1]"
+                />
+                <div className="flex justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setShowRssForm(false)}
+                    className="px-2.5 py-1 text-xs text-[#8ea1b5] hover:text-white"
+                  >
+                    取消
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={busyAction}
+                    className="rounded-lg bg-[#2b5278] px-3 py-1 text-xs font-semibold text-white hover:bg-[#386996]"
+                  >
+                    保存
+                  </button>
+                </div>
+              </form>
+            )}
+
+            {rssSources.map((src) => (
+              <div
+                key={src.id}
+                className="flex items-center justify-between gap-2 rounded-lg border border-[#22303c] bg-[#0e1621]/70 px-3 py-2"
+              >
+                <div className="min-w-0 flex-1">
+                  <div className="truncate font-medium text-white">{src.name}</div>
+                  <div className="truncate text-[10px] text-[#6d8299]">{src.url}</div>
+                </div>
                 <button
                   type="button"
-                  disabled={busyAction}
-                  onClick={() => void handleDeleteSource(src)}
-                  className="rounded-md p-1 text-[#8ea1b5] hover:bg-rose-500/15 hover:text-rose-300"
-                  title="删除订阅"
+                  onClick={() => void handleDeleteRssSource(src)}
+                  className="rounded p-1 text-[#8ea1b5] hover:bg-rose-500/15 hover:text-rose-300"
                 >
                   <Trash2 className="h-3.5 w-3.5" />
                 </button>
               </div>
-            </div>
-          ))
-        )}
-      </div>
+            ))}
 
-      {/* Recent Fetched Items Preview */}
-      {snap?.recent_items && snap.recent_items.length > 0 && (
-        <div>
-          <div className="mb-1.5 font-semibold text-white">最近拉取（{snap.recent_items.length} 条）</div>
-          <div className="max-h-44 space-y-1.5 overflow-y-auto rounded-xl border border-[#22303c] bg-[#0e1621]/60 p-2.5">
-            {snap.recent_items.slice(0, 12).map((item) => (
-              <div key={item.id} className="flex items-baseline justify-between gap-2 text-[11px]">
-                <div className="min-w-0 flex-1 truncate">
-                  <span className="mr-1.5 text-[#5288c1]">[{item.source_name}]</span>
-                  {item.link ? (
+            {snap?.recent_items && snap.recent_items.length > 0 && (
+              <div className="max-h-36 space-y-1 overflow-y-auto rounded-lg border border-[#22303c] bg-[#0e1621]/60 p-2">
+                {snap.recent_items.slice(0, 8).map((item) => (
+                  <div key={item.id} className="flex items-center justify-between gap-2 text-[11px]">
                     <a
-                      href={item.link}
+                      href={item.link || "#"}
                       target="_blank"
                       rel="noreferrer"
-                      className="text-[#dce7f3] hover:text-white hover:underline"
+                      className="min-w-0 flex-1 truncate text-[#dce7f3] hover:text-white hover:underline"
                     >
-                      {item.title}
+                      [{item.source_name}] {item.title}
                     </a>
-                  ) : (
-                    <span className="text-[#dce7f3]">{item.title}</span>
-                  )}
-                </div>
-                {item.link && <ExternalLink className="h-3 w-3 shrink-0 text-[#6d8299]" />}
+                    {item.link && <ExternalLink className="h-3 w-3 shrink-0 text-[#6d8299]" />}
+                  </div>
+                ))}
               </div>
-            ))}
+            )}
           </div>
-        </div>
-      )}
+        )}
+      </div>
     </div>
   );
 }

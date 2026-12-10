@@ -12,8 +12,10 @@ from urllib.parse import urlsplit
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 FeedKind = Literal["rss", "github_releases", "json_feed"]
+BriefingScheduleKind = Literal["daily", "weekly"]
 
 _SOURCE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+_TIME_OF_DAY_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
 _GH_REPO_RE = re.compile(r"^([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)$")
 _GH_URL_RE = re.compile(
     r"^https?://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git|/releases(?:\.atom)?|/)?$",
@@ -75,7 +77,11 @@ FEED_PRESET_TEMPLATES: tuple[dict[str, Any], ...] = (
 def slugify_source_id(raw: str) -> str:
     cleaned = re.sub(r"[^a-z0-9._-]+", "-", raw.strip().lower()).strip("._-")
     if not cleaned:
-        raise ValueError("source id must contain at least one alphanumeric character")
+        # Support pure CJK names (e.g. "AI 早报" or "夹夹日报") with a deterministic short slug
+        import hashlib
+
+        digest = hashlib.sha256(raw.strip().encode("utf-8", errors="replace")).hexdigest()[:10]
+        return f"src-{digest}"
     return cleaned[:64]
 
 
@@ -150,6 +156,62 @@ class FeedSourceConfig(BaseModel):
         return self
 
 
+class BriefingJobConfig(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    id: str = Field(..., min_length=1, max_length=64)
+    name: str = Field(..., min_length=1, max_length=120)
+    schedule_kind: BriefingScheduleKind = "daily"
+    time_of_day: str = "08:00"
+    weekday: int = Field(default=0, ge=0, le=6)  # 0=Monday .. 6=Sunday
+    enabled: bool = True
+    catch_up_on_wakeup: bool = True
+    content: str = Field(..., min_length=1, max_length=12_000)
+
+    @field_validator("id", mode="before")
+    @classmethod
+    def _validate_id(cls, value: Any) -> str:
+        raw = str(value or "").strip().lower()
+        if not _SOURCE_ID_RE.match(raw):
+            raise ValueError("Briefing job id must match ^[a-z0-9][a-z0-9._-]{0,63}$")
+        return raw
+
+    @field_validator("name", mode="before")
+    @classmethod
+    def _validate_name(cls, value: Any) -> str:
+        clean = " ".join(str(value or "").split()).strip()
+        if not clean:
+            raise ValueError("Briefing job name cannot be empty.")
+        return clean[:120]
+
+    @field_validator("time_of_day", mode="before")
+    @classmethod
+    def _validate_time_of_day(cls, value: Any) -> str:
+        raw = str(value or "").strip()
+        m = _TIME_OF_DAY_RE.match(raw)
+        if not m:
+            raise ValueError("time_of_day must be HH:MM (24-hour, e.g. '07:00').")
+        return f"{m.group(1)}:{m.group(2)}"
+
+    @field_validator("weekday", mode="before")
+    @classmethod
+    def _validate_weekday(cls, value: Any) -> int:
+        if isinstance(value, bool):
+            raise ValueError("weekday must be an integer 0..6 (0=Monday..6=Sunday).")
+        val = int(value)
+        if val < 0 or val > 6:
+            raise ValueError("weekday must be between 0 (Monday) and 6 (Sunday).")
+        return val
+
+    @field_validator("content", mode="before")
+    @classmethod
+    def _validate_content(cls, value: Any) -> str:
+        clean = str(value or "").strip()
+        if not clean:
+            raise ValueError("Briefing content / subscription instructions cannot be empty.")
+        return clean[:12_000]
+
+
 class FeedsConfig(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
@@ -161,6 +223,7 @@ class FeedsConfig(BaseModel):
         le=MAX_COOLDOWN_MINUTES,
     )
     sources: tuple[FeedSourceConfig, ...] = ()
+    briefings: tuple[BriefingJobConfig, ...] = ()
 
     @model_validator(mode="after")
     def _dedupe_sources(self) -> FeedsConfig:
@@ -172,6 +235,14 @@ class FeedsConfig(BaseModel):
             seen.add(src.id)
             unique.append(src)
         self.sources = tuple(unique)
+        seen_jobs: set[str] = set()
+        unique_jobs: list[BriefingJobConfig] = []
+        for job in self.briefings:
+            if job.id in seen_jobs:
+                continue
+            seen_jobs.add(job.id)
+            unique_jobs.append(job)
+        self.briefings = tuple(unique_jobs)
         return self
 
 
@@ -309,3 +380,34 @@ def update_feeds_settings(
         next_cfg = FeedsConfig.model_validate({**cfg.model_dump(mode="json"), **updates})
         _write_feeds_config_unlocked(path, next_cfg)
         return next_cfg
+
+
+def upsert_briefing_job(path: Path, job: BriefingJobConfig) -> FeedsConfig:
+    with _FEEDS_CONFIG_LOCK:
+        cfg = load_feeds_config(path)
+        updated: list[BriefingJobConfig] = []
+        replaced = False
+        for existing in cfg.briefings:
+            if existing.id == job.id:
+                updated.append(job)
+                replaced = True
+            else:
+                updated.append(existing)
+        if not replaced:
+            updated.append(job)
+        next_cfg = cfg.model_copy(update={"briefings": tuple(updated)})
+        _write_feeds_config_unlocked(path, next_cfg)
+        return next_cfg
+
+
+def delete_briefing_job(path: Path, job_id: str) -> tuple[FeedsConfig, bool]:
+    target = job_id.strip().lower()
+    with _FEEDS_CONFIG_LOCK:
+        cfg = load_feeds_config(path)
+        remaining = tuple(j for j in cfg.briefings if j.id != target)
+        existed = len(remaining) != len(cfg.briefings)
+        if existed:
+            next_cfg = cfg.model_copy(update={"briefings": remaining})
+            _write_feeds_config_unlocked(path, next_cfg)
+            return next_cfg, True
+        return cfg, False

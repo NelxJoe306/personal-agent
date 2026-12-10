@@ -4,6 +4,7 @@ import type {
   BackgroundTaskSummary,
   BackgroundTasksResponse,
   BotProfile,
+  BriefingScheduleKind,
   ConnectionInfo,
   FeedKind,
   FeedsSnapshotResponse,
@@ -485,6 +486,44 @@ export async function syncFeedsNow(
   conn: ConnectionInfo
 ): Promise<FeedsSnapshotResponse & { sources_checked: number; new_items_count: number; errors: Record<string, string> }> {
   return requestJson(conn, "/api/feeds/sync", {
+    method: "POST",
+    body: JSON.stringify({}),
+  });
+}
+
+export async function upsertBriefingJob(
+  conn: ConnectionInfo,
+  payload: {
+    id?: string;
+    name: string;
+    schedule_kind: BriefingScheduleKind;
+    time_of_day: string;
+    weekday?: number;
+    enabled?: boolean;
+    catch_up_on_wakeup?: boolean;
+    content: string;
+  }
+): Promise<FeedsSnapshotResponse> {
+  return requestJson(conn, "/api/feeds/briefings", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function deleteBriefingJob(
+  conn: ConnectionInfo,
+  jobId: string
+): Promise<FeedsSnapshotResponse> {
+  return requestJson(conn, `/api/feeds/briefings/${encodeURIComponent(jobId)}`, {
+    method: "DELETE",
+  });
+}
+
+export async function runBriefingJobNow(
+  conn: ConnectionInfo,
+  jobId: string
+): Promise<FeedsSnapshotResponse & { status: "started" | "already_running"; job_id: string }> {
+  return requestJson(conn, `/api/feeds/briefings/${encodeURIComponent(jobId)}/run`, {
     method: "POST",
     body: JSON.stringify({}),
   });

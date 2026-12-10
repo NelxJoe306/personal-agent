@@ -369,6 +369,14 @@ def assemble_builtin_tools(runtime: Any, *, role: ToolRole | None = None) -> lis
         permission_gate=runtime.permissions,
         transport=runtime._web_transport,
         dns_resolver=runtime._web_dns_resolver,
+        trigger_briefing_fn=lambda job: (
+            runtime._briefing_trigger_hook(job)
+            if getattr(runtime, "_briefing_trigger_hook", None) is not None
+            else {
+                "status": "unavailable",
+                "message": "Background briefing scheduler is only active in Desktop / --serve mode.",
+            }
+        ),
     )
     if active_role == "chief_router":
         # Piro-bot Router role: user conversation, memory, email, quick file reads, browser status/connect,

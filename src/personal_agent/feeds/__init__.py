@@ -1,3 +1,8 @@
+from .briefings import (
+    BRIEFING_SCHEDULER_POLL_SECONDS,
+    BriefingScheduler,
+    compute_briefing_slot,
+)
 from .fetcher import (
     FeedSyncSummary,
     FetchFeedResponse,
@@ -11,24 +16,32 @@ from .models import (
     FEED_PRESET_TEMPLATES,
     MAX_COOLDOWN_MINUTES,
     MIN_COOLDOWN_MINUTES,
+    BriefingJobConfig,
+    BriefingScheduleKind,
     CandidateFeedItem,
     FeedItemRecord,
     FeedKind,
     FeedsConfig,
     FeedSourceConfig,
     FeedSyncStateRecord,
+    delete_briefing_job,
     delete_feed_source,
     load_feeds_config,
     normalize_feed_url,
     save_feeds_config,
     slugify_source_id,
     update_feeds_settings,
+    upsert_briefing_job,
     upsert_feed_source,
 )
 from .store import FeedsStore
 from .tools import create_feeds_tools
 
 __all__ = [
+    "BRIEFING_SCHEDULER_POLL_SECONDS",
+    "BriefingJobConfig",
+    "BriefingScheduleKind",
+    "BriefingScheduler",
     "CandidateFeedItem",
     "DEFAULT_COOLDOWN_MINUTES",
     "FEED_PRESET_TEMPLATES",
@@ -42,7 +55,9 @@ __all__ = [
     "FetchFeedResponse",
     "MAX_COOLDOWN_MINUTES",
     "MIN_COOLDOWN_MINUTES",
+    "compute_briefing_slot",
     "create_feeds_tools",
+    "delete_briefing_job",
     "delete_feed_source",
     "fetch_feed_bytes",
     "load_feeds_config",
@@ -53,5 +68,6 @@ __all__ = [
     "slugify_source_id",
     "sync_all_feeds",
     "update_feeds_settings",
+    "upsert_briefing_job",
     "upsert_feed_source",
 ]

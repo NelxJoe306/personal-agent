@@ -367,6 +367,23 @@ export interface InboxNotification {
 }
 
 export type FeedKind = "rss" | "github_releases" | "json_feed";
+export type BriefingScheduleKind = "daily" | "weekly";
+
+export interface BriefingJobSummary {
+  id: string;
+  name: string;
+  schedule_kind: BriefingScheduleKind;
+  time_of_day: string;
+  weekday: number;
+  enabled: boolean;
+  catch_up_on_wakeup: boolean;
+  content: string;
+  last_slot: string;
+  last_run_at: string;
+  last_status: string;
+  last_error: string;
+  running: boolean;
+}
 
 export interface FeedSourceSummary {
   id: string;
@@ -417,6 +434,7 @@ export interface FeedsSnapshotResponse {
   daily_brief_enabled: boolean;
   cooldown_minutes: number;
   wakeup: WakeupStatusSnapshot;
+  briefings: BriefingJobSummary[];
   sources: FeedSourceSummary[];
   recent_items: FeedItemSummary[];
   presets: FeedPresetTemplate[];

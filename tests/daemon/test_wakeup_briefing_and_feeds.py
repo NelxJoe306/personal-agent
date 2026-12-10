@@ -16,14 +16,18 @@ from personal_agent.daemon import (
 )
 from personal_agent.daemon.notifiers import DeliveryResult
 from personal_agent.feeds import (
+    BriefingJobConfig,
+    BriefingScheduler,
     FeedSourceConfig,
     FeedsConfig,
     FeedsStore,
+    compute_briefing_slot,
     normalize_feed_url,
     parse_json_feed,
     parse_rss_or_atom,
     save_feeds_config,
     sync_all_feeds,
+    upsert_briefing_job,
 )
 from personal_agent.mail.models import MailAccountConfig, MailMessageRecord
 from personal_agent.mail.store import MailStore
@@ -426,6 +430,163 @@ async def test_manage_feeds_builtin_tool_on_chief_router(tmp_path: Path) -> None
         removed = _parse(await manage_feeds.execute({"action": "remove", "source_id": sid}, None))
         assert removed["status"] == "deleted"
         assert removed["total_sources"] == 0
+
+        # Natural-language briefing jobs via manage_feeds (including pure CJK names)
+        saved_b = _parse(
+            await manage_feeds.execute(
+                {
+                    "action": "save_briefing",
+                    "name": "夹夹日报",
+                    "schedule_kind": "daily",
+                    "time_of_day": "08:00",
+                    "content": "只用 jiajia.fun 的最新日报，原文完整推送",
+                },
+                None,
+            )
+        )
+        assert saved_b["status"] == "saved"
+        bid = saved_b["briefing"]["id"]
+        assert bid.startswith("src-")
+
+        # Edit existing briefing content by job_id
+        edited_b = _parse(
+            await manage_feeds.execute(
+                {
+                    "action": "save_briefing",
+                    "job_id": bid,
+                    "name": "夹夹日报",
+                    "schedule_kind": "daily",
+                    "time_of_day": "08:30",
+                    "content": "只用 jiajia.fun 的最新日报，原文完整推送（增加重点标注）",
+                },
+                None,
+            )
+        )
+        assert edited_b["briefing"]["time_of_day"] == "08:30"
+        assert edited_b["total_briefings"] == 1
+
+        listed_b = _parse(await manage_feeds.execute({"action": "list_briefings"}, None))
+        assert len(listed_b["briefings"]) == 1
+        assert "重点标注" in listed_b["briefings"][0]["content"]
+
+        toggled_b = _parse(await manage_feeds.execute({"action": "toggle_briefing", "job_id": bid}, None))
+        assert toggled_b["briefing"]["enabled"] is False
+
+        del_b = _parse(await manage_feeds.execute({"action": "delete_briefing", "job_id": bid}, None))
+        assert del_b["status"] == "deleted"
+        assert del_b["total_briefings"] == 0
     finally:
         await rt.aclose()
+
+
+@pytest.mark.asyncio
+async def test_briefing_scheduler_slot_math_isolation_and_http_api(tmp_path: Path) -> None:
+    daily_job = BriefingJobConfig(
+        id="ai-daily",
+        name="AI 早报",
+        schedule_kind="daily",
+        time_of_day="07:00",
+        content="- OpenAI News\n- @poteto",
+    )
+    weekly_job = BriefingJobConfig(
+        id="ai-weekly",
+        name="AI 周报",
+        schedule_kind="weekly",
+        weekday=0,  # Monday
+        time_of_day="12:00",
+        catch_up_on_wakeup=True,
+        content="- The Batch\n- linux.do 热榜",
+    )
+    # 2026-12-07 is Monday
+    mon_0659 = datetime(2026, 12, 7, 6, 59, tzinfo=UTC)
+    mon_0705 = datetime(2026, 12, 7, 7, 5, tzinfo=UTC)
+    mon_1205 = datetime(2026, 12, 7, 12, 5, tzinfo=UTC)
+    tue_0900 = datetime(2026, 12, 8, 9, 0, tzinfo=UTC)
+    assert compute_briefing_slot(daily_job, mon_0659) == ("2026-12-07", False)
+    assert compute_briefing_slot(daily_job, mon_0705) == ("2026-12-07", True)
+    assert compute_briefing_slot(weekly_job, mon_0705)[1] is False
+    assert compute_briefing_slot(weekly_job, mon_1205)[1] is True
+    assert compute_briefing_slot(weekly_job, tue_0900)[1] is True  # missed Monday catch-up
+
+    # Verify BriefingScheduler runs isolated read-only/browser Worker & deduplicates per slot
+    seen_tool_names: list[set[str]] = []
+
+    class _InspectBriefingProvider:
+        async def stream(self, request: Any, cancel: Any = None) -> Any:
+            del cancel
+            seen_tool_names.append({t.name for t in (getattr(request, "tools", None) or [])})
+            yield ModelEvent.done(AssistantMessage.text("### AI 早报\n- 测试推送内容"))
+
+    paths = AgentPaths(home=tmp_path / "pa-sched")
+    rt = AgentRuntime(
+        cwd=tmp_path,
+        paths=paths,
+        provider=_InspectBriefingProvider(),
+        model="mock-model",
+        allow_shell=True,
+        tool_role="chief_router",
+    )
+    try:
+        upsert_briefing_job(paths.feeds_config_path, daily_job)
+        notifier = _RecordingNotifier()
+        sched = BriefingScheduler(
+            runtime=rt,
+            daemon_store=rt.daemon_store,
+            feeds_config_path=paths.feeds_config_path,
+            get_target_session_id=lambda: "ses_chief",
+            notifiers=[notifier],
+        )
+        triggered = await sched.check_due_jobs(reason="schedule", now=mon_0705)
+        assert triggered == ["ai-daily"]
+        # Wait for background Worker task to finish
+        for t in list(sched._running_tasks.values()):
+            await t
+        assert len(seen_tool_names) == 1
+        # Strict isolation: read/web_fetch/browser_run/read_skill only; NO bash/write/edit/email/manage_feeds
+        assert {"read", "web_fetch", "browser_run", "read_skill"}.issubset(seen_tool_names[0])
+        for forbidden in ("bash", "write", "edit", "send_email", "manage_feeds", "run_worker"):
+            assert forbidden not in seen_tool_names[0]
+        assert len(notifier.sent) == 1
+        assert "AI 早报" in notifier.sent[0].title
+
+        # Second check in the same day slot must NOT re-run
+        assert await sched.check_due_jobs(reason="schedule", now=mon_1205) == []
+        await sched.aclose()
+    finally:
+        await rt.aclose()
+
+    # Verify HTTP endpoints for briefings CRUD + manual trigger
+    paths2 = AgentPaths(home=tmp_path / "pa-http")
+    rt2 = AgentRuntime(
+        cwd=tmp_path,
+        paths=paths2,
+        provider=ScriptedProvider([AssistantMessage.text("夹夹日报原文推送测试")]),
+        model="mock-model",
+        allow_shell=False,
+        tool_role="chief_router",
+    )
+    app = create_server_app(rt2, config=ServerConfig(token="tok-brf"), close_runtime_on_shutdown=True)
+    headers = {"Authorization": "Bearer tok-brf"}
+    with TestClient(app) as client:
+        r_save = client.post(
+            "/api/feeds/briefings",
+            headers=headers,
+            json={
+                "name": "夹夹日报",
+                "schedule_kind": "daily",
+                "time_of_day": "08:00",
+                "content": "只用 jiajia.fun 的最新日报，原文完整推送",
+            },
+        )
+        assert r_save.status_code == 200
+        bid = r_save.json()["briefing"]["id"]
+        assert len(r_save.json()["briefings"]) == 1
+
+        r_run = client.post(f"/api/feeds/briefings/{bid}/run", headers=headers)
+        assert r_run.status_code in {200, 202}
+        assert r_run.json()["job_id"] == bid
+
+        r_del = client.delete(f"/api/feeds/briefings/{bid}", headers=headers)
+        assert r_del.status_code == 200
+        assert client.delete(f"/api/feeds/briefings/{bid}", headers=headers).status_code == 404
 
