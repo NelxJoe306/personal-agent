@@ -377,6 +377,11 @@ def assemble_builtin_tools(runtime: Any, *, role: ToolRole | None = None) -> lis
                 "message": "Background briefing scheduler is only active in Desktop / --serve mode.",
             }
         ),
+        on_briefing_deleted=lambda jid: (
+            runtime._briefing_delete_hook(jid)
+            if getattr(runtime, "_briefing_delete_hook", None) is not None
+            else runtime.daemon_store.set_state(f"briefing_run:{jid}", "")
+        ),
     )
     if active_role == "chief_router":
         # Piro-bot Router role: user conversation, memory, email, quick file reads, browser status/connect,

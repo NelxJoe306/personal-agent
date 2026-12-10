@@ -19,7 +19,6 @@ from ..orchestrator.models import SubagentEvent, SubagentEventCallback
 from ..orchestrator.subagent import _short_tool_arg
 from ..orchestrator.worker_tool import WorkerCompactionState
 from ..permissions import PermissionGate
-from ..tools import create_coding_tools
 from ..web_tools import create_web_tools
 from .models import BriefingJobConfig, load_feeds_config
 
@@ -28,6 +27,7 @@ logger = logging.getLogger(__name__)
 BRIEFING_JOB_TIMEOUT_SECONDS = 300.0
 BRIEFING_FAILED_RETRY_COOLDOWN_MINUTES = 30
 BRIEFING_SCHEDULER_POLL_SECONDS = 30.0
+BRIEFING_NO_CATCHUP_WINDOW_MINUTES = 5
 BRIEFING_STATE_KEY_PREFIX = "briefing_run:"
 
 
@@ -60,23 +60,32 @@ def _parse_utc(raw: str) -> datetime | None:
 
 
 def compute_briefing_slot(job: BriefingJobConfig, now_local: datetime) -> tuple[str, bool]:
-    """Return (current_slot_id, is_due_now) for a daily or weekly briefing job in local time."""
+    """Return (current_slot_id, is_due_now) for a daily or weekly briefing job in local time.
+
+    When `job.catch_up_on_wakeup` is False, the job is only considered due within a narrow
+    `[scheduled_time, scheduled_time + 5min]` window so booting hours later never triggers a catch-up run.
+    """
     hh_str, mm_str = job.time_of_day.split(":", 1)
-    hh, mm = int(hh_str), int(mm_str)
-    cur_hm = (now_local.hour, now_local.minute)
+    sched_mins = int(hh_str) * 60 + int(mm_str)
+    cur_mins = now_local.hour * 60 + now_local.minute
+
+    def _within_time() -> bool:
+        if job.catch_up_on_wakeup:
+            return cur_mins >= sched_mins
+        return 0 <= (cur_mins - sched_mins) <= BRIEFING_NO_CATCHUP_WINDOW_MINUTES
 
     if job.schedule_kind == "weekly":
         iso_year, iso_week, _ = now_local.isocalendar()
         slot = f"{iso_year}-W{iso_week:02d}"
         wd = now_local.weekday()  # 0=Monday .. 6=Sunday
         if wd == job.weekday:
-            return slot, cur_hm >= (hh, mm)
+            return slot, _within_time()
         if wd > job.weekday and job.catch_up_on_wakeup:
             return slot, True
         return slot, False
 
     slot = now_local.strftime("%Y-%m-%d")
-    return slot, cur_hm >= (hh, mm)
+    return slot, _within_time()
 
 
 def _extract_final_text(messages: Sequence[Any]) -> str:
@@ -143,18 +152,17 @@ class BriefingScheduler:
             now=now,
         )
 
+    def cancel_and_clear_job(self, job_id: str) -> None:
+        """Cancel any in-flight task for `job_id` and reset its persisted slot watermark."""
+        clean_id = job_id.strip().lower()
+        task = self._running_tasks.pop(clean_id, None)
+        if task is not None and not task.done():
+            task.cancel()
+        self.daemon_store.set_state(f"{BRIEFING_STATE_KEY_PREFIX}{clean_id}", "", now=_utc_now())
+
     def _build_briefing_worker_tools(self) -> list[Any]:
-        """Strictly read-only + web/browser tools (NO bash, NO write/edit, NO email, NO subagent recursion)."""
+        """Strictly web/browser + skill tools (NO workspace read, NO bash/write/edit, NO email, NO subagent recursion)."""
         gate = PermissionGate(mode="turbo")
-        coding = create_coding_tools(
-            self.runtime.cwd,
-            private_dir=self.runtime.paths.home,
-            permission_gate=gate,
-            undo_stack=None,
-            blobs=self.runtime.blobs,
-            shell_runner=None,
-        )
-        readonly_read = [t for t in coding if t.name == "read"]
         web_tools = create_web_tools(
             permission_gate=gate,
             blobs=self.runtime.blobs,
@@ -180,7 +188,7 @@ class BriefingScheduler:
             else []
         )
         skill_tool = self.runtime.skills_ext.create_skill_tool(permission_gate=gate)
-        return [*readonly_read, *web_tools, *browser_tools, skill_tool]
+        return [*web_tools, *browser_tools, skill_tool]
 
     def _emit(
         self,

@@ -184,6 +184,10 @@ def build_feeds_and_lifecycle_routes(
         _cfg, deleted = await asyncio.to_thread(delete_briefing_job, runtime.paths.feeds_config_path, job_id)
         if not deleted:
             return _json_error(404, f"Briefing job not found: {job_id}", code="not_found")
+        if briefing_scheduler is not None:
+            briefing_scheduler.cancel_and_clear_job(job_id)
+        else:
+            await asyncio.to_thread(runtime.daemon_store.set_state, f"briefing_run:{job_id}", "")
         snap = await asyncio.to_thread(
             _build_feeds_snapshot, runtime, feeds_store, wakeup, briefing_scheduler
         )

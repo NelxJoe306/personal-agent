@@ -66,6 +66,7 @@ export function FeedsSettingsTab({ conn, onError, onInfo }: FeedsSettingsTabProp
   const [bScheduleKind, setBScheduleKind] = useState<BriefingScheduleKind>("daily");
   const [bTime, setBTime] = useState("07:00");
   const [bWeekday, setBWeekday] = useState(0);
+  const [bEnabled, setBEnabled] = useState(true);
   const [bCatchUp, setBCatchUp] = useState(true);
   const [bContent, setBContent] = useState("");
 
@@ -113,6 +114,7 @@ export function FeedsSettingsTab({ conn, onError, onInfo }: FeedsSettingsTabProp
     setBScheduleKind("daily");
     setBTime("07:00");
     setBWeekday(0);
+    setBEnabled(true);
     setBCatchUp(true);
     setBContent("");
     setShowBriefingForm(true);
@@ -126,6 +128,7 @@ export function FeedsSettingsTab({ conn, onError, onInfo }: FeedsSettingsTabProp
     setBScheduleKind(job.schedule_kind);
     setBTime(job.time_of_day);
     setBWeekday(job.weekday);
+    setBEnabled(job.enabled);
     setBCatchUp(job.catch_up_on_wakeup);
     setBContent(job.content);
     setShowBriefingForm(true);
@@ -149,7 +152,7 @@ export function FeedsSettingsTab({ conn, onError, onInfo }: FeedsSettingsTabProp
         schedule_kind: bScheduleKind,
         time_of_day: bTime.trim() || "08:00",
         weekday: bWeekday,
-        enabled: true,
+        enabled: bEnabled,
         catch_up_on_wakeup: bCatchUp,
         content: bContent.trim(),
       });

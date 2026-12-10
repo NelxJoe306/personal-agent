@@ -199,6 +199,7 @@ class AgentRuntime(_RuntimeMemoryAndFilesMixin):
         self.mail_store: MailStore = mail_store or MailStore(self.paths.mail_db_path, blobs=self.blobs)
         self.feeds_store: FeedsStore = FeedsStore(self.paths.feeds_db_path)
         self._briefing_trigger_hook: Callable[[Any], dict[str, Any]] | None = None
+        self._briefing_delete_hook: Callable[[str], None] | None = None
         self._mail_adapters: dict[str, MailAdapter] | None = dict(mail_adapters) if mail_adapters is not None else None
         self.undo_stack = WorkspaceUndoStack(self.cwd, self.blobs)
         self.tool_role: ToolRole | None = tool_role

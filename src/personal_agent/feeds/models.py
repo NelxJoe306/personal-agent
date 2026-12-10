@@ -75,12 +75,15 @@ FEED_PRESET_TEMPLATES: tuple[dict[str, Any], ...] = (
 
 
 def slugify_source_id(raw: str) -> str:
-    cleaned = re.sub(r"[^a-z0-9._-]+", "-", raw.strip().lower()).strip("._-")
-    if not cleaned:
-        # Support pure CJK names (e.g. "AI 早报" or "夹夹日报") with a deterministic short slug
+    stripped = raw.strip()
+    cleaned = re.sub(r"[^a-z0-9._-]+", "-", stripped.lower()).strip("._-")
+    has_non_ascii = any(ord(c) > 127 for c in stripped)
+    if has_non_ascii or not cleaned:
         import hashlib
 
-        digest = hashlib.sha256(raw.strip().encode("utf-8", errors="replace")).hexdigest()[:10]
+        digest = hashlib.sha256(stripped.encode("utf-8", errors="replace")).hexdigest()[:8]
+        if cleaned:
+            return f"{cleaned[:55]}-{digest}"
         return f"src-{digest}"
     return cleaned[:64]
 

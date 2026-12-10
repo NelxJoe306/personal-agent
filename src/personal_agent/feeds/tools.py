@@ -35,6 +35,7 @@ def create_feeds_tools(
     transport: httpx.AsyncBaseTransport | None = None,
     dns_resolver: DnsResolver | None = None,
     trigger_briefing_fn: Callable[[BriefingJobConfig], dict[str, Any]] | None = None,
+    on_briefing_deleted: Callable[[str], None] | None = None,
 ) -> list[Any]:
     """Create `manage_feeds` so Piro-bot can directly manage scheduled briefings (natural-language subscriptions) and Tier-1 RSS feeds."""
 
@@ -174,6 +175,8 @@ def create_feeds_tools(
             next_cfg, deleted = await asyncio.to_thread(delete_briefing_job, feeds_config_path, target_id)
             if not deleted:
                 raise KeyError(f"Briefing job not found: {target_id}")
+            if on_briefing_deleted is not None:
+                await asyncio.to_thread(on_briefing_deleted, target_id)
             return json.dumps(
                 {"status": "deleted", "job_id": target_id, "total_briefings": len(next_cfg.briefings)},
                 ensure_ascii=False,
@@ -214,7 +217,7 @@ def create_feeds_tools(
             if permission_gate is not None:
                 await permission_gate.authorize(
                     "manage_feeds",
-                    "read-only",
+                    "web-fetch",
                     {"action": "run_briefing", "job_id": target_id},
                 )
             if trigger_briefing_fn is None:

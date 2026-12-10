@@ -26,6 +26,7 @@ from personal_agent.feeds import (
     parse_json_feed,
     parse_rss_or_atom,
     save_feeds_config,
+    slugify_source_id,
     sync_all_feeds,
     upsert_briefing_job,
 )
@@ -481,12 +482,27 @@ async def test_manage_feeds_builtin_tool_on_chief_router(tmp_path: Path) -> None
 
 @pytest.mark.asyncio
 async def test_briefing_scheduler_slot_math_isolation_and_http_api(tmp_path: Path) -> None:
+    # Mixed ASCII + CJK names must never collide (e.g. "AI 早报" vs "AI 周报")
+    slug_daily = slugify_source_id("AI 早报")
+    slug_weekly = slugify_source_id("AI 周报")
+    assert slug_daily != slug_weekly
+    assert slug_daily.startswith("ai-") and slug_weekly.startswith("ai-")
+    assert slugify_source_id("Hacker News") == "hacker-news"
+
     daily_job = BriefingJobConfig(
         id="ai-daily",
         name="AI 早报",
         schedule_kind="daily",
         time_of_day="07:00",
         content="- OpenAI News\n- @poteto",
+    )
+    no_catchup_job = BriefingJobConfig(
+        id="no-catchup",
+        name="不补发早报",
+        schedule_kind="daily",
+        time_of_day="07:00",
+        catch_up_on_wakeup=False,
+        content="- OpenAI News",
     )
     weekly_job = BriefingJobConfig(
         id="ai-weekly",
@@ -499,11 +515,17 @@ async def test_briefing_scheduler_slot_math_isolation_and_http_api(tmp_path: Pat
     )
     # 2026-12-07 is Monday
     mon_0659 = datetime(2026, 12, 7, 6, 59, tzinfo=UTC)
+    mon_0703 = datetime(2026, 12, 7, 7, 3, tzinfo=UTC)
     mon_0705 = datetime(2026, 12, 7, 7, 5, tzinfo=UTC)
     mon_1205 = datetime(2026, 12, 7, 12, 5, tzinfo=UTC)
+    mon_1400 = datetime(2026, 12, 7, 14, 0, tzinfo=UTC)
     tue_0900 = datetime(2026, 12, 8, 9, 0, tzinfo=UTC)
     assert compute_briefing_slot(daily_job, mon_0659) == ("2026-12-07", False)
     assert compute_briefing_slot(daily_job, mon_0705) == ("2026-12-07", True)
+    # catch_up_on_wakeup=False: only due within 5m window [07:00..07:05], skipped at 14:00
+    assert compute_briefing_slot(no_catchup_job, mon_0659) == ("2026-12-07", False)
+    assert compute_briefing_slot(no_catchup_job, mon_0703) == ("2026-12-07", True)
+    assert compute_briefing_slot(no_catchup_job, mon_1400) == ("2026-12-07", False)
     assert compute_briefing_slot(weekly_job, mon_0705)[1] is False
     assert compute_briefing_slot(weekly_job, mon_1205)[1] is True
     assert compute_briefing_slot(weekly_job, tue_0900)[1] is True  # missed Monday catch-up
@@ -542,15 +564,22 @@ async def test_briefing_scheduler_slot_math_isolation_and_http_api(tmp_path: Pat
         for t in list(sched._running_tasks.values()):
             await t
         assert len(seen_tool_names) == 1
-        # Strict isolation: read/web_fetch/browser_run/read_skill only; NO bash/write/edit/email/manage_feeds
-        assert {"read", "web_fetch", "browser_run", "read_skill"}.issubset(seen_tool_names[0])
-        for forbidden in ("bash", "write", "edit", "send_email", "manage_feeds", "run_worker"):
+        # Strict least-privilege isolation: web_fetch/browser_run/read_skill only; NO workspace read/bash/write/edit/email/manage_feeds
+        assert {"web_fetch", "browser_run", "read_skill"}.issubset(seen_tool_names[0])
+        for forbidden in ("read", "bash", "write", "edit", "send_email", "manage_feeds", "run_worker"):
             assert forbidden not in seen_tool_names[0]
         assert len(notifier.sent) == 1
         assert "AI 早报" in notifier.sent[0].title
 
         # Second check in the same day slot must NOT re-run
         assert await sched.check_due_jobs(reason="schedule", now=mon_1205) == []
+
+        # Deleting/clearing job state allows re-running if recreated with same id
+        sched.cancel_and_clear_job("ai-daily")
+        assert sched.get_job_state("ai-daily")["last_slot"] == ""
+
+        # run_briefing must require web-fetch approval in default mode (not auto-allowed as read-only)
+        assert rt.permissions.evaluate("manage_feeds", "web-fetch", {"action": "run_briefing", "job_id": "ai-daily"})[0] == "ask"
         await sched.aclose()
     finally:
         await rt.aclose()

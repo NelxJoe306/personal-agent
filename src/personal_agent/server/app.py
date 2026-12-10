@@ -198,6 +198,7 @@ def create_server_app(
         }
 
     runtime._briefing_trigger_hook = _trigger_briefing_from_tool
+    runtime._briefing_delete_hook = briefing_scheduler.cancel_and_clear_job
     webhook_processor = WebhookProcessor(
         sources=cfg.webhook_sources,
         delivery_store=webhook_store,
