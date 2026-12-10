@@ -552,3 +552,296 @@ def test_m4b_pr20_regressions_docker_verifier_l3_checks_pollution_and_inspect_er
     assert out_boom.task_status == TaskStatus.NEEDS_HUMAN
     assert "Artifact inspection failed" in out_boom.detail
 
+
+@pytest.mark.asyncio
+async def test_subprocess_executor_streams_pa_events_from_stderr_cleanly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """SubprocessCodingExecutor parses __PA_EVENT__: lines in real time while preserving stdout & normal stderr."""
+    from personal_agent.orchestrator.executor import EVENT_LINE_PREFIX
+
+    executor = SubprocessCodingExecutor(agent_home=tmp_path / "home")
+    handle = WorktreeHandle(
+        task_id="task-1",
+        run_id="run-1",
+        attempt=1,
+        path=tmp_path,
+        branch="pa/task-1/run-1",
+        base_ref="HEAD",
+        base_commit="0" * 40,
+    )
+    cmd = executor.build_command(handle, emit_events=True)
+    assert "--emit-events" in cmd
+    assert "--role" in cmd and "coding_worker" in cmd
+
+    helper_script = tmp_path / "emit_worker.py"
+    helper_script.write_text(
+        "\n".join(
+            [
+                "import json, sys",
+                "prompt = sys.stdin.read()",
+                f"prefix = {EVENT_LINE_PREFIX!r}",
+                "sys.stderr.write(prefix + json.dumps({'type': 'thinking_delta', 'delta': 'step 1'}) + '\\n')",
+                "sys.stderr.write('regular stderr line\\n')",
+                "sys.stderr.write(prefix + json.dumps({'type': 'tool_start', 'tool_name': 'read', 'short_arg': 'a.py'}) + '\\n')",
+                "sys.stderr.flush()",
+                "sys.stdout.write('FINAL_OUT:' + prompt.strip() + '\\n')",
+                "sys.stdout.flush()",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(
+        executor,
+        "build_command",
+        lambda _h, *, emit_events=True: [sys.executable, str(helper_script)],
+    )
+
+    received: list[dict[str, Any]] = []
+    store = OrchestratorStore(tmp_path / "orch.db")
+    store.create_task(
+        spec=TaskSpec(title="t", goal="g", repo_path=str(tmp_path)),
+        acceptance=AcceptanceCriteria(required_artifacts=("a.txt",)),
+        auto_plan_done=True,
+    )
+    claimed = store.claim_next_run(worker_id="w1")
+    assert claimed is not None
+    fake_task, fake_run = claimed
+
+    res = await executor.execute(fake_task, fake_run, handle, "hello-worker", on_event=received.append)
+    assert res.exit_code == 0
+    assert res.timed_out is False
+    assert "FINAL_OUT:hello-worker" in res.output
+    assert "regular stderr line" in res.output
+    assert EVENT_LINE_PREFIX not in res.output
+    assert received == [
+        {"type": "thinking_delta", "delta": "step 1"},
+        {"type": "tool_start", "tool_name": "read", "short_arg": "a.py"},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_subprocess_executor_handles_oversized_stderr_line_above_64kib(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Over-64 KiB stderr line must not trigger StreamReader.readline() ValueError or leak process."""
+    from personal_agent.orchestrator.executor import EVENT_LINE_PREFIX
+
+    executor = SubprocessCodingExecutor(agent_home=tmp_path / "home")
+    handle = WorktreeHandle(
+        task_id="task-big",
+        run_id="run-big",
+        attempt=1,
+        path=tmp_path,
+        branch="pa/task-big/run-big",
+        base_ref="HEAD",
+        base_commit="0" * 40,
+    )
+    helper_script = tmp_path / "big_stderr_worker.py"
+    helper_script.write_text(
+        "\n".join(
+            [
+                "import json, sys",
+                "sys.stdin.read()",
+                f"prefix = {EVENT_LINE_PREFIX!r}",
+                "sys.stderr.write('X' * 120_000 + '\\n')",
+                "sys.stderr.write(prefix + json.dumps({'type': 'thinking_delta', 'delta': 'after-big-line'}) + '\\n')",
+                "sys.stderr.flush()",
+                "sys.stdout.write('OK_DONE\\n')",
+                "sys.stdout.flush()",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        executor,
+        "build_command",
+        lambda _h, *, emit_events=True: [sys.executable, str(helper_script)],
+    )
+    store = OrchestratorStore(tmp_path / "orch-big.db")
+    store.create_task(
+        spec=TaskSpec(title="big", goal="g", repo_path=str(tmp_path)),
+        acceptance=AcceptanceCriteria(required_artifacts=("a.txt",)),
+        auto_plan_done=True,
+    )
+    claimed = store.claim_next_run(worker_id="w1")
+    assert claimed is not None
+    fake_task, fake_run = claimed
+
+    received: list[dict[str, Any]] = []
+    res = await executor.execute(fake_task, fake_run, handle, "go", on_event=received.append)
+    assert res.exit_code == 0
+    assert "OK_DONE" in res.output
+    assert "oversized stderr line truncated" in res.output
+    assert received == [{"type": "thinking_delta", "delta": "after-big-line"}]
+
+
+@pytest.mark.asyncio
+async def test_rework_emits_rework_status_and_redacts_cli_events(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], init_git_repo: Any
+) -> None:
+    """Failing attempt with rework budget emits status='rework' and _emit_print_event redacts secrets."""
+    from pi_python import Event
+    from personal_agent.cli import _emit_print_event
+    from personal_agent.orchestrator import SubagentEvent
+    from personal_agent.orchestrator.executor import EVENT_LINE_PREFIX
+
+    _emit_print_event(
+        Event(
+            type="tool_execution_start",
+            run_id="r1",
+            turn_id="t1",
+            sequence=1,
+            data={
+                "tool_name": "bash",
+                "arguments": {"command": "curl -H 'Authorization: Bearer sk-1234567890abcdef1234' https://api.test"},
+            },
+        )
+    )
+    err_out = capsys.readouterr().err
+    assert EVENT_LINE_PREFIX in err_out
+    assert "sk-1234567890abcdef1234" not in err_out
+
+    repo = tmp_path / "repo-rework"
+    init_git_repo(repo)
+    store = OrchestratorStore(tmp_path / "orch-rework.db")
+    store.create_task(
+        spec=TaskSpec(
+            title="Rework task",
+            goal="Fail first attempt",
+            repo_path=str(repo),
+            scope_paths=("out.txt",),
+            max_attempts=2,
+        ),
+        acceptance=AcceptanceCriteria(required_artifacts=("out.txt",)),
+        auto_plan_done=True,
+    )
+
+    class _FailOnceExecutor:
+        async def execute(self, *args: Any, **kwargs: Any) -> CodingExecResult:
+            return CodingExecResult(exit_code=1, output="boom", timed_out=False)
+
+    events: list[SubagentEvent] = []
+    worker = OrchestratorWorker(
+        worker_id="w-rework",
+        store=store,
+        executor=_FailOnceExecutor(),
+        on_subagent_event=events.append,
+    )
+    outcome = await worker.run_once()
+    assert outcome is not None
+    finished_events = [e for e in events if e.kind == "finished"]
+    assert len(finished_events) == 1
+    assert finished_events[0].status == "rework"
+
+
+def test_orchestrator_verifying_lease_crash_recovery(tmp_path: Path) -> None:
+    from datetime import UTC, datetime, timedelta
+    from personal_agent.orchestrator.models import ExecutionEvidence
+
+    store = OrchestratorStore(tmp_path / "orch-lease.db")
+    t0 = datetime(2026, 12, 1, 10, 0, 0, tzinfo=UTC)
+    task = store.create_task(
+        TaskSpec(title="Fix bug", goal="fix", repo_path=str(tmp_path), max_attempts=2),
+        AcceptanceCriteria(checks=(AcceptanceCheck(name="pytest", command="pytest"),)),
+        now=t0,
+    )
+    store.transition_task(task.id, TaskStatus.PLANNING_DONE, now=t0)
+    claimed = store.claim_next_run("worker-a", lease_seconds=30, now=t0)
+    assert claimed is not None
+    task, run = claimed
+    store.mark_run_executing(run.id, "worker-a", worktree_path=str(tmp_path / "wt"), branch="task/1/1", now=t0)
+    task, run = store.mark_run_artifact_ready(
+        run.id,
+        "worker-a",
+        evidence=ExecutionEvidence(
+            artifacts_hash="a" * 64,
+            changed_files=("a.py",),
+            fresh_files=("a.py",),
+            diff_stat="1 file changed",
+            exit_code=0,
+        ),
+        verify_lease_seconds=30,
+        now=t0,
+    )
+    assert task.status == TaskStatus.VERIFYING
+    assert run.status == RunStatus.ARTIFACT_READY
+    assert run.lease_owner == "worker-a"
+    assert run.lease_expires_at != ""
+
+    t_later = t0 + timedelta(seconds=60)
+    reclaimed = store.claim_next_run("worker-b", lease_seconds=30, now=t_later)
+    assert reclaimed is not None
+    t2, r2 = reclaimed
+    assert t2.id == task.id
+    assert t2.status == TaskStatus.RUNNING
+    assert r2.attempt == 2
+
+
+def test_worker_cleans_up_worktree_on_external_cancellation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import personal_agent.orchestrator.worker as worker_mod
+
+    store = OrchestratorStore(tmp_path / "orch-cancel.db")
+    store.create_task(
+        TaskSpec(
+            title="Cancel cleanup test",
+            goal="Ensure worktree is removed on shutdown cancellation",
+            repo_path=str(tmp_path),
+            base_ref="HEAD",
+        ),
+        AcceptanceCriteria(checks=(AcceptanceCheck(name="noop", command="python -c pass"),)),
+        auto_plan_done=True,
+    )
+
+    started = asyncio.Event()
+    cleaned_paths: list[Path] = []
+    wt_dir = tmp_path / "wt-cancel"
+    wt_dir.mkdir()
+
+    class _FakeMgr:
+        def __init__(self, repo_path: Path, *, worktrees_root: Path | None = None) -> None:
+            del repo_path, worktrees_root
+
+        async def create_worktree(self, **kwargs: Any) -> WorktreeHandle:
+            return WorktreeHandle(
+                run_id=kwargs["run_id"],
+                task_id=kwargs["task_id"],
+                attempt=kwargs["attempt"],
+                path=wt_dir,
+                branch="orch/cancel-1",
+                base_ref=kwargs["base_ref"],
+                base_commit="deadbeef",
+            )
+
+        async def cleanup_worktree(self, path: Path, **kwargs: Any) -> None:
+            del kwargs
+            cleaned_paths.append(path)
+
+    class _HangingExecutor:
+        async def execute(self, *args: Any, **kwargs: Any) -> Any:
+            del args, kwargs
+            started.set()
+            await asyncio.sleep(30)
+
+    monkeypatch.setattr(worker_mod, "WorktreeManager", _FakeMgr)
+    worker = OrchestratorWorker(
+        store=store,
+        executor=_HangingExecutor(),  # type: ignore[arg-type]
+        worker_id="w-cancel",
+        heartbeat_interval_seconds=10.0,
+        cleanup_on_failure=True,
+    )
+
+    async def _run() -> None:
+        run_task = asyncio.create_task(worker.run_once())
+        await asyncio.wait_for(started.wait(), timeout=2.0)
+        run_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await run_task
+
+    asyncio.run(_run())
+    assert cleaned_paths == [wt_dir]
+

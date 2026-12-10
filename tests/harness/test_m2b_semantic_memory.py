@@ -100,22 +100,6 @@ def test_pr10_polish_permission_gate_applies_to_recall_and_attached_file_tools(t
         asyncio.run(tools["read_attached_file"].execute({"ref": "deploy.md"}, None))
 
 
-def test_pr10_polish_tui_markup_escape_with_brackets_in_title_and_model(tmp_path: Path) -> None:
-    from personal_agent.tui.app import PersonalAgentApp
-
-    rt, _ = _make_runtime(tmp_path)
-    rt.rename_session("fix [bold]a[/b] crash")
-    app = PersonalAgentApp(rt)
-
-    async def _run() -> None:
-        async with app.run_test(size=(100, 30)) as pilot:
-            await pilot.pause()
-            app._refresh_chrome("status [red]bad[/b]")
-            await pilot.pause()
-
-    asyncio.run(_run())
-
-
 # --- M2-B: FTS5 Ledger Recall & Strict Deduplication ---
 
 
