@@ -1,0 +1,354 @@
+from __future__ import annotations
+
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+from pi_python import AssistantMessage, ModelEvent, ScriptedProvider
+from starlette.testclient import TestClient
+
+from personal_agent.daemon import (
+    DaemonStore,
+    NotificationRecord,
+    WakeupCoordinator,
+)
+from personal_agent.daemon.notifiers import DeliveryResult
+from personal_agent.feeds import (
+    FeedSourceConfig,
+    FeedsConfig,
+    FeedsStore,
+    normalize_feed_url,
+    parse_json_feed,
+    parse_rss_or_atom,
+    save_feeds_config,
+    sync_all_feeds,
+)
+from personal_agent.mail.models import MailAccountConfig, MailMessageRecord
+from personal_agent.mail.store import MailStore
+from personal_agent.paths import AgentPaths
+from personal_agent.runtime import AgentRuntime
+from personal_agent.server import ServerConfig, create_server_app
+from personal_agent.storage.blobs import LocalBlobStore
+
+SAMPLE_RSS = b"""<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    <title>Tech News</title>
+    <item>
+      <guid>hn-101</guid>
+      <title>SQLite FTS5 Deep Dive</title>
+      <link>https://example.com/fts5</link>
+      <description>&lt;p&gt;Fast &lt;b&gt;local&lt;/b&gt; search.&lt;/p&gt;</description>
+      <pubDate>Thu, 10 Dec 2026 01:00:00 GMT</pubDate>
+    </item>
+    <item>
+      <guid>hn-102</guid>
+      <title>Agent Harness Benchmarks</title>
+      <link>https://example.com/harness</link>
+      <description>Eval notes.</description>
+      <pubDate>Thu, 10 Dec 2026 02:00:00 GMT</pubDate>
+    </item>
+  </channel>
+</rss>
+"""
+
+SAMPLE_ATOM = b"""<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>Releases</title>
+  <entry>
+    <id>tag:github.com,2008:Repository/1/v2.0.0</id>
+    <title>v2.0.0 Released</title>
+    <link rel="alternate" href="https://github.com/acme/demo/releases/tag/v2.0.0"/>
+    <updated>2026-12-10T03:00:00Z</updated>
+    <summary>Major performance improvements.</summary>
+  </entry>
+</feed>
+"""
+
+SAMPLE_JSON_FEED = b"""{
+  "version": "https://jsonfeed.org/version/1.1",
+  "title": "JSON Blog",
+  "items": [
+    {
+      "id": "jf-1",
+      "title": "JSON Feed Item",
+      "url": "https://example.org/jf-1",
+      "summary": "Clean structured update.",
+      "date_published": "2026-12-10T04:00:00Z"
+    }
+  ]
+}"""
+
+
+async def _public_dns(_host: str, _port: int) -> list[str]:
+    return ["93.184.216.34"]
+
+
+class _RecordingNotifier:
+    name = "test_recorder"
+
+    def __init__(self) -> None:
+        self.sent: list[NotificationRecord] = []
+
+    async def send(self, notification: NotificationRecord) -> DeliveryResult:
+        self.sent.append(notification)
+        return DeliveryResult(channel=self.name, ok=True, detail="recorded")
+
+
+class _FakeImapAdapter:
+    def __init__(self, account_id: str, batches: list[list[MailMessageRecord]]) -> None:
+        self.account = MailAccountConfig(
+            id=account_id,
+            adapter="imap_smtp",
+            email_address=f"{account_id}@example.com",
+            imap_host="imap.example.com",
+            smtp_host="smtp.example.com",
+        )
+        self._batches = list(batches)
+        self.sync_calls = 0
+
+    @property
+    def account_id(self) -> str:
+        return self.account.id
+
+    async def sync_and_enqueue(self, store: MailStore, enqueue: Any = None) -> list[MailMessageRecord]:
+        del store, enqueue
+        self.sync_calls += 1
+        if self._batches:
+            return self._batches.pop(0)
+        return []
+
+
+def test_feed_parsers_normalize_github_and_reject_unsafe_xml() -> None:
+    assert normalize_feed_url("github_releases", "anthropics/claude-code") == (
+        "https://github.com/anthropics/claude-code/releases.atom"
+    )
+    assert normalize_feed_url("github_releases", "https://github.com/NelxJoe306/personal-agent/") == (
+        "https://github.com/NelxJoe306/personal-agent/releases.atom"
+    )
+
+    rss_items = parse_rss_or_atom(SAMPLE_RSS, max_items=10)
+    assert len(rss_items) == 2
+    assert rss_items[0].title == "SQLite FTS5 Deep Dive"
+    assert rss_items[0].link == "https://example.com/fts5"
+    assert rss_items[0].summary == "Fast local search."
+
+    atom_items = parse_rss_or_atom(SAMPLE_ATOM, max_items=10)
+    assert len(atom_items) == 1
+    assert atom_items[0].title == "v2.0.0 Released"
+    assert atom_items[0].link == "https://github.com/acme/demo/releases/tag/v2.0.0"
+
+    jf_items = parse_json_feed(SAMPLE_JSON_FEED, max_items=10)
+    assert len(jf_items) == 1
+    assert jf_items[0].title == "JSON Feed Item"
+
+    # Reject XML DOCTYPE / ENTITY expansion (XXE / Billion Laughs defense)
+    xxe_payload = b'<?xml version="1.0"?><!DOCTYPE foo [<!ENTITY x "boom">]><rss><channel></channel></rss>'
+    with pytest.raises(ValueError, match="DOCTYPE or ENTITY"):
+        parse_rss_or_atom(xxe_payload)
+
+
+@pytest.mark.asyncio
+async def test_sync_all_feeds_dedupes_conditional_304_and_blocks_ssrf(tmp_path: Path) -> None:
+    store = FeedsStore(tmp_path / "feeds.db")
+    request_headers: list[dict[str, str]] = []
+    call_count = 0
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        nonlocal call_count
+        call_count += 1
+        request_headers.append(dict(request.headers))
+        if request.headers.get("if-none-match") == '"etag-v1"':
+            return httpx.Response(304, headers={"ETag": '"etag-v1"'})
+        return httpx.Response(
+            200,
+            content=SAMPLE_RSS,
+            headers={"Content-Type": "application/rss+xml", "ETag": '"etag-v1"'},
+        )
+
+    transport = httpx.MockTransport(_handler)
+    cfg = FeedsConfig(
+        sources=(
+            FeedSourceConfig(id="hn", name="HN", kind="rss", url="https://example.com/feed.xml"),
+            FeedSourceConfig(id="ssrf", name="Bad", kind="rss", url="http://127.0.0.1/secret.xml"),
+        )
+    )
+
+    async def _dns(host: str, _port: int) -> list[str]:
+        return ["127.0.0.1"] if host == "127.0.0.1" else ["93.184.216.34"]
+
+    first = await sync_all_feeds(cfg, store, transport=transport, dns_resolver=_dns)
+    assert first.sources_checked == 2
+    assert len(first.new_items) == 2
+    assert "ssrf" in first.errors and "SSRF blocked" in first.errors["ssrf"]
+    assert call_count == 1  # SSRF blocked BEFORE hitting HTTP transport
+
+    # Second sync sends If-None-Match -> 304 Not Modified -> 0 new items
+    second = await sync_all_feeds(cfg, store, transport=transport, dns_resolver=_dns)
+    assert len(second.new_items) == 0
+    assert request_headers[-1].get("if-none-match") == '"etag-v1"'
+
+
+@pytest.mark.asyncio
+async def test_wakeup_daily_first_cooldown_zero_token_silence_and_delta_delivery(tmp_path: Path) -> None:
+    daemon_store = DaemonStore(tmp_path / "daemon.db")
+    mail_store = MailStore(tmp_path / "mail.db", blobs=LocalBlobStore(tmp_path / "blobs"))
+    feeds_store = FeedsStore(tmp_path / "feeds.db")
+    feeds_cfg_path = tmp_path / "feeds.json"
+
+    save_feeds_config(
+        feeds_cfg_path,
+        FeedsConfig(
+            daily_brief_enabled=True,
+            cooldown_minutes=30,
+            sources=(FeedSourceConfig(id="hn", name="HN", kind="rss", url="https://example.com/rss"),),
+        ),
+    )
+
+    feed_payloads = [SAMPLE_RSS, SAMPLE_RSS, SAMPLE_ATOM]
+
+    def _feed_handler(_request: httpx.Request) -> httpx.Response:
+        body = feed_payloads.pop(0) if feed_payloads else SAMPLE_ATOM
+        return httpx.Response(200, content=body, headers={"Content-Type": "application/xml"})
+
+    mail_msg_1 = MailMessageRecord(
+        id="mail_1",
+        account_id="primary",
+        provider_msg_id="uid-1",
+        thread_id="thr_1",
+        from_addr="alice@example.com",
+        subject="PR Review Request",
+        received_at="2026-12-10T01:30:00+00:00",
+        snippet="Please review PR #57.",
+    )
+    fake_mail = _FakeImapAdapter("primary", batches=[[mail_msg_1], [], []])
+
+    llm_prompts: list[str] = []
+
+    class _CountingProvider:
+        async def stream(self, request: Any, cancel: Any = None) -> Any:
+            del cancel
+            prompt_text = "\n".join(str(getattr(m, "content", "")) for m in request.messages)
+            llm_prompts.append(prompt_text)
+            yield ModelEvent.done(AssistantMessage.text("汇总完成：1 封邮件 + 信息源更新。"))
+
+    notifier = _RecordingNotifier()
+    coord = WakeupCoordinator(
+        daemon_store=daemon_store,
+        mail_store=mail_store,
+        feeds_store=feeds_store,
+        feeds_config_path=feeds_cfg_path,
+        get_mail_adapters=lambda: {"primary": fake_mail},  # type: ignore[dict-item]
+        get_provider_and_model=lambda: (_CountingProvider(), "mock-brief-model"),
+        get_target_session_id=lambda: "ses_chief",
+        notifiers=[notifier],
+        transport=httpx.MockTransport(_feed_handler),
+        dns_resolver=_public_dns,
+    )
+
+    t0 = datetime(2026, 12, 10, 2, 0, 0, tzinfo=UTC)
+
+    # 1. Daily first open -> full daily_brief with 1 LLM call wrapped in cryptographic untrusted boundary
+    res1 = await coord.handle_wakeup("app_start", now=t0)
+    assert res1.status == "delivered"
+    assert res1.mode == "daily_brief"
+    assert res1.new_emails == 1
+    assert res1.new_feed_items == 2
+    assert res1.llm_called is True
+    assert len(llm_prompts) == 1
+    assert "<untrusted_briefing_data_" in llm_prompts[0]
+    assert len(notifier.sent) == 1
+    assert notifier.sent[0].session_id == "ses_chief"
+
+    # 2. Resume 10 minutes later (within 30m cooldown) -> skipped_cooldown, 0 mail syncs, 0 LLM calls
+    res2 = await coord.handle_wakeup("resume", now=t0 + timedelta(minutes=10))
+    assert res2.status == "skipped_cooldown"
+    assert res2.mode == "delta"
+    assert res2.llm_called is False
+    assert fake_mail.sync_calls == 1
+    assert len(llm_prompts) == 1
+
+    # 3. Online 45 minutes later with NO new items -> quiet_no_updates, 0 LLM calls, 0 new notifications
+    res3 = await coord.handle_wakeup("online", now=t0 + timedelta(minutes=45))
+    assert res3.status == "quiet_no_updates"
+    assert res3.mode == "delta"
+    assert res3.llm_called is False
+    assert fake_mail.sync_calls == 2
+    assert len(llm_prompts) == 1
+    assert len(notifier.sent) == 1
+
+    # 4. Unlock 90 minutes later with 1 new Atom release item -> delivered delta in 1 LLM call
+    res4 = await coord.handle_wakeup("unlock", now=t0 + timedelta(minutes=90))
+    assert res4.status == "delivered"
+    assert res4.mode == "delta"
+    assert res4.new_feed_items == 1
+    assert res4.llm_called is True
+    assert len(llm_prompts) == 2
+    assert len(notifier.sent) == 2
+
+
+def test_feeds_and_lifecycle_wakeup_http_api(tmp_path: Path) -> None:
+    paths = AgentPaths(home=tmp_path / "pa-home")
+    transport = httpx.MockTransport(
+        lambda _req: httpx.Response(200, content=SAMPLE_ATOM, headers={"Content-Type": "application/atom+xml"})
+    )
+    rt = AgentRuntime(
+        cwd=tmp_path,
+        paths=paths,
+        provider=ScriptedProvider([AssistantMessage.text("今日简报：acme/demo 发布 v2.0.0")]),
+        model="mock-model",
+        allow_shell=False,
+        tool_role="chief_router",
+        web_transport=transport,
+        web_dns_resolver=_public_dns,
+    )
+    app = create_server_app(rt, config=ServerConfig(token="test-tok"), close_runtime_on_shutdown=True)
+    headers = {"Authorization": "Bearer test-tok"}
+
+    with TestClient(app) as client:
+        # Unauthenticated rejected
+        assert client.get("/api/feeds").status_code == 401
+        assert client.post("/api/lifecycle/wakeup", json={"reason": "app_start"}).status_code == 401
+
+        # Add GitHub Releases feed via owner/repo shorthand
+        r_add = client.post(
+            "/api/feeds/sources",
+            headers=headers,
+            json={"name": "Acme Demo", "kind": "github_releases", "url": "acme/demo"},
+        )
+        assert r_add.status_code == 200
+        added = r_add.json()
+        assert added["source"]["url"] == "https://github.com/acme/demo/releases.atom"
+        assert len(added["sources"]) == 1
+
+        # Reject invalid cooldown & invalid wakeup reason
+        assert (
+            client.patch("/api/feeds/settings", headers=headers, json={"cooldown_minutes": True}).status_code == 400
+        )
+        assert (
+            client.patch("/api/feeds/settings", headers=headers, json={"cooldown_minutes": 45}).status_code == 200
+        )
+        assert (
+            client.post("/api/lifecycle/wakeup", headers=headers, json={"reason": "bogus"}).status_code == 400
+        )
+
+        # First app_start wakeup -> delivers daily_brief into Piro-bot inbox & chat session
+        r_wake1 = client.post("/api/lifecycle/wakeup", headers=headers, json={"reason": "app_start"})
+        assert r_wake1.status_code == 200
+        w1 = r_wake1.json()
+        assert w1["status"] == "delivered"
+        assert w1["mode"] == "daily_brief"
+        assert w1["new_feed_items"] == 1
+        assert w1["cooldown_minutes"] == 45
+
+        # Immediate resume -> skipped_cooldown
+        r_wake2 = client.post("/api/lifecycle/wakeup", headers=headers, json={"reason": "resume"})
+        assert r_wake2.status_code == 200
+        assert r_wake2.json()["status"] == "skipped_cooldown"
+
+        # Delete source -> 200 then 404
+        src_id = added["source"]["id"]
+        assert client.delete(f"/api/feeds/sources/{src_id}", headers=headers).status_code == 200
+        assert client.delete(f"/api/feeds/sources/{src_id}", headers=headers).status_code == 404

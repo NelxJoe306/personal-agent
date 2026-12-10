@@ -14,6 +14,7 @@ const {
   globalShortcut,
   ipcMain,
   nativeImage,
+  powerMonitor,
   protocol,
   shell,
 } = require("electron");
@@ -47,6 +48,40 @@ let tray = null;
 let backendProcess = null;
 let connectionInfo = { url: "", token: "", workspace: "" };
 let isQuitting = false;
+let wakeupTimer = null;
+
+function scheduleLifecycleWakeup(reason, delayMs = 3500) {
+  if (isQuitting || !connectionInfo.url || !connectionInfo.token) {
+    return;
+  }
+  if (wakeupTimer) {
+    clearTimeout(wakeupTimer);
+    wakeupTimer = null;
+  }
+  wakeupTimer = setTimeout(() => {
+    wakeupTimer = null;
+    if (isQuitting || !connectionInfo.url || !connectionInfo.token) {
+      return;
+    }
+    const controller = new AbortController();
+    const abortTimer = setTimeout(() => controller.abort(), 30_000);
+    fetch(`${connectionInfo.url}/api/lifecycle/wakeup`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${connectionInfo.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ reason, force: false }),
+      signal: controller.signal,
+    })
+      .catch(() => {
+        // Ignore transient offline/network errors during sleep/resume transitions
+      })
+      .finally(() => {
+        clearTimeout(abortTimer);
+      });
+  }, Math.max(0, delayMs));
+}
 
 function parseCliArgs(argv) {
   const opts = {
@@ -550,6 +585,15 @@ if (!gotLock) {
     setupTray();
     mainWindow = createMainWindow();
 
+    // Trigger daily-first-open / cooldown-gated wakeup briefing on startup, resume, and screen unlock.
+    scheduleLifecycleWakeup("app_start", 2500);
+    powerMonitor.on("resume", () => {
+      scheduleLifecycleWakeup("resume", 4500);
+    });
+    powerMonitor.on("unlock-screen", () => {
+      scheduleLifecycleWakeup("unlock", 3500);
+    });
+
     try {
       globalShortcut.register("CommandOrControl+Shift+A", () => {
         toggleWindow();
@@ -561,6 +605,10 @@ if (!gotLock) {
 
   app.on("before-quit", () => {
     isQuitting = true;
+    if (wakeupTimer) {
+      clearTimeout(wakeupTimer);
+      wakeupTimer = null;
+    }
     globalShortcut.unregisterAll();
     stopPythonBackend();
   });

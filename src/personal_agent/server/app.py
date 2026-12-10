@@ -24,10 +24,12 @@ from ..daemon import (
     DaemonAlreadyRunningError,
     PersonalAgentDaemon,
     StatelessTriageRouterHandler,
+    WakeupCoordinator,
     build_notifiers_from_config,
     load_daemon_config,
 )
 from ..daemon.router import EventRouter
+from ..feeds import FeedsStore
 from ..mail import MailEventIngestor
 from ..runtime import AgentRuntime
 from .approvals import ApprovalBroker
@@ -41,6 +43,7 @@ from .auth import (
 )
 from .bot_pool import BotPool, GlobalEventHub, ServerEventHubNotifier
 from .routes_bots import build_bot_and_home_routes
+from .routes_feeds import build_feeds_and_lifecycle_routes
 from .routes_mcp import build_mcp_routes
 from .routes_tasks import build_task_routes
 from .routes_workspace import build_workspace_routes
@@ -143,6 +146,34 @@ def create_server_app(
 
     webhooks_db = cfg.webhooks_db_path or (runtime.paths.home / "webhooks.db")
     webhook_store = WebhookDeliveryStore(webhooks_db)
+    feeds_store = FeedsStore(runtime.paths.feeds_db_path)
+
+    def _resolve_push_session_id() -> str:
+        push_bot = bot_store.get_push_bot()
+        if push_bot is not None and push_bot.session_id:
+            return push_bot.session_id
+        return runtime.session.id
+
+    wakeup_notifiers = [
+        *build_notifiers_from_config(
+            desktop_toast=False,
+            webhooks=load_daemon_config(runtime.paths.daemon_config_path).webhooks,
+        ),
+        ServerEventHubNotifier(event_hub, bot_store),
+    ]
+    wakeup_coordinator = WakeupCoordinator(
+        daemon_store=runtime.daemon_store,
+        mail_store=runtime.mail_store,
+        feeds_store=feeds_store,
+        feeds_config_path=runtime.paths.feeds_config_path,
+        get_mail_adapters=runtime.get_mail_adapters,
+        get_provider_and_model=runtime.active_provider_and_model,
+        get_target_session_id=_resolve_push_session_id,
+        orchestrator_store=runtime.orchestrator_store,
+        notifiers=wakeup_notifiers,
+        transport=runtime._web_transport,
+        dns_resolver=runtime._web_dns_resolver,
+    )
     webhook_processor = WebhookProcessor(
         sources=cfg.webhook_sources,
         delivery_store=webhook_store,
@@ -566,6 +597,12 @@ def create_server_app(
             runtime=runtime,
             require_auth=_require_auth,
         ),
+        *build_feeds_and_lifecycle_routes(
+            runtime=runtime,
+            feeds_store=feeds_store,
+            wakeup=wakeup_coordinator,
+            require_auth=_require_auth,
+        ),
         Route("/api/chat/send", api_chat_send, methods=["POST"]),
         Route("/api/chat/stream", api_chat_stream, methods=["POST"]),
         Route("/api/chat/abort", api_chat_abort, methods=["POST"]),
@@ -737,6 +774,8 @@ def create_server_app(
     app.state.webhook_store = webhook_store
     app.state.event_hub = event_hub
     app.state.bot_store = bot_store
+    app.state.feeds_store = feeds_store
+    app.state.wakeup_coordinator = wakeup_coordinator
     return app
 
 

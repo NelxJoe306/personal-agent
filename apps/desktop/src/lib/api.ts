@@ -5,6 +5,8 @@ import type {
   BackgroundTasksResponse,
   BotProfile,
   ConnectionInfo,
+  FeedKind,
+  FeedsSnapshotResponse,
   HomeDashboardData,
   HomeEmailSummary,
   McpSnapshotResponse,
@@ -12,6 +14,7 @@ import type {
   ServerStatus,
   StoredMessage,
   UserProfile,
+  WakeupResponse,
 } from "./types";
 
 export class ApiError extends Error {
@@ -421,6 +424,69 @@ export async function abortChat(conn: ConnectionInfo, botId?: string): Promise<v
   await requestJson(conn, "/api/chat/abort", {
     method: "POST",
     body: JSON.stringify(botId ? { bot_id: botId } : {}),
+  });
+}
+
+// --- Wakeup Lifecycle & Tier-1 Feeds ---
+
+export async function triggerLifecycleWakeup(
+  conn: ConnectionInfo,
+  reason: "app_start" | "resume" | "unlock" | "online" | "manual" = "manual",
+  force = false
+): Promise<WakeupResponse> {
+  return requestJson(conn, "/api/lifecycle/wakeup", {
+    method: "POST",
+    body: JSON.stringify({ reason, force }),
+  });
+}
+
+export async function fetchFeedsSnapshot(conn: ConnectionInfo, limit = 20): Promise<FeedsSnapshotResponse> {
+  return requestJson(conn, `/api/feeds?limit=${encodeURIComponent(String(limit))}`);
+}
+
+export async function upsertFeedSource(
+  conn: ConnectionInfo,
+  payload: {
+    id?: string;
+    name: string;
+    kind: FeedKind;
+    url: string;
+    enabled?: boolean;
+    max_items?: number;
+    tags?: string[];
+  }
+): Promise<FeedsSnapshotResponse> {
+  return requestJson(conn, "/api/feeds/sources", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function deleteFeedSource(
+  conn: ConnectionInfo,
+  sourceId: string
+): Promise<FeedsSnapshotResponse> {
+  return requestJson(conn, `/api/feeds/sources/${encodeURIComponent(sourceId)}`, {
+    method: "DELETE",
+  });
+}
+
+export async function updateFeedsSettings(
+  conn: ConnectionInfo,
+  payload: { daily_brief_enabled?: boolean; cooldown_minutes?: number }
+): Promise<FeedsSnapshotResponse> {
+  return requestJson(conn, "/api/feeds/settings", {
+    method: "PATCH",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function syncFeedsNow(
+  conn: ConnectionInfo
+): Promise<FeedsSnapshotResponse & { sources_checked: number; new_items_count: number; errors: Record<string, string> }> {
+  return requestJson(conn, "/api/feeds/sync", {
+    method: "POST",
+    body: JSON.stringify({}),
   });
 }
 
