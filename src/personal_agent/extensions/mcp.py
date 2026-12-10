@@ -353,7 +353,7 @@ MCP_PRESET_TEMPLATES: tuple[dict[str, Any], ...] = (
     {
         "id": "custom_http",
         "label": "自定义远程 HTTP MCP",
-        "description": "连接任意远程 Streamable HTTP / SSE MCP 服务",
+        "description": "连接任意远程 Streamable HTTP MCP 服务",
         "name": "custom-http",
         "transport": "http",
         "command": "",

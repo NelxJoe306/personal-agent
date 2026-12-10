@@ -24,120 +24,6 @@ from personal_agent.server import ServerConfig, create_server_app
 from personal_agent.storage import SQLiteSessionStore
 
 
-def test_bot_store_migrates_v1_digest_bot_into_chief(tmp_path: Path, agent_paths: AgentPaths) -> None:
-    store = SQLiteSessionStore(agent_paths.database_path, workspace=tmp_path)
-    ses_chief = store.create_session(tmp_path, title="总管家", session_id="ses_chief_v1")
-    ses_digest = store.create_session(tmp_path, title="信息推送", session_id="ses_digest_v1")
-    ses_coder = store.create_session(tmp_path, title="编程助手", session_id="ses_coder_v1")
-    store.append_messages(ses_digest.id, [AssistantMessage.text("**旧推送标题**\n\n历史推送内容")])
-
-    legacy_v1 = {
-        "version": 1,
-        "user_profile": {"name": "测试用户", "avatar_artifact_id": "", "avatar_color": "#10b981"},
-        "bots": [
-            {
-                "id": "bot_chief",
-                "name": "总管家",
-                "tagline": "统筹全局",
-                "avatar_shape": "spark",
-                "avatar_color": "#5288c1",
-                "persona": "你是总管家。",
-                "session_id": ses_chief.id,
-                "pinned": True,
-                "receives_push": False,
-                "system_bot": True,
-            },
-            {
-                "id": "bot_digest",
-                "name": "信息推送",
-                "tagline": "后台推送",
-                "avatar_shape": "bell",
-                "avatar_color": "#10b981",
-                "persona": "信息推送。",
-                "session_id": ses_digest.id,
-                "pinned": False,
-                "receives_push": True,
-                "system_bot": True,
-            },
-            {
-                "id": "bot_coder",
-                "name": "编程助手",
-                "tagline": "写代码",
-                "avatar_shape": "code",
-                "avatar_color": "#8b5cf6",
-                "persona": "写代码。",
-                "session_id": ses_coder.id,
-                "pinned": False,
-                "receives_push": True,
-                "system_bot": False,
-            },
-        ],
-    }
-    agent_paths.bots_config_path.parent.mkdir(parents=True, exist_ok=True)
-    agent_paths.bots_config_path.write_text(json.dumps(legacy_v1, ensure_ascii=False), encoding="utf-8")
-
-    bot_store = BotStore(agent_paths.bots_config_path, store, cwd=tmp_path)
-    user, bots = bot_store.load()
-
-    assert user.name == "测试用户"
-    assert [b.id for b in bots] == ["bot_chief", "bot_coder"]
-    chief = bots[0]
-    assert chief.pinned is True
-    assert chief.receives_push is True
-    # Other bots' stale receives_push flags are cleared so only chief receives pushes
-    assert bots[1].receives_push is False
-    assert bot_store.get_push_bot() is not None
-    assert bot_store.get_push_bot().id == "bot_chief"  # type: ignore[union-attr]
-
-    # Legacy digest history was folded into chief's session
-    chief_msgs = store.load_messages(chief.session_id)
-    assert any("历史推送内容" in str(getattr(m, "content", "")) for m in chief_msgs)
-
-    # Persisted file upgraded to schema version 2 without bot_digest
-    saved = json.loads(agent_paths.bots_config_path.read_text(encoding="utf-8"))
-    assert saved["version"] == BOTS_SCHEMA_VERSION
-    assert all(b["id"] != "bot_digest" for b in saved["bots"])
-
-    # Subsequent pushes land directly on bot_chief
-    push_bot_id = bot_store.append_push_to_bot("新邮件到达", "来自 CI 的通知")
-    assert push_bot_id == "bot_chief"
-    chief_msgs_after = store.load_messages(chief.session_id)
-    assert any("新邮件到达" in str(getattr(m, "content", "")) for m in chief_msgs_after)
-
-
-def test_bot_store_preserves_digest_bot_when_migration_copy_fails(
-    tmp_path: Path, agent_paths: AgentPaths, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    store = SQLiteSessionStore(agent_paths.database_path, workspace=tmp_path)
-    ses_chief = store.create_session(tmp_path, title="总管家", session_id="ses_chief_fail")
-    ses_digest = store.create_session(tmp_path, title="信息推送", session_id="ses_digest_fail")
-    store.append_messages(ses_digest.id, [AssistantMessage.text("不能丢的历史推送")])
-
-    legacy_v1 = {
-        "version": 1,
-        "user_profile": {"name": "你", "avatar_artifact_id": "", "avatar_color": "#10b981"},
-        "bots": [
-            {"id": "bot_chief", "name": "总管家", "session_id": ses_chief.id, "pinned": True, "receives_push": False},
-            {"id": "bot_digest", "name": "信息推送", "session_id": ses_digest.id, "pinned": False, "receives_push": True},
-        ],
-    }
-    agent_paths.bots_config_path.parent.mkdir(parents=True, exist_ok=True)
-    agent_paths.bots_config_path.write_text(json.dumps(legacy_v1, ensure_ascii=False), encoding="utf-8")
-
-    def _boom(*_args: Any, **_kwargs: Any) -> Any:
-        raise RuntimeError("disk locked")
-
-    monkeypatch.setattr(store, "append_messages", _boom)
-    bot_store = BotStore(agent_paths.bots_config_path, store, cwd=tmp_path)
-    _, bots = bot_store.load()
-
-    # bot_digest is preserved and schema stays at v1 so next startup can safely retry
-    assert [b.id for b in bots] == ["bot_chief", "bot_digest"]
-    on_disk = json.loads(agent_paths.bots_config_path.read_text(encoding="utf-8"))
-    assert on_disk["version"] == 1
-    assert any(b["id"] == "bot_digest" for b in on_disk["bots"])
-
-
 @pytest.mark.asyncio
 async def test_stateless_triage_router_handler_zero_tools_and_no_hidden_session(
     agent_paths: AgentPaths,
@@ -355,7 +241,8 @@ def test_bot_store_quarantines_corrupt_json_instead_of_overwriting(
 
     bot_store = BotStore(agent_paths.bots_config_path, store, cwd=tmp_path)
     _user, bots = bot_store.load()
-    assert len(bots) == 3
+    assert len(bots) == 1
+    assert bots[0].id == "bot_chief"
 
     quarantined = list(agent_paths.bots_config_path.parent.glob("bots.json.corrupt-*"))
     assert len(quarantined) == 1

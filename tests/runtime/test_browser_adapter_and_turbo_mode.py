@@ -13,7 +13,6 @@ from personal_agent.browser import BrowserRegistry, EgoLiteBrowserAdapter
 from personal_agent.commands import create_default_command_registry
 from personal_agent.config import load_config
 from personal_agent.permissions import PermissionGate, PermissionRules
-from personal_agent.tui.app import PersonalAgentApp
 
 
 def _make_fake_ego_install(root: Path) -> tuple[Path, Path]:
@@ -272,66 +271,3 @@ async def test_mode_slash_command_persists_turbo_for_interactive_but_not_headles
     for role in ("router", "verifier", "coding_worker"):
         rt_role = make_runtime(paths=agent_paths, tool_role=role)
         assert rt_role.permissions.mode == "default", f"role={role} must stay default, not inherit turbo"
-
-
-async def test_tui_does_not_force_scroll_bottom_when_user_scrolled_up_during_thinking(
-    make_runtime: Any,
-) -> None:
-    rt = make_runtime()
-    app = PersonalAgentApp(rt)
-    async with app.run_test(size=(100, 24)) as pilot:
-        # Fill transcript with enough history to make VerticalScroll scrollable
-        for i in range(40):
-            app._append_user(f"Historical message line {i}")
-        await pilot.pause()
-
-        transcript = app._transcript()
-        assert transcript.max_scroll_y > 10
-
-        # User scrolls up near the top to read earlier messages
-        transcript.scroll_to(y=0, animate=False)
-        await pilot.pause()
-        assert transcript.scroll_y == 0
-
-        # Simulate active thinking & streaming text ticks via real agent events — MUST NOT yank user back to bottom!
-        from pi_python import Event
-
-        app._on_agent_event(
-            Event(
-                type="message_update",
-                run_id="r1",
-                turn_id="t1",
-                sequence=1,
-                data={"delta_type": "thinking_delta", "delta": "Step 1: thinking carefully...\n" * 15},
-            )
-        )
-        app._tick_activity()
-        app._on_agent_event(
-            Event(
-                type="message_update",
-                run_id="r1",
-                turn_id="t1",
-                sequence=2,
-                data={"delta_type": "text_delta", "delta": "Streaming answer line\n" * 10},
-            )
-        )
-        app._tick_activity()
-        await pilot.pause()
-        assert transcript.scroll_y == 0
-
-        # Once user returns to bottom, subsequent streaming ticks auto-follow bottom again
-        transcript.scroll_end(animate=False)
-        await pilot.pause()
-        assert app._is_transcript_near_bottom()
-        app._on_agent_event(
-            Event(
-                type="message_update",
-                run_id="r1",
-                turn_id="t1",
-                sequence=3,
-                data={"delta_type": "text_delta", "delta": "More streamed output\n" * 20},
-            )
-        )
-        app._tick_activity()
-        await pilot.pause()
-        assert app._is_transcript_near_bottom()

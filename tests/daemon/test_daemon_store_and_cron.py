@@ -306,39 +306,33 @@ async def test_extra_attempts_rejected_across_event_store_executor_and_tool(tmp_
         assert not gate_called
 
 
-def test_legacy_v1_daemon_db_migrates_to_schema_v2(tmp_path: Path) -> None:
-    legacy_db = tmp_path / "legacy_v1.db"
-    conn = sqlite3.connect(str(legacy_db))
-    conn.executescript(
-        """
-        CREATE TABLE daemon_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-        INSERT INTO daemon_meta(key, value) VALUES ('schema_version', '1');
-        CREATE TABLE cron_jobs (
-            id TEXT PRIMARY KEY,
-            name TEXT NOT NULL UNIQUE,
-            cron_expr TEXT NOT NULL,
-            event_type TEXT NOT NULL,
-            title TEXT NOT NULL,
-            payload_json TEXT NOT NULL DEFAULT '{}',
-            priority TEXT NOT NULL DEFAULT 'normal',
-            enabled INTEGER NOT NULL DEFAULT 1,
-            last_run_at TEXT NOT NULL DEFAULT '',
-            next_run_at TEXT NOT NULL DEFAULT '',
-            updated_at TEXT NOT NULL
-        );
-        INSERT INTO cron_jobs(id, name, cron_expr, event_type, title, updated_at)
-        VALUES ('crn_legacy', 'legacy_daily', '0 9 * * *', 'digest.daily', 'Legacy Daily', '2026-11-26T00:00:00+00:00');
-        """
+def test_daemon_reclaims_orphaned_executing_approvals(tmp_path: Path) -> None:
+    store = DaemonStore(tmp_path / "daemon.db")
+    ev, _ = store.enqueue_event(
+        InboundEventSpec(
+            source="mail",
+            event_type="email_received",
+            dedupe_key="k1",
+            title="Test",
+            payload={},
+            priority=EventPriority.NORMAL,
+        )
     )
-    conn.commit()
-    conn.close()
+    apr, _created = store.create_approval(
+        source_event_id=ev.id,
+        kind="mail_reply",
+        title="Reply",
+        summary="Send reply",
+        payload={},
+    )
+    store.decide_approval(apr.id, approve=True)
+    claimed = store.claim_next_approved_for_execution()
+    assert claimed is not None and claimed.status == ApprovalStatus.EXECUTING
 
-    migrated = DaemonStore(legacy_db)
-    assert migrated.schema_version() == 2
-    jobs = migrated.list_cron_jobs()
-    assert len(jobs) == 1
-    assert jobs[0].name == "legacy_daily"
-    assert jobs[0].timezone == "local"
+    recovered = store.reclaim_stale_executing_approvals(force_all_executing=True)
+    assert recovered == 1
+    after = store.get_approval(apr.id)
+    assert after is not None and after.status == ApprovalStatus.FAILED
 
 
 def test_cron_scheduler_wake_safe_leap_day_timezone_dom_dow_and_step(tmp_path: Path) -> None:

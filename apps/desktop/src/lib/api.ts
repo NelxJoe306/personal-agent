@@ -1,6 +1,8 @@
 import { SseParser, type SseFrame } from "./sse";
 import type {
   AttachedFile,
+  BackgroundTaskSummary,
+  BackgroundTasksResponse,
   BotProfile,
   ConnectionInfo,
   HomeDashboardData,
@@ -290,6 +292,31 @@ export async function deleteMcpSecret(
 
 export async function reloadMcp(conn: ConnectionInfo): Promise<McpSnapshotResponse> {
   return requestJson<McpSnapshotResponse>(conn, "/api/mcp/reload", { method: "POST" });
+}
+
+// --- Background Orchestrator Tasks ---
+
+export async function listBackgroundTasks(
+  conn: ConnectionInfo,
+  status = "",
+  limit = 30
+): Promise<BackgroundTasksResponse> {
+  const params = new URLSearchParams();
+  if (status.trim()) params.set("status", status.trim());
+  params.set("limit", String(limit));
+  return requestJson<BackgroundTasksResponse>(conn, `/api/tasks?${params.toString()}`);
+}
+
+export async function resumeBackgroundTask(
+  conn: ConnectionInfo,
+  taskId: string,
+  guidance = "",
+  extraAttempts = 1
+): Promise<{ task: BackgroundTaskSummary }> {
+  return requestJson(conn, `/api/tasks/${encodeURIComponent(taskId)}/resume`, {
+    method: "POST",
+    body: JSON.stringify({ guidance, extra_attempts: extraAttempts }),
+  });
 }
 
 // --- Files & Artifacts ---

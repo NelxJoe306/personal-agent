@@ -6,8 +6,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from pi_python import AssistantMessage, ModelEvent, ScriptedProvider, TextContent, ThinkingContent, ToolCall
-from textual.widgets import Collapsible, Input, Static
+from pi_python import AssistantMessage, ModelEvent, ScriptedProvider, ToolCall
 
 from personal_agent.orchestrator import (
     AcceptanceCheck,
@@ -21,7 +20,6 @@ from personal_agent.orchestrator import (
 from personal_agent.orchestrator.models import RunRecord, TaskRecord
 from personal_agent.paths import AgentPaths
 from personal_agent.runtime import AgentRuntime
-from personal_agent.tui import PersonalAgentApp
 
 
 def test_system_prompt_includes_os_subagent_ui_channel_and_role_isolation(tmp_path: Path) -> None:
@@ -41,7 +39,7 @@ def test_system_prompt_includes_os_subagent_ui_channel_and_role_isolation(tmp_pa
     assert "Subagent UI & Observability" in prompt
     assert "run_subagents" in prompt
     assert "dispatch_coding_task" in prompt
-    assert "without grepping repository source code" in prompt
+    assert "不要为此去 grep 仓库源码" in prompt
     assert "do NOT load generic writing/style skills" in prompt
 
     interactive_tool_names = {name for name, _ in rt_interactive.list_tools()}
@@ -57,113 +55,6 @@ def test_system_prompt_includes_os_subagent_ui_channel_and_role_isolation(tmp_pa
     )
     assert "run_subagents" not in {name for name, _ in rt_worker.list_tools()}
     assert "run_subagents" not in {name for name, _ in rt_verifier.list_tools()}
-
-
-@pytest.mark.asyncio
-async def test_run_subagents_executes_concurrently_streams_tui_cards_and_isolates_parent_context(
-    tmp_path: Path,
-) -> None:
-    """Parent calls run_subagents with 3 tasks -> runs concurrently, renders Subagent #1..#3 cards with thinking, parent stays clean."""
-    (tmp_path / "hello.txt").write_text("workspace-data\n", encoding="utf-8")
-
-    # Track concurrent in-flight subagent calls inside a custom async provider
-    active_children = 0
-    max_concurrent_children = 0
-    child_tool_names_seen: list[set[str]] = []
-
-    class _ConcurrentMockProvider:
-        async def stream(self, request: Any, cancel: Any = None) -> Any:
-            nonlocal active_children, max_concurrent_children
-            msgs = list(getattr(request, "messages", []) or [])
-            sys_prompt = str(getattr(request, "system_prompt", "") or "")
-            tools = list(getattr(request, "tools", []) or [])
-            if not sys_prompt and msgs and type(msgs[0]).__name__ == "SystemMessage":
-                sys_prompt = str(getattr(msgs[0], "content", "") or "")
-
-            # Parent turn 1: dispatch 3 lightweight subagents
-            if "isolated lightweight read-only subagent" not in sys_prompt:
-                has_tool_result = any(type(m).__name__ == "ToolResultMessage" for m in msgs)
-                if not has_tool_result:
-                    msg = AssistantMessage(
-                        [
-                            ToolCall(
-                                "call-sub",
-                                "run_subagents",
-                                {
-                                    "tasks": [
-                                        {"title": "Cat 1", "prompt": "Say meow 1 in thinking"},
-                                        {"title": "Cat 2", "prompt": "Say meow 2 in thinking"},
-                                        {"title": "Cat 3", "prompt": "Say meow 3 in thinking"},
-                                    ]
-                                },
-                            )
-                        ],
-                        stop_reason="tool_use",
-                    )
-                else:
-                    msg = AssistantMessage.text("3 个轻量并发子 Agent 已完成。")
-                yield ModelEvent.done(msg)
-                return
-
-            # Child subagent call: prove concurrent overlap & read-only tools only
-            child_tool_names_seen.append({t.name for t in tools})
-            active_children += 1
-            max_concurrent_children = max(max_concurrent_children, active_children)
-            try:
-                await asyncio.sleep(0.08)
-                user_text = str(getattr(msgs[-1], "content", ""))
-                thinking_secret = f"SUBAGENT_PRIVATE_THOUGHT: 你好喵 ({user_text})"
-                msg = AssistantMessage(
-                    [
-                        ThinkingContent(thinking=thinking_secret),
-                        TextContent(text=f"Compact reply for {user_text}"),
-                    ],
-                    stop_reason="stop",
-                )
-                yield ModelEvent.done(msg)
-            finally:
-                active_children -= 1
-
-    paths = AgentPaths(home=tmp_path / "pa-home")
-    runtime = AgentRuntime(cwd=tmp_path, paths=paths, provider=_ConcurrentMockProvider(), model="mock")
-    app = PersonalAgentApp(runtime)
-
-    async with app.run_test(size=(120, 36)) as pilot:
-        composer = app.query_one("#composer", Input)
-        composer.value = "请派发 3 个子 agent 跟我说你好喵"
-        await pilot.press("enter")
-        await pilot.pause(0.05)
-        async with asyncio.timeout(10):
-            await app.workers.wait_for_complete()
-        await pilot.pause(0.1)
-
-        # True concurrency proven (all 3 overlapped)
-        assert max_concurrent_children >= 2
-
-        # Every child had strictly read-only tools (no write/edit/bash/run_subagents/dispatch_coding_task)
-        assert len(child_tool_names_seen) == 3
-        for tset in child_tool_names_seen:
-            assert tset <= {"read", "glob", "grep"}
-            assert "write" not in tset and "bash" not in tset and "run_subagents" not in tset
-
-        # TUI shows 3 default-collapsed numbered Subagent #1..#3 cards with their thinking
-        cards = list(app.query(".subagent-card"))
-        assert len(cards) == 3
-        for idx, card in enumerate(cards, start=1):
-            assert isinstance(card, Collapsible)
-            assert card.collapsed is True
-            assert f"Subagent #{idx}" in card.title
-            thinking_rendered = str(card.query_one(".subagent-thinking", Static).render())
-            assert "SUBAGENT_PRIVATE_THOUGHT: 你好喵" in thinking_rendered
-
-        # Parent tool result MUST NOT leak child's raw thinking text into parent LLM context
-        parent_msgs = runtime.store.load_messages(runtime.session.id)
-        tool_results = [m for m in parent_msgs if type(m).__name__ == "ToolResultMessage"]
-        assert len(tool_results) == 1
-        tool_text = "".join(getattr(b, "text", "") for b in tool_results[0].content)
-        parsed = json.loads(tool_text)
-        assert [row["subagent"] for row in parsed] == [1, 2, 3]
-        assert "SUBAGENT_PRIVATE_THOUGHT" not in tool_text
 
 
 @pytest.mark.asyncio

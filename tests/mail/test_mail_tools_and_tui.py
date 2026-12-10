@@ -6,7 +6,6 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from textual.widgets import Collapsible, Static
 
 from personal_agent.commands import create_default_command_registry
 from personal_agent.mail import (
@@ -21,7 +20,6 @@ from personal_agent.mail import (
 )
 from personal_agent.mail import tools as mail_tools_mod
 from personal_agent.permissions import PermissionRules, is_sensitive_workspace_path
-from personal_agent.tui.app import PersonalAgentApp
 
 _ALL_MAIL_TOOLS = (
     "search_emails",
@@ -472,58 +470,6 @@ async def test_manage_mail_account_presets_update_ports_validation_and_secrets(
     # Custom domain without imap_host/smtp_host raises ValueError instead of saving broken empty hosts
     with pytest.raises(ValueError, match="explicit imap_host and smtp_host"):
         await mgr.execute({"action": "set", "email_address": "me@unknown-corp.example"}, None)
-
-
-async def test_tui_collapsible_approval_detail_preview_and_send(
-    tmp_path: Path,
-    make_runtime: Any,
-    fake_smtp_cls: Any,
-    make_mail_account: Any,
-) -> None:
-    acc = make_mail_account(account_id="tui_box")
-    sent_log: list[dict[str, Any]] = []
-    adapter = ImapSmtpMailAdapter(acc, smtp_factory=lambda _acc: fake_smtp_cls(sent_log))
-    (tmp_path / "notes.txt").write_text("Attachment payload", encoding="utf-8")
-
-    rt_tui = make_runtime(
-        mail_config=MailConfig(accounts=(acc,)),
-        mail_adapters={"tui_box": adapter},
-    )
-    app = PersonalAgentApp(rt_tui)
-    async with app.run_test() as pilot:
-        tools = {t.name: t for t in rt_tui._tools}
-        send_task = asyncio.create_task(
-            tools["send_email"].execute(
-                {
-                    "to": "bob@company.example",
-                    "cc": "carol@company.example",
-                    "subject": "Release Notes",
-                    "body": "Full release body line 1\nFinal tail marker XYZ123",
-                    "attachments": ["notes.txt"],
-                },
-                None,
-            )
-        )
-        await pilot.pause()
-        detail = app.query_one("#approval-detail", Collapsible)
-        assert detail.has_class("visible")
-        assert detail.collapsed is True
-        detail_text = str(app.query_one("#approval-detail-body", Static).render())
-        assert "carol@company.example" in detail_text
-        assert "notes.txt" in detail_text
-        assert "Final tail marker XYZ123" in detail_text
-
-        # Press 'v' to expand collapsible email preview (auto-focusing scroll area), then 'y' to confirm and send!
-        await pilot.press("v")
-        await pilot.pause()
-        assert detail.collapsed is False
-        assert app.focused is app.query_one("#approval-detail-scroll")
-
-        await pilot.press("y")
-        result_json = json.loads(await send_task)
-        assert result_json["status"] == "sent"
-        assert len(sent_log) == 1
-        assert detail.has_class("visible") is False
 
 
 @pytest.mark.asyncio

@@ -175,8 +175,13 @@ def create_share_image_tool(runtime: Any, *, permission_gate: Any | None = None)
 def assemble_builtin_tools(runtime: Any, *, role: ToolRole | None = None) -> list[Any]:
     """Assemble role-scoped built-in tools (interactive, chief_router, verifier, router, or coding_worker)."""
     active_role = role or runtime.effective_tool_role
-    allow_browser_run = bool(
+    allow_worker_browser_run = bool(
         active_role in {"interactive", "chief_router"}
+        and runtime.allow_shell
+        and runtime.sandbox_mode != "docker"
+    )
+    allow_direct_browser_run = bool(
+        active_role == "interactive"
         and runtime.allow_shell
         and runtime.sandbox_mode != "docker"
     )
@@ -186,7 +191,7 @@ def assemble_builtin_tools(runtime: Any, *, role: ToolRole | None = None) -> lis
                 (st := runtime.probe_browser_status()).connected and st.binary_path
             )
         )
-        if allow_browser_run
+        if allow_worker_browser_run
         else None
     )
     coding = create_coding_tools(
@@ -214,8 +219,10 @@ def assemble_builtin_tools(runtime: Any, *, role: ToolRole | None = None) -> lis
             if getattr(t, "permission_tier", "") == "read-only"
         ]
         # Headless `--role verifier` is strictly isolated from private personal emails;
-        # interactive `/mode plan` (tool_role is None) keeps L0 read-only mail inspection.
-        is_interactive_plan = role is None and runtime.tool_role is None and runtime.permissions.mode == "plan"
+        # interactive / chief_router `/mode plan` keeps L0 read-only mail inspection.
+        is_interactive_plan = (
+            role is None and runtime.tool_role in {None, "chief_router"} and runtime.permissions.mode == "plan"
+        )
         readonly_mail = (
             create_mail_tools(
                 runtime.mail_store,
@@ -305,7 +312,7 @@ def assemble_builtin_tools(runtime: Any, *, role: ToolRole | None = None) -> lis
                 run_default_timeout=runtime.timeouts.tool_execution_timeout,
                 run_idle_timeout=runtime.timeouts.tool_idle_timeout,
             )
-            if allow_browser_run
+            if allow_worker_browser_run
             else []
         )
         builtins = [
@@ -348,15 +355,16 @@ def assemble_builtin_tools(runtime: Any, *, role: ToolRole | None = None) -> lis
         on_connect=runtime.connect_browser,
         on_disconnect=runtime.disconnect_browser,
         permission_gate=runtime.permissions,
-        include_run_tool=allow_browser_run,
+        include_run_tool=allow_direct_browser_run,
         cwd=runtime.cwd,
         get_status=runtime.probe_browser_status,
         run_default_timeout=runtime.timeouts.tool_execution_timeout,
         run_idle_timeout=runtime.timeouts.tool_idle_timeout,
     )
     if active_role == "chief_router":
-        # Piro-bot Router role: user conversation, memory, email, quick read/browser/screenshots, and Worker dispatch.
-        # Heavy multi-step tools (bash/write/edit/glob/grep/web_fetch) and ALL MCP tools live on isolated Workers.
+        # Piro-bot Router role: user conversation, memory, email, quick file reads, browser status/connect,
+        # screenshots, and Worker dispatch. Heavy/multi-step tools (bash/write/edit/glob/grep/web_fetch/
+        # browser_run) and ALL MCP tools live on isolated Workers so raw outputs never bloat the main chat.
         router_read = [t for t in coding if t.name == "read"]
         return [
             *router_read,
