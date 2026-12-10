@@ -165,8 +165,8 @@ async def test_chief_router_toolset_and_append_only_mcp_summary_kv_stability(
     try:
         await rt.ensure_extensions_setup()
         router_tools = {name for name, _ in rt.list_tools()}
-        # Router keeps conversation/memory, email, manage_browser (status/connect), read, share_image, and Worker dispatch
-        assert {"read", "manage_browser", "share_image", "run_worker", "dispatch_coding_task"}.issubset(
+        # Router keeps conversation/memory, email, manage_browser (status/connect), manage_feeds, read, share_image, and Worker dispatch
+        assert {"read", "manage_browser", "manage_feeds", "share_image", "run_worker", "dispatch_coding_task"}.issubset(
             router_tools
         )
         assert {"search_emails", "get_email", "list_threads", "send_email", "reply_email", "manage_mail_account"}.issubset(

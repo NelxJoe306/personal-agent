@@ -14,6 +14,7 @@ from .documents import (
     _maybe_resize_image,
     detect_image_mime,
 )
+from .feeds import create_feeds_tools
 from .mail import create_mail_tools
 from .orchestrator import (
     create_general_worker_tool,
@@ -52,6 +53,7 @@ BUILTIN_TOOL_NAMES: frozenset[str] = frozenset(
         "propose_approval",
         "manage_browser",
         "browser_run",
+        "manage_feeds",
         "share_image",
     }
 )
@@ -361,16 +363,37 @@ def assemble_builtin_tools(runtime: Any, *, role: ToolRole | None = None) -> lis
         run_default_timeout=runtime.timeouts.tool_execution_timeout,
         run_idle_timeout=runtime.timeouts.tool_idle_timeout,
     )
+    feeds_tools = create_feeds_tools(
+        feeds_config_path=runtime.paths.feeds_config_path,
+        feeds_store=runtime.feeds_store,
+        permission_gate=runtime.permissions,
+        transport=runtime._web_transport,
+        dns_resolver=runtime._web_dns_resolver,
+        trigger_briefing_fn=lambda job: (
+            runtime._briefing_trigger_hook(job)
+            if getattr(runtime, "_briefing_trigger_hook", None) is not None
+            else {
+                "status": "unavailable",
+                "message": "Background briefing scheduler is only active in Desktop / --serve mode.",
+            }
+        ),
+        on_briefing_deleted=lambda jid: (
+            runtime._briefing_delete_hook(jid)
+            if getattr(runtime, "_briefing_delete_hook", None) is not None
+            else runtime.daemon_store.set_state(f"briefing_run:{jid}", "")
+        ),
+    )
     if active_role == "chief_router":
         # Piro-bot Router role: user conversation, memory, email, quick file reads, browser status/connect,
-        # screenshots, and Worker dispatch. Heavy/multi-step tools (bash/write/edit/glob/grep/web_fetch/
-        # browser_run) and ALL MCP tools live on isolated Workers so raw outputs never bloat the main chat.
+        # feeds management, screenshots, and Worker dispatch. Heavy/multi-step tools (bash/write/edit/glob/
+        # grep/web_fetch/browser_run) and ALL MCP tools live on isolated Workers so raw outputs never bloat the main chat.
         router_read = [t for t in coding if t.name == "read"]
         return [
             *router_read,
             *runtime.harness.create_harness_tools(permission_gate=runtime.permissions),
             *mail_tools,
             *browser_tools,
+            *feeds_tools,
             general_worker_tool,
             *orchestrator_tools,
             *create_daemon_tools(runtime),
@@ -384,6 +407,7 @@ def assemble_builtin_tools(runtime: Any, *, role: ToolRole | None = None) -> lis
         *runtime.harness.create_harness_tools(permission_gate=runtime.permissions),
         *mail_tools,
         *browser_tools,
+        *feeds_tools,
         general_worker_tool,
         lightweight_subagent_tool,
         *orchestrator_tools,
