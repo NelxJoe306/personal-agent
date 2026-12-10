@@ -9,7 +9,7 @@ import time
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from datetime import datetime
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 
 import httpcore
 import httpx
@@ -95,7 +95,7 @@ def parse_rss_or_atom(raw_bytes: bytes, *, max_items: int = 10) -> list[Candidat
     """Parse RSS 2.0 or Atom 1.0 bytes safely (rejecting XML DTD/ENTITY expansion)."""
     if not raw_bytes:
         return []
-    if _XML_UNSAFE_DTD_RE.search(raw_bytes[:65_536]):
+    if _XML_UNSAFE_DTD_RE.search(raw_bytes):
         raise ValueError("Rejected XML feed containing DOCTYPE or ENTITY declarations.")
     text = decode_web_bytes(raw_bytes, "application/xml").lstrip("\ufeff \t\r\n")
     root = ET.fromstring(text)
@@ -272,6 +272,13 @@ async def fetch_feed_bytes(
                         next_val = await validate_public_url(
                             next_url, dns_resolver=dns_resolver, allow_fake_ip=allow_fake_ip
                         )
+                        if (
+                            urlsplit(final_url).scheme.lower() == "https"
+                            and urlsplit(next_val.url).scheme.lower() == "http"
+                        ):
+                            raise PermissionError(
+                                f"Refused insecure redirect downgrade from https to http: {final_url} -> {next_val.url}"
+                            )
                         pending_redirect = (next_val.url, next_val)
                     else:
                         if resp.status_code >= 400:

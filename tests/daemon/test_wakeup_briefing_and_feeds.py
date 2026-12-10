@@ -190,6 +190,16 @@ async def test_sync_all_feeds_dedupes_conditional_304_and_blocks_ssrf(tmp_path: 
     assert len(second.new_items) == 0
     assert request_headers[-1].get("if-none-match") == '"etag-v1"'
 
+    # HTTPS -> HTTP redirect downgrade must be rejected
+    downgrade_transport = httpx.MockTransport(
+        lambda _req: httpx.Response(302, headers={"Location": "http://example.com/downgraded.xml"})
+    )
+    downgrade_cfg = FeedsConfig(
+        sources=(FeedSourceConfig(id="dg", name="Downgrade", kind="rss", url="https://example.com/secure.xml"),)
+    )
+    dg_res = await sync_all_feeds(downgrade_cfg, store, transport=downgrade_transport, dns_resolver=_public_dns)
+    assert "dg" in dg_res.errors and "downgrade" in dg_res.errors["dg"].lower()
+
 
 @pytest.mark.asyncio
 async def test_wakeup_daily_first_cooldown_zero_token_silence_and_delta_delivery(tmp_path: Path) -> None:

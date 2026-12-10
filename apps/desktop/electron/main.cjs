@@ -64,7 +64,7 @@ function scheduleLifecycleWakeup(reason, delayMs = 3500) {
       return;
     }
     const controller = new AbortController();
-    const abortTimer = setTimeout(() => controller.abort(), 30_000);
+    const abortTimer = setTimeout(() => controller.abort(), 60_000);
     fetch(`${connectionInfo.url}/api/lifecycle/wakeup`, {
       method: "POST",
       headers: {
