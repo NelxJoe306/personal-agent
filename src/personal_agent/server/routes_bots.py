@@ -148,18 +148,23 @@ def build_bot_and_home_routes(
             return err
         bot_id = request.path_params["bot_id"]
         slot = bot_pool.slot_for(bot_id)
-        if (slot is not None and slot.busy) or (slot is None and bot_pool.is_primary_busy()):
-            return _json_error(409, "Cannot reset Bot while a chat turn is running.", code="busy")
+        if slot is not None:
+            async with slot.send_lock:
+                if slot.busy or slot.runtime._prompt_running or (slot.runtime is runtime and chat_busy[0]):
+                    return _json_error(409, "Cannot reset Bot while a chat turn is running.", code="busy")
+                try:
+                    bot = await asyncio.to_thread(bot_store.reset_bot_session, bot_id)
+                except KeyError as exc:
+                    return _json_error(404, str(exc), code="not_found")
+                await slot.runtime.resume_session(bot.session_id, restore_model=False)
+                slot.runtime.set_active_bot_persona(bot.name, bot.persona)
+            return JSONResponse({"bot": bot_store.enrich_bot(bot)})
+
+        # Un-activated Bot (no slot yet): reset only its stored session record without hijacking primary runtime.
         try:
             bot = await asyncio.to_thread(bot_store.reset_bot_session, bot_id)
         except KeyError as exc:
             return _json_error(404, str(exc), code="not_found")
-        if slot is not None:
-            await slot.runtime.resume_session(bot.session_id, restore_model=False)
-            slot.runtime.set_active_bot_persona(bot.name, bot.persona)
-        else:
-            await runtime.resume_session(bot.session_id, restore_model=False)
-            runtime.set_active_bot_persona(bot.name, bot.persona)
         return JSONResponse({"bot": bot_store.enrich_bot(bot)})
 
     async def api_get_profile(request: Request) -> JSONResponse:

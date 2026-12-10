@@ -246,8 +246,27 @@ export function storedMessagesToTurns(
       current.assistantTimestamp = m.timestamp || current.assistantTimestamp;
     } else if (m.role === "tool_result" && current) {
       turnToolCalls += 1;
-      for (const id of extractArtifactIds(m.text)) {
-        if (!current.artifactIds.includes(id)) current.artifactIds.push(id);
+      if (m.tool_name === "run_worker") {
+        try {
+          const parsed = JSON.parse(m.text);
+          if (Array.isArray(parsed)) {
+            for (const row of parsed) {
+              if (row && typeof row === "object" && row.status === "done" && Array.isArray(row.artifact_ids)) {
+                for (const id of row.artifact_ids) {
+                  if (typeof id === "string" && !current.artifactIds.includes(id)) {
+                    current.artifactIds.push(id);
+                  }
+                }
+              }
+            }
+          }
+        } catch {
+          // Ignore malformed or truncated historical run_worker payloads
+        }
+      } else {
+        for (const id of extractArtifactIds(m.text)) {
+          if (!current.artifactIds.includes(id)) current.artifactIds.push(id);
+        }
       }
     }
   }

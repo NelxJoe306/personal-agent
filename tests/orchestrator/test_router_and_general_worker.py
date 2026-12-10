@@ -522,3 +522,185 @@ def test_turn_event_tracker_formats_worker_compacted_and_tool_events() -> None:
     assert emitted[1][1]["kind"] == "compacted"
     assert "Worker #1" in statuses[0]
     assert "压缩上下文" in statuses[1]
+
+
+@pytest.mark.asyncio
+async def test_worker_prompt_shares_static_prefix_and_isolates_read_images_and_failure_reasons(
+    tmp_path: Path,
+) -> None:
+    """Workers share an identical static system prompt (KV cache), ignore `read` image IDs, and surface stop reasons."""
+    from personal_agent.orchestrator.worker_tool import _collect_artifact_ids, create_general_worker_tool
+
+    # 1. _collect_artifact_ids ignores `read` tool results, keeps `share_image`, and deduplicates same-source overwrites
+    msgs = [
+        ToolResultMessage(
+            call_id="c1",
+            name="read",
+            content=[TextContent("# Image: resume.png (image/png, 268 KB, artifact_id=art_bab17b7eb593576c)")],
+        ),
+        ToolResultMessage(
+            call_id="c2",
+            name="share_image",
+            content=[
+                TextContent(
+                    "Shared image for inline Desktop preview: artifact_id=art_aaac893f8d1b8309 "
+                    "(source=shots/page.png, mime=image/png, bytes=1000)."
+                )
+            ],
+        ),
+        ToolResultMessage(
+            call_id="c3",
+            name="share_image",
+            content=[
+                TextContent(
+                    "Shared image for inline Desktop preview: artifact_id=art_1111222233334444 "
+                    "(source=shots/page.png, mime=image/png, bytes=2000)."
+                )
+            ],
+        ),
+        ToolResultMessage(
+            call_id="c4",
+            name="share_image",
+            content=[
+                TextContent(
+                    "Shared image for inline Desktop preview: artifact_id=art_5555666677778888 "
+                    "(source=shots/other.png, mime=image/png, bytes=1500)."
+                )
+            ],
+        ),
+    ]
+    assert _collect_artifact_ids(msgs, "Replaced art_aaac893f8d1b8309 with art_1111222233334444.") == [
+        "art_1111222233334444",
+        "art_5555666677778888",
+    ]
+    assert _collect_artifact_ids(msgs[:1], "Scanned files.") == []
+
+    # 1b. chief_router downgrades cleanly to read-only verifier under plan mode (no run_worker / send_email)
+    plan_rt = AgentRuntime(
+        cwd=tmp_path,
+        paths=AgentPaths(home=tmp_path / "pa-plan"),
+        provider=ScriptedProvider([]),
+        model="mock",
+        allow_shell=True,
+        permission_mode="plan",
+        tool_role="chief_router",
+    )
+    try:
+        assert plan_rt.effective_tool_role == "verifier"
+        plan_tool_names = {t.name for t in plan_rt._tools}
+        assert "run_worker" not in plan_tool_names
+        assert "dispatch_coding_task" not in plan_tool_names
+        assert "send_email" not in plan_tool_names
+        assert "read" in plan_tool_names
+        assert "search_emails" in plan_tool_names
+    finally:
+        plan_rt.store.close()
+
+    # 2. Concurrent Workers share identical static system_prompt (OS/Shell included; dynamic title in user prompt)
+    seen_system_prompts: list[str] = []
+    seen_user_prompts: list[str] = []
+
+    class _InspectPromptProvider:
+        async def stream(self, request: Any, cancel: Any = None) -> Any:
+            sys_p = str(getattr(request, "system_prompt", "") or "")
+            msgs_req = list(getattr(request, "messages", []) or [])
+            if not sys_p and msgs_req and type(msgs_req[0]).__name__ == "SystemMessage":
+                sys_p = str(getattr(msgs_req[0], "content", "") or "")
+            seen_system_prompts.append(sys_p)
+            seen_user_prompts.append(str(getattr(msgs_req[-1], "content", "")))
+            yield ModelEvent.done(AssistantMessage.text("ok"))
+
+    seq = 0
+
+    def _next_idx() -> int:
+        nonlocal seq
+        seq += 1
+        return seq
+
+    @tool
+    async def dummy_read(path: str) -> str:
+        return f"read:{path}"
+
+    run_worker_tool = create_general_worker_tool(
+        cwd=tmp_path,
+        get_provider_and_model=lambda: (_InspectPromptProvider(), "mock", "off"),
+        next_subagent_index=_next_idx,
+        on_subagent_event=lambda _ev: None,
+        build_worker_tools=lambda _gate, _mcp: [dummy_read],
+    )
+    raw = await run_worker_tool.execute(
+        {
+            "tasks": [
+                {"title": "任务甲", "prompt": "查 A"},
+                {"title": "任务乙", "prompt": "查 B"},
+            ]
+        },
+        None,
+    )
+    rows = json.loads(raw)
+    assert all(r["status"] == "done" for r in rows)
+    assert len(seen_system_prompts) == 2
+    assert seen_system_prompts[0] == seen_system_prompts[1]
+    assert "OS / Shell:" in seen_system_prompts[0]
+    assert "任务甲" not in seen_system_prompts[0]
+    assert any("[Task: 任务甲]" in u for u in seen_user_prompts)
+    assert any("[Task: 任务乙]" in u for u in seen_user_prompts)
+
+    # 3. Worker hitting max_model_requests=1 mid-narration preserves failure reason AND drops artifact_ids
+    class _OverLimitProvider:
+        async def stream(self, request: Any, cancel: Any = None) -> Any:
+            yield ModelEvent.done(
+                AssistantMessage(
+                    [
+                        TextContent("Two more precision fixes."),
+                        ToolCall("tc_over", "dummy_read", {"path": "x.md"}),
+                    ],
+                    stop_reason="tool_use",
+                )
+            )
+
+    limited_worker = create_general_worker_tool(
+        cwd=tmp_path,
+        get_provider_and_model=lambda: (_OverLimitProvider(), "mock", "off"),
+        next_subagent_index=_next_idx,
+        on_subagent_event=lambda _ev: None,
+        build_worker_tools=lambda _gate, _mcp: [dummy_read],
+        max_model_requests=1,
+    )
+    raw_fail = await limited_worker.execute(
+        {"tasks": [{"title": "刷步测试", "prompt": "无限改报告"}]},
+        None,
+    )
+    fail_row = json.loads(raw_fail)[0]
+    assert fail_row["status"] == "failed"
+    assert fail_row["artifact_ids"] == []
+    assert "[Worker stopped early (" in fail_row["result"]
+    assert "Two more precision fixes." in fail_row["result"]
+
+    # 4. TurnEventTracker filters run_worker tool_end artifact_ids strictly to status=="done" rows
+    from pi_python import Event as PiEvent
+
+    emitted: list[tuple[str, dict[str, Any]]] = []
+    tracker = TurnEventTracker(emit=lambda name, payload: emitted.append((name, payload)))
+    payload_json = json.dumps(
+        [
+            {"worker_id": "wrk_1", "status": "failed", "artifact_ids": ["art_bab17b7eb593576c"], "result": "fail"},
+            {"worker_id": "wrk_2", "status": "done", "artifact_ids": ["art_abcdef0123456789"], "result": "ok"},
+        ]
+    )
+    tracker.on_agent_event(
+        PiEvent(
+            run_id="r1",
+            turn_id="t1",
+            sequence=1,
+            type="tool_execution_end",
+            data={
+                "tool_name": "run_worker",
+                "is_error": False,
+                "result": {"content": [{"type": "text", "text": payload_json}]},
+            },
+        )
+    )
+    tool_ends = [p for ev, p in emitted if ev == "tool_end"]
+    assert len(tool_ends) == 1
+    assert tool_ends[0]["artifact_ids"] == ["art_abcdef0123456789"]

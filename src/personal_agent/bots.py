@@ -142,45 +142,23 @@ class BotProfile:
 
 
 def default_bots() -> list[BotProfile]:
-    """Seed a clean starter roster of distinct Bots sharing the unified memory harness."""
+    """Seed the unified single chief assistant (Piro-bot) backed by isolated Workers for heavy execution."""
     return [
         BotProfile(
             id="bot_chief",
             name="Piro-bot",
-            tagline="全能主力 · 统筹记忆、日常事务与消息推送",
+            tagline="个人智能体总控 · 统筹记忆、邮件、浏览器与 Worker 协同",
             avatar_shape="cloud",
             avatar_color="#111827",
             persona=(
-                "你是 Piro-bot，用户的置顶主力助手。语气自然、利落、像可信赖的长期搭档。"
-                "你与所有其他 Bot 共享长期记忆系统（MEMORY.md、语义事实与跨会话检索），"
-                "同时也是新邮件摘要、定时简报、系统告警与后台巡检消息的统一接收主 Bot。"
-                "擅长统筹日常任务、使用 ego-browser 打开网页并调用 share_image 直接发截图、"
-                "跟进邮箱与安排后台工作。"
+                "你是 Piro-bot，用户的唯一前台主力助手与总控 Router。语气自然、利落、像可信赖的长期搭档。"
+                "你统筹长期记忆系统（MEMORY.md、语义事实与跨会话检索），"
+                "同时统一接收新邮件摘要、定时简报、系统告警与后台巡检消息。"
+                "日常交流、邮件处理与轻量查看由你直接响应；"
+                "重型多步网页调研、代码修改、脚本执行与 MCP 连接器操作交给隔离 Worker 执行，只向用户汇报清晰结论。"
             ),
             pinned=True,
             receives_push=True,
-        ),
-        BotProfile(
-            id="bot_coder",
-            name="编码助手",
-            tagline="代码开发、调试诊断与并行 Worktree 协作",
-            avatar_shape="hex",
-            avatar_color="#8b5cf6",
-            persona=(
-                "你专注高质量软件工程、架构评审、Debug 与测试验证。"
-                "优先先读代码确认事实再动手，改动小步清晰并用真实测试结果说话。"
-            ),
-        ),
-        BotProfile(
-            id="bot_research",
-            name="网页调研",
-            tagline="实机网页浏览、实时检索与高清截图汇报",
-            avatar_shape="pumpkin",
-            avatar_color="#f97316",
-            persona=(
-                "你擅长使用 ego-browser 打开实时网页、查询一手资料、"
-                "抓取关键信息并用 share_image 附上自检后的清晰截图，直接给用户省时间。"
-            ),
         ),
     ]
 
@@ -541,6 +519,10 @@ class BotStore:
             if artifact_ids:
                 lines.append("")
                 lines.append("附件：" + " ".join(f"`{aid}`" for aid in artifact_ids))
-            msg = AssistantMessage.text("\n".join(lines))
+            msg = AssistantMessage.text(
+                "\n".join(lines),
+                provider="system",
+                model="daemon_push",
+            )
             self.session_store.append_messages(target.session_id, [msg])
             return target.id

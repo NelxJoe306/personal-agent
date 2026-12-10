@@ -340,7 +340,21 @@ class TurnEventTracker:
             is_err = bool(
                 event.data.get("is_error") or (isinstance(result_obj, dict) and result_obj.get("is_error"))
             )
-            artifact_ids = list(dict.fromkeys(_ARTIFACT_ID_INLINE_RE.findall(full_out)))
+            artifact_ids: list[str] = []
+            if not is_err:
+                if name == "run_worker":
+                    try:
+                        parsed_rows = json.loads(full_out)
+                        if isinstance(parsed_rows, list):
+                            for row in parsed_rows:
+                                if isinstance(row, dict) and row.get("status") == "done":
+                                    for aid in row.get("artifact_ids") or []:
+                                        if isinstance(aid, str) and aid not in artifact_ids:
+                                            artifact_ids.append(aid)
+                    except Exception:
+                        artifact_ids = []
+                else:
+                    artifact_ids = list(dict.fromkeys(_ARTIFACT_ID_INLINE_RE.findall(full_out)))
             self._set_status("思考中...")
             self._ev(
                 "tool_end",
