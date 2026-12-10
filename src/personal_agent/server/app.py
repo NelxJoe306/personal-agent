@@ -29,7 +29,6 @@ from ..daemon import (
     load_daemon_config,
 )
 from ..daemon.router import EventRouter
-from ..feeds import FeedsStore
 from ..mail import MailEventIngestor
 from ..runtime import AgentRuntime
 from .approvals import ApprovalBroker
@@ -146,7 +145,7 @@ def create_server_app(
 
     webhooks_db = cfg.webhooks_db_path or (runtime.paths.home / "webhooks.db")
     webhook_store = WebhookDeliveryStore(webhooks_db)
-    feeds_store = FeedsStore(runtime.paths.feeds_db_path)
+    feeds_store = runtime.feeds_store
 
     def _resolve_push_session_id() -> str:
         push_bot = bot_store.get_push_bot()

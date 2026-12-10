@@ -362,3 +362,70 @@ def test_feeds_and_lifecycle_wakeup_http_api(tmp_path: Path) -> None:
         src_id = added["source"]["id"]
         assert client.delete(f"/api/feeds/sources/{src_id}", headers=headers).status_code == 200
         assert client.delete(f"/api/feeds/sources/{src_id}", headers=headers).status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_manage_feeds_builtin_tool_on_chief_router(tmp_path: Path) -> None:
+    import json as _json
+
+    paths = AgentPaths(home=tmp_path / "pa-home")
+    transport = httpx.MockTransport(
+        lambda _req: httpx.Response(200, content=SAMPLE_ATOM, headers={"Content-Type": "application/atom+xml"})
+    )
+    rt = AgentRuntime(
+        cwd=tmp_path,
+        paths=paths,
+        provider=ScriptedProvider([]),
+        model="mock-model",
+        allow_shell=False,
+        permission_mode="turbo",
+        tool_role="chief_router",
+        web_transport=transport,
+        web_dns_resolver=_public_dns,
+    )
+    try:
+        tool_names = {name for name, _ in rt.list_tools()}
+        assert "manage_feeds" in tool_names
+        manage_feeds = next(t for t in rt._tools if t.name == "manage_feeds")
+
+        def _parse(res: Any) -> dict[str, Any]:
+            txt = res if isinstance(res, str) else str(res.content[0].text)
+            return _json.loads(txt)
+
+        # Add GitHub releases source via shorthand
+        added = _parse(
+            await manage_feeds.execute(
+                {"action": "add", "name": "Claude Code", "kind": "github_releases", "url": "anthropics/claude-code"},
+                None,
+            )
+        )
+        assert added["status"] == "saved"
+        assert added["source"]["url"] == "https://github.com/anthropics/claude-code/releases.atom"
+        sid = added["source"]["id"]
+
+        # Sync immediately -> gets 1 Atom item
+        synced = _parse(await manage_feeds.execute({"action": "sync"}, None))
+        assert synced["sources_checked"] == 1
+        assert synced["new_items_count"] == 1
+
+        # List shows cached item & source
+        listed = _parse(await manage_feeds.execute({"action": "list"}, None))
+        assert len(listed["sources"]) == 1
+        assert len(listed["recent_items"]) == 1
+
+        # Toggle disabled & update settings
+        toggled = _parse(await manage_feeds.execute({"action": "toggle", "source_id": sid}, None))
+        assert toggled["source"]["enabled"] is False
+        cfg_res = _parse(
+            await manage_feeds.execute({"action": "settings", "daily_brief_enabled": False, "cooldown_minutes": 60}, None)
+        )
+        assert cfg_res["daily_brief_enabled"] is False
+        assert cfg_res["cooldown_minutes"] == 60
+
+        # Remove source
+        removed = _parse(await manage_feeds.execute({"action": "remove", "source_id": sid}, None))
+        assert removed["status"] == "deleted"
+        assert removed["total_sources"] == 0
+    finally:
+        await rt.aclose()
+

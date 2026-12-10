@@ -26,6 +26,7 @@ from .models import (
     upsert_feed_source,
 )
 from .store import FeedsStore
+from .tools import create_feeds_tools
 
 __all__ = [
     "CandidateFeedItem",
@@ -41,6 +42,7 @@ __all__ = [
     "FetchFeedResponse",
     "MAX_COOLDOWN_MINUTES",
     "MIN_COOLDOWN_MINUTES",
+    "create_feeds_tools",
     "delete_feed_source",
     "fetch_feed_bytes",
     "load_feeds_config",

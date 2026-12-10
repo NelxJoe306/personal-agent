@@ -51,6 +51,7 @@ from .extensions import (
     MCPManagerExtension,
     SkillsPromptsExtension,
 )
+from .feeds import FeedsStore
 from .harness import ContextHarness
 from .mail import (
     MailAdapter,
@@ -196,6 +197,7 @@ class AgentRuntime(_RuntimeMemoryAndFilesMixin):
         self._mail_config_injected = mail_config is not None
         self.mail_config: MailConfig = mail_config or load_mail_config(self.paths.mail_config_path)
         self.mail_store: MailStore = mail_store or MailStore(self.paths.mail_db_path, blobs=self.blobs)
+        self.feeds_store: FeedsStore = FeedsStore(self.paths.feeds_db_path)
         self._mail_adapters: dict[str, MailAdapter] | None = dict(mail_adapters) if mail_adapters is not None else None
         self.undo_stack = WorkspaceUndoStack(self.cwd, self.blobs)
         self.tool_role: ToolRole | None = tool_role
