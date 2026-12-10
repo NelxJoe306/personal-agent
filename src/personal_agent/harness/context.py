@@ -262,6 +262,7 @@ class _FrozenTurnRef:
     active_files_sig: tuple[tuple[str, int], ...]
     fact_ids: tuple[str, ...]
     active_file_count: int
+    mcp_connectors_sig: str = ""
 
 
 def _user_msg_fingerprint(msg: UserMessage) -> str:
@@ -618,6 +619,7 @@ class ContextHarness:
         current_window_message_ids: set[str] | frozenset[str] = frozenset(),
         history_message_ids: Sequence[str] = (),
         active_bot_name: str = "",
+        mcp_connectors_summary: str = "",
     ) -> list[Message]:
         orig_sys = next((m for m in messages if isinstance(m, SystemMessage)), None)
         history = [m for m in messages if not isinstance(m, SystemMessage)]
@@ -708,6 +710,7 @@ class ContextHarness:
         prior_fact_ids: set[str] = set()
         last_checkpoint_sig = ""
         last_active_files_sig: tuple[tuple[str, int], ...] = ()
+        last_mcp_connectors_sig = ""
         for g_idx in range(first_group, max(first_group, len(groups) - 1)):
             if groups[g_idx] and isinstance(groups[g_idx][0], UserMessage):
                 frozen = self._frozen_turn_refs.get(group_orig_starts[g_idx])
@@ -719,6 +722,8 @@ class ContextHarness:
                         last_checkpoint_sig = frozen.checkpoint_sig
                     if frozen.active_files_sig:
                         last_active_files_sig = frozen.active_files_sig
+                    if frozen.mcp_connectors_sig:
+                        last_mcp_connectors_sig = frozen.mcp_connectors_sig
 
         orig_last_user_idx: int | None = (
             group_orig_starts[-1]
@@ -746,6 +751,7 @@ class ContextHarness:
             emitted_checkpoint_sig = ""
             emitted_files_sig: tuple[tuple[str, int], ...] = ()
             emitted_fact_ids: list[str] = []
+            emitted_mcp_sig = ""
 
             def add_reference(text: str, *, excerpt: bool = False) -> bool:
                 if not text or available < 16:
@@ -778,6 +784,15 @@ class ContextHarness:
                 if files_sig != last_active_files_sig:
                     if add_reference(self._format_active_files(active_files[:8]), excerpt=True):
                         emitted_files_sig = files_sig
+
+            clean_mcp_summary = mcp_connectors_summary.strip()
+            if clean_mcp_summary and available >= 32 and clean_mcp_summary != last_mcp_connectors_sig:
+                if add_reference(clean_mcp_summary, excerpt=True):
+                    emitted_mcp_sig = clean_mcp_summary
+            elif not clean_mcp_summary and last_mcp_connectors_sig and last_mcp_connectors_sig != "(none)":
+                none_note = "Connected MCP connectors: (none)"
+                if available >= 32 and add_reference(none_note):
+                    emitted_mcp_sig = "(none)"
 
             latest_compaction = None
             if omitted_ids:
@@ -850,6 +865,7 @@ class ContextHarness:
                     active_files_sig=emitted_files_sig,
                     fact_ids=tuple(emitted_fact_ids),
                     active_file_count=active_file_count,
+                    mcp_connectors_sig=emitted_mcp_sig,
                 )
 
         current_ref_tokens = _estimate_message_tokens(UserMessage(current_ref_text)) if current_ref_text else 0

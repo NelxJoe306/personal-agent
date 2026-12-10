@@ -321,6 +321,7 @@ SubagentEventKind = Literal[
     "thinking_delta",
     "tool_start",
     "tool_end",
+    "compacted",
     "verifying",
     "finished",
 ]

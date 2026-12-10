@@ -37,6 +37,12 @@ from .subagent import create_lightweight_subagent_tool
 from .tools import create_orchestrator_tools
 from .verifier import ArtifactDeliverer, ArtifactVerifier, IndependentVerifier, PatchDeliverer
 from .worker import OrchestratorWorker, RunOutcome
+from .worker_tool import (
+    WORKER_COMPACTION_THRESHOLD_TOKENS,
+    WORKER_FORBIDDEN_TOOLS,
+    WorkerCompactionState,
+    create_general_worker_tool,
+)
 from .worktree import WorktreeHandle, WorktreeManager
 
 __all__ = [
@@ -73,12 +79,16 @@ __all__ = [
     "TaskSpec",
     "TaskStatus",
     "VerificationVerdict",
+    "WORKER_COMPACTION_THRESHOLD_TOKENS",
+    "WORKER_FORBIDDEN_TOOLS",
+    "WorkerCompactionState",
     "WorktreeError",
     "WorktreeHandle",
     "WorktreeManager",
     "assert_run_transition",
     "assert_task_transition",
     "build_coding_worker_prompt",
+    "create_general_worker_tool",
     "create_lightweight_subagent_tool",
     "create_orchestrator_tools",
 ]

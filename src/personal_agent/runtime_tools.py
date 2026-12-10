@@ -15,12 +15,16 @@ from .documents import (
     detect_image_mime,
 )
 from .mail import create_mail_tools
-from .orchestrator import create_lightweight_subagent_tool, create_orchestrator_tools
+from .orchestrator import (
+    create_general_worker_tool,
+    create_lightweight_subagent_tool,
+    create_orchestrator_tools,
+)
 from .runtime_prompt import PlanItem, _normalize_plan_status
 from .tools import _resolve_in_workspace, create_coding_tools
 from .web_tools import create_web_tools
 
-ToolRole = Literal["interactive", "coding_worker", "verifier", "router"]
+ToolRole = Literal["interactive", "chief_router", "coding_worker", "verifier", "router"]
 
 BUILTIN_TOOL_NAMES: frozenset[str] = frozenset(
     {
@@ -38,6 +42,7 @@ BUILTIN_TOOL_NAMES: frozenset[str] = frozenset(
         "read_skill",
         "update_plan",
         "run_subagents",
+        "run_worker",
         "dispatch_coding_task",
         "get_task_status",
         "list_tasks",
@@ -116,12 +121,14 @@ def create_plan_tool(runtime: Any) -> Any:
     return update_plan
 
 
-def create_share_image_tool(runtime: Any) -> Any:
+def create_share_image_tool(runtime: Any, *, permission_gate: Any | None = None) -> Any:
+    active_gate = permission_gate if permission_gate is not None else runtime.permissions
+
     @tool
     async def share_image(path: str, caption: str = "") -> ToolResult:
         """Register a workspace image/screenshot (png/jpg/webp/gif) into LocalBlobStore for inline display in the Desktop UI and return it as ImageContent for visual self-check."""
         target, rel_posix = _resolve_in_workspace(runtime.cwd, path, runtime.paths.home)
-        await runtime.permissions.authorize("share_image", "read-only", {"path": rel_posix})
+        await active_gate.authorize("share_image", "read-only", {"path": rel_posix})
         if not target.is_file():
             raise FileNotFoundError(f"Image file not found: {path}")
         size = target.stat().st_size
@@ -166,10 +173,12 @@ def create_share_image_tool(runtime: Any) -> Any:
 
 
 def assemble_builtin_tools(runtime: Any, *, role: ToolRole | None = None) -> list[Any]:
-    """Assemble role-scoped built-in tools (interactive, verifier, router, or coding_worker)."""
+    """Assemble role-scoped built-in tools (interactive, chief_router, verifier, router, or coding_worker)."""
     active_role = role or runtime.effective_tool_role
     allow_browser_run = bool(
-        active_role == "interactive" and runtime.allow_shell and runtime.sandbox_mode != "docker"
+        active_role in {"interactive", "chief_router"}
+        and runtime.allow_shell
+        and runtime.sandbox_mode != "docker"
     )
     browser_run_available = (
         (
@@ -264,6 +273,66 @@ def assemble_builtin_tools(runtime: Any, *, role: ToolRole | None = None) -> lis
         permission_gate=runtime.permissions,
         include_write_tools=True,
     )
+    def _build_worker_tools(worker_gate: Any, mcp_servers: list[str] | None) -> list[Any]:
+        worker_coding = create_coding_tools(
+            runtime.cwd,
+            private_dir=runtime.paths.home,
+            permission_gate=worker_gate,
+            undo_stack=runtime.undo_stack,
+            blobs=runtime.blobs,
+            shell_runner=runtime.shell_runner,
+            bash_default_timeout=runtime.timeouts.tool_execution_timeout,
+            bash_idle_timeout=runtime.timeouts.tool_idle_timeout,
+            browser_run_available=browser_run_available,
+        )
+        worker_web = create_web_tools(
+            permission_gate=worker_gate,
+            blobs=runtime.blobs,
+            transport=runtime._web_transport,
+            dns_resolver=runtime._web_dns_resolver,
+        )
+        worker_browser = (
+            create_browser_tools(
+                registry=runtime.browser_registry,
+                get_config=lambda: runtime.config.browser,
+                on_connect=runtime.connect_browser,
+                on_disconnect=runtime.disconnect_browser,
+                permission_gate=worker_gate,
+                include_manage_tool=False,
+                include_run_tool=True,
+                cwd=runtime.cwd,
+                get_status=runtime.probe_browser_status,
+                run_default_timeout=runtime.timeouts.tool_execution_timeout,
+                run_idle_timeout=runtime.timeouts.tool_idle_timeout,
+            )
+            if allow_browser_run
+            else []
+        )
+        builtins = [
+            *(t for t in worker_coding if runtime.allow_shell or t.name != "bash"),
+            *worker_web,
+            *worker_browser,
+            create_share_image_tool(runtime, permission_gate=worker_gate),
+            runtime.skills_ext.create_skill_tool(permission_gate=worker_gate),
+        ]
+        builtin_names = {t.name for t in builtins}
+        mcp_ext = getattr(runtime, "mcp_ext", None)
+        mcp_tools: list[Any] = []
+        if mcp_ext is not None:
+            for tool_obj in mcp_ext.tools_for_gate(worker_gate, server_names=mcp_servers):
+                if tool_obj.name in builtin_names:
+                    continue
+                mcp_tools.append(tool_obj)
+        return [*builtins, *mcp_tools]
+
+    general_worker_tool = create_general_worker_tool(
+        cwd=runtime.cwd,
+        get_provider_and_model=lambda: (runtime._provider, runtime._model, runtime._thinking_level),
+        next_subagent_index=runtime._next_subagent_index,
+        on_subagent_event=runtime._emit_subagent_event,
+        build_worker_tools=_build_worker_tools,
+        permission_gate=runtime.permissions,
+    )
     lightweight_subagent_tool = create_lightweight_subagent_tool(
         cwd=runtime.cwd,
         private_dir=runtime.paths.home,
@@ -285,12 +354,29 @@ def assemble_builtin_tools(runtime: Any, *, role: ToolRole | None = None) -> lis
         run_default_timeout=runtime.timeouts.tool_execution_timeout,
         run_idle_timeout=runtime.timeouts.tool_idle_timeout,
     )
+    if active_role == "chief_router":
+        # Piro-bot Router role: user conversation, memory, email, quick read/browser/screenshots, and Worker dispatch.
+        # Heavy multi-step tools (bash/write/edit/glob/grep/web_fetch) and ALL MCP tools live on isolated Workers.
+        router_read = [t for t in coding if t.name == "read"]
+        return [
+            *router_read,
+            *runtime.harness.create_harness_tools(permission_gate=runtime.permissions),
+            *mail_tools,
+            *browser_tools,
+            general_worker_tool,
+            *orchestrator_tools,
+            *create_daemon_tools(runtime),
+            create_share_image_tool(runtime),
+            runtime.skills_ext.create_skill_tool(permission_gate=runtime.permissions),
+            create_plan_tool(runtime),
+        ]
     return [
         *(t for t in coding if runtime.allow_shell or t.name != "bash"),
         *web_tools,
         *runtime.harness.create_harness_tools(permission_gate=runtime.permissions),
         *mail_tools,
         *browser_tools,
+        general_worker_tool,
         lightweight_subagent_tool,
         *orchestrator_tools,
         *create_daemon_tools(runtime),

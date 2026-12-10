@@ -19,6 +19,7 @@ import type {
 import { ApprovalCard } from "./ApprovalCard";
 import { ArtifactGallery } from "./ArtifactPreview";
 import { BotAvatar, UserAvatar } from "./BotAvatar";
+import { WorkerActivityCards } from "./WorkerActivityCards";
 
 interface MessageTurnProps {
   turn: ChatTurn;
@@ -281,6 +282,11 @@ export const MessageTurn = React.memo(function MessageTurn({
                 <div className="text-[12px] font-semibold text-[#e28743]">{userName}</div>
                 <div className="truncate text-[12.5px] text-slate-200/90">{quotedPreview}</div>
               </div>
+            )}
+
+            {/* Collapsible Worker / Subagent Live Progress Cards */}
+            {turn.workers && turn.workers.length > 0 && (
+              <WorkerActivityCards workers={turn.workers} />
             )}
 
             {/* Main Markdown Answer + Persistent Inline Live Status while streaming */}

@@ -43,7 +43,7 @@ from .server import ServerConfig, generate_server_token, run_server, validate_lo
 from .storage.blobs import LocalBlobStore
 from .tui import PersonalAgentApp
 
-_VALID_ROLES: frozenset[str] = frozenset({"interactive", "coding_worker", "verifier", "router"})
+_VALID_ROLES: frozenset[str] = frozenset({"interactive", "chief_router", "coding_worker", "verifier", "router"})
 
 
 def _validate_role(raw: str | None) -> ToolRole | None:
@@ -52,7 +52,7 @@ def _validate_role(raw: str | None) -> ToolRole | None:
     norm = raw.strip().lower()
     if norm not in _VALID_ROLES:
         raise ValueError(
-            f"Unsupported tool role '{raw}'; expected one of: interactive, coding_worker, verifier, router."
+            f"Unsupported tool role '{raw}'; expected one of: interactive, chief_router, coding_worker, verifier, router."
         )
     return norm  # type: ignore[return-value]
 
@@ -245,7 +245,8 @@ def _cmd_serve(
     try:
         bind_host = validate_loopback_host(host)
         srv_mode = _resolve_interactive_mode(paths, explicit_mode)
-        # Interactive Desktop/HTTP mode enables shell tool behind PermissionGate (default mode asks on unsafe shell).
+        # Desktop/HTTP server defaults to chief_router (Piro-bot Router + isolated Workers) unless overridden via --role.
+        effective_serve_role: ToolRole = tool_role or "chief_router"
         srv_runtime = AgentRuntime(
             cwd=workspace,
             paths=paths,
@@ -255,7 +256,7 @@ def _cmd_serve(
             permission_mode=srv_mode,
             sandbox_mode=sandbox_mode,
             docker_image=docker_image,
-            tool_role=tool_role,
+            tool_role=effective_serve_role,
             auto_start_orchestrator=True,
         )
     except (KeyError, ValueError, PermissionError, FileNotFoundError) as exc:
@@ -378,7 +379,10 @@ def main(
     ] = None,
     role: Annotated[
         str | None,
-        typer.Option("--role", help="Optional tool role override: 'interactive', 'coding_worker', 'verifier', or 'router'."),
+        typer.Option(
+            "--role",
+            help="Optional tool role override: 'interactive', 'chief_router', 'coding_worker', 'verifier', or 'router'.",
+        ),
     ] = None,
     emit_events: Annotated[
         bool,

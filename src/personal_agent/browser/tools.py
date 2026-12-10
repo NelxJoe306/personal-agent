@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import weakref
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Literal
@@ -59,6 +60,21 @@ def ensure_binary_dir_on_path(binary_dir: str) -> None:
     os.environ["PATH"] = f"{current}{os.pathsep}{clean}" if current else clean
 
 
+_BROWSER_RUN_LOCKS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def get_browser_run_lock() -> asyncio.Lock:
+    """Return the process-wide browser_run mutex for the active event loop (shared across Router & Workers)."""
+    loop = asyncio.get_running_loop()
+    lock = _BROWSER_RUN_LOCKS.get(loop)
+    if lock is None:
+        lock = asyncio.Lock()
+        _BROWSER_RUN_LOCKS[loop] = lock
+    return lock
+
+
 def create_browser_tools(
     *,
     registry: BrowserRegistry,
@@ -66,11 +82,13 @@ def create_browser_tools(
     on_connect: Callable[[BrowserConfig], BrowserStatus],
     on_disconnect: Callable[[], BrowserStatus],
     permission_gate: PermissionGate | None = None,
+    include_manage_tool: bool = True,
     include_run_tool: bool = False,
     cwd: Path | None = None,
     get_status: Callable[..., BrowserStatus] | None = None,
     run_default_timeout: float = 300.0,
     run_idle_timeout: float = 60.0,
+    run_lock: asyncio.Lock | None = None,
 ) -> list[Any]:
     """Create `manage_browser` and (when shell-enabled) native `browser_run` tools."""
 
@@ -153,7 +171,7 @@ def create_browser_tools(
         return json.dumps({"status": "connected", **status.to_dict()}, ensure_ascii=False, indent=2)
 
     setattr(manage_browser, "permission_tier", "browser-config")
-    tools_out: list[Any] = [manage_browser]
+    tools_out: list[Any] = [manage_browser] if include_manage_tool else []
 
     if not include_run_tool:
         return tools_out
@@ -206,100 +224,103 @@ def create_browser_tools(
             if run_idle_timeout > 0
             else None
         )
-        # Note: `ego-browser nodejs` writes `console.log(...)` to stderr, so merging
-        # stderr into stdout is required to capture script output reliably.
-        proc = await asyncio.create_subprocess_exec(
-            str(binary),
-            "nodejs",
-            cwd=str(workspace_dir),
-            env=scrub_subprocess_env(),
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.STDOUT,
-            **({"start_new_session": True} if os.name != "nt" else {}),
-        )
-        stop_job = None
-        if os.name == "nt":
-            try:
-                stop_job = _windows_job(proc.pid)
-            except OSError:
-                if proc.returncode is None:
-                    try:
-                        proc.kill()
-                    except ProcessLookupError:
-                        pass
-                    await proc.communicate()
-                    raise
-
-        terminated = False
-        dropped_prefix = False
-        payload_bytes = script.encode("utf-8")
-
-        async def _feed_stdin() -> None:
-            if proc.stdin is None:
-                return
-            try:
-                proc.stdin.write(payload_bytes)
-                await proc.stdin.drain()
-            except (BrokenPipeError, ConnectionResetError, OSError):
-                pass
-            finally:
-                try:
-                    proc.stdin.close()
-                except OSError:
-                    pass
-
-        async def _collect_output() -> tuple[bytes, bool]:
-            # Feed stdin concurrently with draining stdout/stderr to avoid pipe deadlocks on large scripts.
-            feeder = asyncio.create_task(_feed_stdin())
-            try:
-                data, was_dropped = await _read_bounded_tail(
-                    proc.stdout,
-                    max_bytes=MAX_BASH_CAPTURE_BYTES,
-                    idle_timeout=effective_idle,
-                )
-            finally:
-                if not feeder.done():
-                    feeder.cancel()
-                await asyncio.gather(feeder, return_exceptions=True)
-            await proc.wait()
-            return data, was_dropped
-
-        try:
-            raw_out, dropped_prefix = await asyncio.wait_for(
-                _collect_output(),
-                timeout=effective_timeout,
+        # Serialize live ego-browser script execution across Router and concurrent Workers so tabs never collide.
+        active_lock = run_lock if run_lock is not None else get_browser_run_lock()
+        async with active_lock:
+            # Note: `ego-browser nodejs` writes `console.log(...)` to stderr, so merging
+            # stderr into stdout is required to capture script output reliably.
+            proc = await asyncio.create_subprocess_exec(
+                str(binary),
+                "nodejs",
+                cwd=str(workspace_dir),
+                env=scrub_subprocess_env(),
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT,
+                **({"start_new_session": True} if os.name != "nt" else {}),
             )
-        except _StreamIdleTimeoutError as idle_exc:
-            terminated = True
-            if stop_job is None:
-                await _stop_posix_group(proc)
-            partial_out = idle_exc.partial.decode("utf-8", errors="replace").strip()
-            if partial_out:
-                partial_body = _truncate(partial_out, MAX_BASH_CHARS, tail=True)
-                return f"exit_code=idle_timeout (no output for {idle_exc.idle_seconds:g}s)\n{partial_body}"
-            return f"exit_code=idle_timeout (no output for {idle_exc.idle_seconds:g}s)"
-        except (TimeoutError, asyncio.CancelledError) as exc:
-            terminated = True
-            if stop_job is None:
-                await _stop_posix_group(proc)
-            if isinstance(exc, asyncio.CancelledError):
-                raise
-            return f"exit_code=timeout ({effective_timeout}s)"
-        finally:
-            if stop_job is not None:
-                stop_job(terminated)
-                if terminated:
+            stop_job = None
+            if os.name == "nt":
+                try:
+                    stop_job = _windows_job(proc.pid)
+                except OSError:
+                    if proc.returncode is None:
+                        try:
+                            proc.kill()
+                        except ProcessLookupError:
+                            pass
+                        await proc.communicate()
+                        raise
+
+            terminated = False
+            dropped_prefix = False
+            payload_bytes = script.encode("utf-8")
+
+            async def _feed_stdin() -> None:
+                if proc.stdin is None:
+                    return
+                try:
+                    proc.stdin.write(payload_bytes)
+                    await proc.stdin.drain()
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    pass
+                finally:
                     try:
-                        await asyncio.wait_for(proc.wait(), timeout=2.0)
-                    except TimeoutError:
+                        proc.stdin.close()
+                    except OSError:
                         pass
 
-        output = raw_out.decode("utf-8", errors="replace").strip()
-        if dropped_prefix and output and len(output) <= MAX_BASH_CHARS:
-            output = "[earlier output truncated to memory cap]\n" + output
-        body = _truncate(output, MAX_BASH_CHARS, tail=True) if output else "(no output)"
-        return f"exit_code={proc.returncode}\n{body}"
+            async def _collect_output() -> tuple[bytes, bool]:
+                # Feed stdin concurrently with draining stdout/stderr to avoid pipe deadlocks on large scripts.
+                feeder = asyncio.create_task(_feed_stdin())
+                try:
+                    data, was_dropped = await _read_bounded_tail(
+                        proc.stdout,
+                        max_bytes=MAX_BASH_CAPTURE_BYTES,
+                        idle_timeout=effective_idle,
+                    )
+                finally:
+                    if not feeder.done():
+                        feeder.cancel()
+                    await asyncio.gather(feeder, return_exceptions=True)
+                await proc.wait()
+                return data, was_dropped
+
+            try:
+                raw_out, dropped_prefix = await asyncio.wait_for(
+                    _collect_output(),
+                    timeout=effective_timeout,
+                )
+            except _StreamIdleTimeoutError as idle_exc:
+                terminated = True
+                if stop_job is None:
+                    await _stop_posix_group(proc)
+                partial_out = idle_exc.partial.decode("utf-8", errors="replace").strip()
+                if partial_out:
+                    partial_body = _truncate(partial_out, MAX_BASH_CHARS, tail=True)
+                    return f"exit_code=idle_timeout (no output for {idle_exc.idle_seconds:g}s)\n{partial_body}"
+                return f"exit_code=idle_timeout (no output for {idle_exc.idle_seconds:g}s)"
+            except (TimeoutError, asyncio.CancelledError) as exc:
+                terminated = True
+                if stop_job is None:
+                    await _stop_posix_group(proc)
+                if isinstance(exc, asyncio.CancelledError):
+                    raise
+                return f"exit_code=timeout ({effective_timeout}s)"
+            finally:
+                if stop_job is not None:
+                    stop_job(terminated)
+                    if terminated:
+                        try:
+                            await asyncio.wait_for(proc.wait(), timeout=2.0)
+                        except TimeoutError:
+                            pass
+
+            output = raw_out.decode("utf-8", errors="replace").strip()
+            if dropped_prefix and output and len(output) <= MAX_BASH_CHARS:
+                output = "[earlier output truncated to memory cap]\n" + output
+            body = _truncate(output, MAX_BASH_CHARS, tail=True) if output else "(no output)"
+            return f"exit_code={proc.returncode}\n{body}"
 
     setattr(browser_run, "permission_tier", "shell-exec")
     tools_out.append(browser_run)

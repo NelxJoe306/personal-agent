@@ -220,7 +220,7 @@ def _friendly_tool_status(tool_name: str, short_arg: str = "") -> str:
         return "正在查阅邮件..."
     if n in {"web_fetch", "manage_browser", "browser_run"} or "ego-browser" in arg:
         return "正在查看网页..."
-    if n in {"run_subagents", "dispatch_coding_task"}:
+    if n in {"run_worker", "run_subagents", "dispatch_coding_task"}:
         return "正在协同处理..."
     if n in {"search_ledger", "fetch_messages"}:
         return "正在回忆记忆..."
@@ -354,7 +354,14 @@ class TurnEventTracker:
             )
 
     def on_subagent(self, ev: SubagentEvent) -> None:
-        self._set_status("正在协同处理...")
+        if ev.kind == "tool_start" and ev.text:
+            self._set_status(f"Worker #{ev.subagent_index} · {ev.title[:22]} · {ev.text[:32]}")
+        elif ev.kind == "compacted":
+            self._set_status(f"Worker #{ev.subagent_index} · 正在压缩上下文...")
+        elif ev.kind == "finished":
+            self._set_status("正在汇总结果...")
+        else:
+            self._set_status(f"Worker #{ev.subagent_index} · {ev.title[:26]}...")
         self._ev(
             "subagent_event",
             {

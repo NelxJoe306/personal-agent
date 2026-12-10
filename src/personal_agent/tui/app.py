@@ -863,6 +863,9 @@ class PersonalAgentApp(App[None]):
             icon = "✖" if event.status == "error" else "✔"
             state.steps.append(f"{icon} {event.text}")
             state.steps_widget.update(Text("\n".join(state.steps[-40:])))
+        elif event.kind == "compacted":
+            state.steps.append(f"⟳ {event.text or 'Worker context compacted'}")
+            state.steps_widget.update(Text("\n".join(state.steps[-40:])))
         elif event.kind == "verifying":
             state.title_phase = "verifying"
             state.steps.append("✦ Independent read-only verifier running...")
