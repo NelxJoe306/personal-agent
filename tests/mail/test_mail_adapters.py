@@ -444,3 +444,53 @@ async def test_smtp_reply_headers_cleartext_rejection_and_gmail_stub(
     )
     with pytest.raises(NotImplementedError):
         await gmail_stub.sync_and_enqueue(mail_store)
+
+
+async def test_imap_idle_cancel_never_overlaps_logout_with_idle_thread(tmp_path: Path) -> None:
+    import threading
+    import time
+
+    overlap_detected = False
+    in_idle = threading.Event()
+    idle_entered = threading.Event()
+
+    class _FakeConn:
+        def logout(self) -> None:
+            nonlocal overlap_detected
+            if in_idle.is_set():
+                overlap_detected = True
+
+    acc = MailAccountConfig(
+        id="acc1",
+        email_address="bot@example.com",
+        imap_host="imap.example.com",
+        smtp_host="smtp.example.com",
+    )
+    adapter = ImapSmtpMailAdapter(acc)
+    adapter._open_imap = lambda: _FakeConn()  # type: ignore[method-assign]
+    adapter._sync_with_conn_sync = lambda conn, store, enqueue: []  # type: ignore[method-assign]
+    adapter._supports_idle = lambda conn: True  # type: ignore[method-assign]
+
+    def _fake_idle(_conn: Any, should_stop: Any) -> bool:
+        in_idle.set()
+        idle_entered.set()
+        try:
+            deadline = time.monotonic() + 2.0
+            while not should_stop() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            time.sleep(0.05)
+            return False
+        finally:
+            in_idle.clear()
+
+    adapter._idle_wait_once_sync = _fake_idle  # type: ignore[method-assign]
+    store = MailStore(tmp_path / "mail.db", blobs=LocalBlobStore(tmp_path / "blobs"))
+    stop_ev = asyncio.Event()
+    task = asyncio.create_task(adapter.watch_and_enqueue(stop_ev, store, lambda _ev: (None, False)))  # type: ignore[arg-type]
+    await asyncio.to_thread(idle_entered.wait, 2.0)
+    task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass
+    assert overlap_detected is False

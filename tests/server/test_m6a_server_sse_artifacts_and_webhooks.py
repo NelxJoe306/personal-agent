@@ -709,3 +709,80 @@ async def test_server_embedded_daemon_ingests_imap_mail_and_pushes_sse_notificat
     assert len(rt.mail_store.search_messages("Auto Push")) == 1
     assert any("Auto Push Test" in n.title for n in rt.daemon_store.list_notifications(limit=10))
 
+
+def test_server_guards_host_dns_rebinding_and_disallowed_origin(tmp_path: Path) -> None:
+    from starlette.testclient import TestClient
+
+    from personal_agent.paths import AgentPaths
+    from personal_agent.runtime import AgentRuntime
+
+    paths = AgentPaths(home=tmp_path / "home")
+    rt = AgentRuntime(cwd=tmp_path, paths=paths, provider=ScriptedProvider([]), model="mock")
+    app = create_server_app(rt, config=ServerConfig(token="tok-secret-123"))
+    with TestClient(app) as client:
+        r_ok = client.get("/api/status", headers={"Authorization": "Bearer tok-secret-123"})
+        assert r_ok.status_code == 200
+
+        r_host = client.get(
+            "/api/status",
+            headers={"Host": "evil.example.com:8765", "Authorization": "Bearer tok-secret-123"},
+        )
+        assert r_host.status_code == 403
+
+        r_origin = client.get(
+            "/api/status",
+            headers={"Origin": "https://evil.example.com", "Authorization": "Bearer tok-secret-123"},
+        )
+        assert r_origin.status_code == 403
+
+        r_allowed_origin = client.get(
+            "/api/status",
+            headers={"Origin": "app://personal-agent", "Authorization": "Bearer tok-secret-123"},
+        )
+        assert r_allowed_origin.status_code == 200
+
+        r_hook = client.post(
+            "/api/webhooks/unknown",
+            headers={"Host": "demo.trycloudflare.com"},
+            content=b"{}",
+        )
+        assert r_hook.status_code != 403
+
+
+async def test_webhook_delivery_callback_error_does_not_fail_or_nameerror(tmp_path: Path) -> None:
+    import hashlib
+    import hmac
+    import time
+
+    from personal_agent.daemon.store import DaemonStore
+    from personal_agent.server.webhooks import (
+        PublishStatus,
+        WebhookDeliveryStore,
+        WebhookProcessor,
+        WebhookSourceConfig,
+    )
+
+    secret = "whsec_test_123456"
+    d_store = DaemonStore(tmp_path / "daemon.db")
+    w_store = WebhookDeliveryStore(tmp_path / "webhooks.db")
+
+    def _bad_cb(_payload: dict[str, Any]) -> None:
+        raise RuntimeError("hub broadcast failed")
+
+    proc = WebhookProcessor(
+        sources={"blog": WebhookSourceConfig(name="blog", secret=secret)},
+        delivery_store=w_store,
+        daemon_store=d_store,
+        on_delivery_event=_bad_cb,
+    )
+    body = json.dumps({"event_id": "evt_1", "title": "Published", "body": "ok"}).encode("utf-8")
+    ts = str(int(time.time()))
+    sig = hmac.new(secret.encode("utf-8"), f"{ts}.".encode("utf-8") + body, hashlib.sha256).hexdigest()
+    rec, dup = await proc.handle(
+        source="blog",
+        raw_body=body,
+        headers={"x-pa-timestamp": ts, "x-pa-signature": f"sha256={sig}"},
+    )
+    assert dup is False
+    assert rec.status == PublishStatus.DELIVERED
+
