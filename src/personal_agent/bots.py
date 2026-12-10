@@ -519,6 +519,10 @@ class BotStore:
             if artifact_ids:
                 lines.append("")
                 lines.append("附件：" + " ".join(f"`{aid}`" for aid in artifact_ids))
-            msg = AssistantMessage.text("\n".join(lines))
+            msg = AssistantMessage.text(
+                "\n".join(lines),
+                provider="system",
+                model="daemon_push",
+            )
             self.session_store.append_messages(target.session_id, [msg])
             return target.id

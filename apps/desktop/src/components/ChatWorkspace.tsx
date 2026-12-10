@@ -138,9 +138,11 @@ export function ChatWorkspace() {
   const pinnedRef = useRef<boolean>(true);
   const uploadingRef = useRef<boolean>(false);
   const activeBotIdRef = useRef<string | null>(null);
+  const activeViewRef = useRef<ActiveSidebarView>("home");
   const busyByBotRef = useRef<Record<string, boolean>>({});
   const needBreakAfterToolRef = useRef<Record<string, boolean>>({});
   activeBotIdRef.current = activeBotId;
+  activeViewRef.current = activeView;
   busyByBotRef.current = busyByBot;
 
   const activeBot = useMemo(
@@ -617,7 +619,7 @@ export function ChatWorkspace() {
                 : t.errorMessage,
             };
           });
-          if (activeBotIdRef.current !== botId) {
+          if (activeBotIdRef.current !== botId || activeViewRef.current !== "chat") {
             setUnreadByBot((prev) => ({
               ...prev,
               [botId]: (prev[botId] || 0) + 1,
@@ -1103,7 +1105,7 @@ export function ChatWorkspace() {
     e.preventDefault();
     e.stopPropagation();
     setDragActive(false);
-    if (!conn || !activeBot) return;
+    if (!conn || !activeBot || activeView !== "chat") return;
     const dropped = Array.from(e.dataTransfer?.files || []);
     if (dropped.length > 0) {
       void handleUploadFiles(dropped);
@@ -1201,6 +1203,26 @@ export function ChatWorkspace() {
     const bRes = await listBots(conn);
     setBots(bRes.bots);
     setTurnsByBot((prev) => ({ ...prev, [botId]: [] }));
+    setPendingAttachmentsByBot((prev) => {
+      for (const att of prev[botId] || []) {
+        if (att.previewUrl) {
+          URL.revokeObjectURL(att.previewUrl);
+          pendingUrlsRef.current.delete(att.previewUrl);
+        }
+      }
+      return { ...prev, [botId]: [] };
+    });
+    if (activeBotIdRef.current === botId) {
+      setAttachedFiles([]);
+      setQuotedDraft("");
+      setSelectionPopup(null);
+      Promise.all([fetchStatus(conn, botId), listFiles(conn, botId)])
+        .then(([st, fl]) => {
+          setStatus(st);
+          setAttachedFiles(fl.files);
+        })
+        .catch(() => {});
+    }
   };
 
   const handleDeleteBot = async (botId: string) => {

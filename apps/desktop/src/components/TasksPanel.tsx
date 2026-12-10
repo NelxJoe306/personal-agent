@@ -146,7 +146,7 @@ export function TasksPanel({
           </div>
           {sortedWorkers.length === 0 ? (
             <div className="rounded-xl border border-dashed border-[#22303c] bg-[#0e1621]/50 px-4 py-5 text-center text-xs text-[#6c7f92]">
-              当前对话还没有分派过 Worker。当你让 Piro-bot 做多页调研、脚本执行或 MCP 操作时，隔离 Worker 的实时进度会显示在这里和聊天气泡中。
+              当前对话还没有分派过 Worker。当你让 Piro-bot 做多页调研、脚本执行或 MCP 操作时，隔离 Worker 的实时进度会统一汇总显示在这里。
             </div>
           ) : (
             <WorkerActivityCards workers={sortedWorkers} />

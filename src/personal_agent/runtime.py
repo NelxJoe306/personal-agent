@@ -520,6 +520,8 @@ class AgentRuntime(_RuntimeMemoryAndFilesMixin):
 
     @property
     def effective_tool_role(self) -> ToolRole:
+        if self.tool_role == "chief_router" and self.permissions.mode == "plan":
+            return "verifier"
         if self.tool_role is not None:
             return self.tool_role
         if self._is_router_session_active():

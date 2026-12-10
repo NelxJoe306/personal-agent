@@ -164,3 +164,58 @@ async def test_tasks_api_lists_filters_and_resumes_needs_human_tasks(
             assert t2.id in ready_calls
     finally:
         await rt.aclose()
+
+
+@pytest.mark.asyncio
+async def test_reset_unactivated_bot_does_not_hijack_primary_runtime_and_push_uses_system_metadata(
+    tmp_path: Path,
+) -> None:
+    """Resetting an un-activated secondary Bot must leave primary Piro-bot's runtime untouched."""
+    paths = AgentPaths(home=tmp_path / "pa-home")
+    rt = AgentRuntime(
+        cwd=tmp_path,
+        paths=paths,
+        provider=ScriptedProvider([]),
+        model="mock",
+        allow_shell=False,
+        tool_role="chief_router",
+    )
+    try:
+        token = "reset-iso-token"
+        app = create_server_app(rt, config=ServerConfig(token=token, embedded_daemon=False))
+        headers = {"Authorization": f"Bearer {token}"}
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://127.0.0.1:8765",
+        ) as client:
+            # Activate primary Piro-bot first
+            act_chief = await client.post("/api/bots/bot_chief/activate", headers=headers)
+            assert act_chief.status_code == 200
+            chief_session_before = rt.session.id
+            assert rt.active_bot_name == "Piro-bot"
+
+            # Create a second Bot (never activated) and reset it
+            created = await client.post("/api/bots", headers=headers, json={"name": "旧分身"})
+            assert created.status_code == 201
+            other_bot = created.json()["bot"]
+            old_other_sid = other_bot["session_id"]
+
+            reset_resp = await client.post(f"/api/bots/{other_bot['id']}/reset", headers=headers)
+            assert reset_resp.status_code == 200
+            assert reset_resp.json()["bot"]["session_id"] != old_other_sid
+
+            # Primary runtime MUST still point to Piro-bot's session & identity
+            assert rt.session.id == chief_session_before
+            assert rt.active_bot_name == "Piro-bot"
+
+        # Proactive daemon push messages record provider="system", model="daemon_push" (not "mock")
+        bot_store = BotStore(paths.home / "bots.json", rt.store, cwd=tmp_path)
+        pushed_id = bot_store.append_push_to_bot("告警", "详情")
+        assert pushed_id == "bot_chief"
+        chief = bot_store.get_bot("bot_chief")
+        assert chief is not None
+        loaded = rt.store.load_messages(chief.session_id)
+        assert loaded[-1].provider == "system"
+        assert loaded[-1].model == "daemon_push"
+    finally:
+        await rt.aclose()

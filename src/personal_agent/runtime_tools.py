@@ -214,8 +214,10 @@ def assemble_builtin_tools(runtime: Any, *, role: ToolRole | None = None) -> lis
             if getattr(t, "permission_tier", "") == "read-only"
         ]
         # Headless `--role verifier` is strictly isolated from private personal emails;
-        # interactive `/mode plan` (tool_role is None) keeps L0 read-only mail inspection.
-        is_interactive_plan = role is None and runtime.tool_role is None and runtime.permissions.mode == "plan"
+        # interactive / chief_router `/mode plan` keeps L0 read-only mail inspection.
+        is_interactive_plan = (
+            role is None and runtime.tool_role in {None, "chief_router"} and runtime.permissions.mode == "plan"
+        )
         readonly_mail = (
             create_mail_tools(
                 runtime.mail_store,

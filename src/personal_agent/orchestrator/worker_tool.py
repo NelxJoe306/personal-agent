@@ -46,6 +46,7 @@ WORKER_COMPACTION_KEEP_RECENT_STEPS = 4
 WORKER_COMPACTION_SUMMARY_BUDGET_TOKENS = 4_000
 
 _ARTIFACT_ID_RE = re.compile(r"\bart_[0-9a-f]{16}\b")
+_SHARE_IMAGE_SOURCE_RE = re.compile(r"\(source=([^,)]+)")
 
 # Tools strictly excluded from general Workers (no subagent/orchestration recursion, no email, no global mutations).
 WORKER_FORBIDDEN_TOOLS: frozenset[str] = frozenset(
@@ -399,15 +400,38 @@ def _collect_artifact_ids(messages: list[Message], final_text: str) -> list[str]
 
     Internal image inspections via `read` / `read_attached_file` also emit `artifact_id=...` metadata
     in their tool output, and must NOT be leaked onto the parent Router's chat turn.
+    If `share_image` is called multiple times for the same workspace `source` path (e.g. after overwriting
+    a screenshot), only the latest artifact_id for that path is kept.
     """
     found: list[str] = []
     seen: set[str] = set()
+    latest_by_source: dict[str, str] = {}
+    superseded: set[str] = set()
 
-    def _scan(text: str) -> None:
-        for art_id in _ARTIFACT_ID_RE.findall(text):
-            if art_id not in seen:
-                seen.add(art_id)
-                found.append(art_id)
+    def _add(art_id: str) -> None:
+        if art_id not in seen and art_id not in superseded:
+            seen.add(art_id)
+            found.append(art_id)
+
+    def _scan_share_text(text: str) -> None:
+        ids = _ARTIFACT_ID_RE.findall(text)
+        if not ids:
+            return
+        src_match = _SHARE_IMAGE_SOURCE_RE.search(text)
+        src_key = src_match.group(1).strip().lower() if src_match else ""
+        if src_key and len(ids) == 1:
+            art_id = ids[0]
+            prev = latest_by_source.get(src_key)
+            if prev and prev != art_id:
+                superseded.add(prev)
+                if prev in found:
+                    found.remove(prev)
+                seen.discard(prev)
+            latest_by_source[src_key] = art_id
+            _add(art_id)
+            return
+        for art_id in ids:
+            _add(art_id)
 
     for msg in messages:
         if isinstance(msg, ToolResultMessage):
@@ -415,12 +439,13 @@ def _collect_artifact_ids(messages: list[Message], final_text: str) -> list[str]
             if tname != "share_image":
                 continue
             if isinstance(msg.content, str):
-                _scan(msg.content)
+                _scan_share_text(msg.content)
             elif isinstance(msg.content, list):
                 for blk in msg.content:
                     if isinstance(blk, TextContent):
-                        _scan(blk.text)
-    _scan(final_text)
+                        _scan_share_text(blk.text)
+    for art_id in _ARTIFACT_ID_RE.findall(final_text):
+        _add(art_id)
     return found
 
 

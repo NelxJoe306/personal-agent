@@ -531,7 +531,7 @@ async def test_worker_prompt_shares_static_prefix_and_isolates_read_images_and_f
     """Workers share an identical static system prompt (KV cache), ignore `read` image IDs, and surface stop reasons."""
     from personal_agent.orchestrator.worker_tool import _collect_artifact_ids, create_general_worker_tool
 
-    # 1. _collect_artifact_ids ignores `read` tool results and only collects `share_image` / explicit final text
+    # 1. _collect_artifact_ids ignores `read` tool results, keeps `share_image`, and deduplicates same-source overwrites
     msgs = [
         ToolResultMessage(
             call_id="c1",
@@ -541,11 +541,60 @@ async def test_worker_prompt_shares_static_prefix_and_isolates_read_images_and_f
         ToolResultMessage(
             call_id="c2",
             name="share_image",
-            content=[TextContent("Shared image for inline Desktop preview: artifact_id=art_1111222233334444")],
+            content=[
+                TextContent(
+                    "Shared image for inline Desktop preview: artifact_id=art_aaac893f8d1b8309 "
+                    "(source=shots/page.png, mime=image/png, bytes=1000)."
+                )
+            ],
+        ),
+        ToolResultMessage(
+            call_id="c3",
+            name="share_image",
+            content=[
+                TextContent(
+                    "Shared image for inline Desktop preview: artifact_id=art_1111222233334444 "
+                    "(source=shots/page.png, mime=image/png, bytes=2000)."
+                )
+            ],
+        ),
+        ToolResultMessage(
+            call_id="c4",
+            name="share_image",
+            content=[
+                TextContent(
+                    "Shared image for inline Desktop preview: artifact_id=art_5555666677778888 "
+                    "(source=shots/other.png, mime=image/png, bytes=1500)."
+                )
+            ],
         ),
     ]
-    assert _collect_artifact_ids(msgs, "Done.") == ["art_1111222233334444"]
+    assert _collect_artifact_ids(msgs, "Replaced art_aaac893f8d1b8309 with art_1111222233334444.") == [
+        "art_1111222233334444",
+        "art_5555666677778888",
+    ]
     assert _collect_artifact_ids(msgs[:1], "Scanned files.") == []
+
+    # 1b. chief_router downgrades cleanly to read-only verifier under plan mode (no run_worker / send_email)
+    plan_rt = AgentRuntime(
+        cwd=tmp_path,
+        paths=AgentPaths(home=tmp_path / "pa-plan"),
+        provider=ScriptedProvider([]),
+        model="mock",
+        allow_shell=True,
+        permission_mode="plan",
+        tool_role="chief_router",
+    )
+    try:
+        assert plan_rt.effective_tool_role == "verifier"
+        plan_tool_names = {t.name for t in plan_rt._tools}
+        assert "run_worker" not in plan_tool_names
+        assert "dispatch_coding_task" not in plan_tool_names
+        assert "send_email" not in plan_tool_names
+        assert "read" in plan_tool_names
+        assert "search_emails" in plan_tool_names
+    finally:
+        plan_rt.store.close()
 
     # 2. Concurrent Workers share identical static system_prompt (OS/Shell included; dynamic title in user prompt)
     seen_system_prompts: list[str] = []
