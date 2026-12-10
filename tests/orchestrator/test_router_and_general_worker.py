@@ -165,20 +165,38 @@ async def test_chief_router_toolset_and_append_only_mcp_summary_kv_stability(
     try:
         await rt.ensure_extensions_setup()
         router_tools = {name for name, _ in rt.list_tools()}
-        # Router keeps conversation/memory, email, browser tools, read, share_image, and Worker dispatch
-        assert {"read", "manage_browser", "browser_run", "share_image", "run_worker", "dispatch_coding_task"}.issubset(
+        # Router keeps conversation/memory, email, manage_browser (status/connect), read, share_image, and Worker dispatch
+        assert {"read", "manage_browser", "share_image", "run_worker", "dispatch_coding_task"}.issubset(
             router_tools
         )
         assert {"search_emails", "get_email", "list_threads", "send_email", "reply_email", "manage_mail_account"}.issubset(
             router_tools
         )
-        # Heavy execution tools & ALL MCP tools stay off Router
-        for excluded in ("bash", "write", "edit", "glob", "grep", "web_fetch", "run_subagents", "notion_search"):
+        # Heavy execution tools (including browser_run) & ALL MCP tools stay off Router so raw DOM never bloats main chat
+        for excluded in ("bash", "write", "edit", "glob", "grep", "web_fetch", "browser_run", "run_subagents", "notion_search"):
             assert excluded not in router_tools
 
         prompt_text = rt.effective_system_prompt()
         assert "Router + Worker Mode" in prompt_text
         assert "run_worker" in prompt_text
+        assert "only hold `manage_browser`" in prompt_text
+        # When browser is connected, chief_router must delegate via run_worker (never told to use browser CLI)
+        orig_probe = rt.probe_browser_status
+        rt.probe_browser_status = lambda *_a, **_kw: BrowserStatus(  # type: ignore[method-assign]
+            adapter="ego_lite",
+            display_name="Ego Lite",
+            installed=True,
+            connected=True,
+            skill_name="ego-browser",
+            skill_path="/fake/skill",
+            binary_path="/fake/ego-browser",
+            install_url="https://example.invalid",
+            hint="connected",
+        )
+        connected_prompt = rt.effective_system_prompt()
+        rt.probe_browser_status = orig_probe  # type: ignore[method-assign]
+        assert "delegate via `run_worker(...)`" in connected_prompt
+        assert "use the browser CLI" not in connected_prompt
 
         # Turn 1: append-only reference includes notion connector summary
         await rt.prompt("你好")
