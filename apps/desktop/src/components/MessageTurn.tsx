@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useMemo, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import {
@@ -9,6 +9,7 @@ import {
   Clock,
   Copy,
 } from "lucide-react";
+import { splitAssistantReplyBubbles } from "@/lib/chatHistory";
 import { formatTelemetryLine, formatTimeShort } from "@/lib/sse";
 import type {
   BotProfile,
@@ -120,7 +121,7 @@ export const MessageTurn = React.memo(function MessageTurn({
   onQuoteImage,
   onDecideApproval,
 }: MessageTurnProps) {
-  const [copiedReply, setCopiedReply] = useState(false);
+  const [copiedKey, setCopiedKey] = useState<string>("");
 
   const userName = userProfile.name || "你";
   const hasUserAttachments = Boolean(turn.userAttachments && turn.userAttachments.length > 0);
@@ -134,19 +135,29 @@ export const MessageTurn = React.memo(function MessageTurn({
     }
   }
   const botArtifactIds = turn.artifactIds.filter((id) => !userShownArtifactIds.has(id));
-  const rawPreviewSource =
-    turn.userText ||
-    (hasUserAttachments
-      ? `[附件] ${turn.userAttachments!.map((a) => a.filename).join(", ")}`
-      : "");
-  const quotedPreview =
-    rawPreviewSource.length > 76 ? `${rawPreviewSource.slice(0, 76)}...` : rawPreviewSource;
 
-  const handleCopyReply = () => {
-    if (!turn.assistantText) return;
-    void navigator.clipboard?.writeText(turn.assistantText).then(() => {
-      setCopiedReply(true);
-      setTimeout(() => setCopiedReply(false), 1600);
+  const replyBubbles = useMemo(
+    () =>
+      splitAssistantReplyBubbles(turn.assistantText, {
+        isStreaming: turn.status === "streaming",
+      }),
+    [turn.assistantText, turn.status]
+  );
+
+  const hasBotContent =
+    turn.status === "streaming" ||
+    replyBubbles.length > 0 ||
+    Boolean(turn.errorMessage) ||
+    turn.approvals.length > 0 ||
+    botArtifactIds.length > 0;
+
+  const bubblesToRender = replyBubbles.length > 0 ? replyBubbles : [""];
+
+  const handleCopyText = (key: string, text: string) => {
+    if (!text) return;
+    void navigator.clipboard?.writeText(text).then(() => {
+      setCopiedKey(key);
+      setTimeout(() => setCopiedKey((prev) => (prev === key ? "" : prev)), 1600);
     });
   };
 
@@ -224,10 +235,7 @@ export const MessageTurn = React.memo(function MessageTurn({
                 {st.text && (
                   <div className="whitespace-pre-wrap break-words">{st.text}</div>
                 )}
-                <div className="mt-1 flex items-center justify-end gap-1.5 text-[11px] text-[#9ec4e6]">
-                  <span className="rounded bg-white/15 px-1.5 py-0.2 text-[10px] text-amber-200">
-                    插话
-                  </span>
+                <div className="mt-1 flex items-center justify-end gap-1 text-[11px] text-[#9ec4e6]">
                   <span>{formatTimeShort(st.timestamp)}</span>
                   <CheckCheck className="h-3.5 w-3.5 text-[#7cc2ff]" />
                 </div>
@@ -237,128 +245,164 @@ export const MessageTurn = React.memo(function MessageTurn({
         </div>
       )}
 
-      {/* Bot Bubble (Pure IM style — no raw thinking/tool dump; clean status + Markdown + screenshots) */}
-      <div className="flex items-end gap-2.5">
-        <BotAvatar
-          conn={conn}
-          shape={bot.avatar_shape}
-          color={bot.avatar_color}
-          artifactId={bot.avatar_artifact_id}
-          size={34}
-          name={bot.name}
-        />
+      {/* Chronological Bot Bubbles (auto-split into multiple IM bubbles when reply exceeds ~260 chars) */}
+      {hasBotContent && (
+        <div className="space-y-1.5">
+          {bubblesToRender.map((segmentText, idx) => {
+            const isFirst = idx === 0;
+            const isLast = idx === bubblesToRender.length - 1;
+            const isMulti = bubblesToRender.length > 1;
+            const segKey = `seg-${idx}`;
 
-        <div className="min-w-0 max-w-[88%] flex-1">
-          <div
-            data-selectable-message="true"
-            className="group/bubble relative rounded-2xl rounded-bl-sm bg-[#182533] px-3.5 py-3 shadow-sm ring-1 ring-white/[0.05]"
-          >
-            {/* Hover Copy Full Reply */}
-            {turn.assistantText && (
-              <button
-                type="button"
-                onClick={handleCopyReply}
-                className="absolute right-2.5 top-2.5 inline-flex items-center gap-1 rounded-lg bg-[#0e1621]/85 px-2 py-1 text-[11px] text-[#8ea1b5] opacity-0 ring-1 ring-white/10 backdrop-blur-sm transition hover:bg-[#22303c] hover:text-white group-hover/bubble:opacity-100"
-                title="复制回复全文"
-              >
-                {copiedReply ? (
-                  <>
-                    <Check className="h-3 w-3 text-emerald-400" />
-                    <span className="text-emerald-300">已复制</span>
-                  </>
+            return (
+              <div key={`${turn.id}-bot-${idx}`} className="flex items-end gap-2.5">
+                {isLast ? (
+                  <BotAvatar
+                    conn={conn}
+                    shape={bot.avatar_shape}
+                    color={bot.avatar_color}
+                    artifactId={bot.avatar_artifact_id}
+                    size={34}
+                    name={bot.name}
+                  />
                 ) : (
-                  <>
-                    <Copy className="h-3 w-3" />
-                    <span>复制</span>
-                  </>
+                  <div className="w-[34px] shrink-0" aria-hidden="true" />
                 )}
-              </button>
-            )}
 
-            {/* Quoted Original User Prompt Bar (Telegram reference style) */}
-            {!turn.isPush && quotedPreview && (
-              <div className="mb-2.5 rounded-r-lg border-l-[3px] border-[#e28743] bg-[#e28743]/[0.12] px-2.5 py-1.5">
-                <div className="text-[12px] font-semibold text-[#e28743]">{userName}</div>
-                <div className="truncate text-[12.5px] text-slate-200/90">{quotedPreview}</div>
-              </div>
-            )}
+                <div className="min-w-0 max-w-[88%] flex-1">
+                  <div
+                    data-selectable-message="true"
+                    className={`group/bubble relative bg-[#182533] px-3.5 py-3 shadow-sm ring-1 ring-white/[0.05] ${
+                      isMulti
+                        ? isFirst
+                          ? "rounded-2xl rounded-bl-md"
+                          : isLast
+                            ? "rounded-2xl rounded-tl-md rounded-bl-sm"
+                            : "rounded-2xl rounded-l-md"
+                        : "rounded-2xl rounded-bl-sm"
+                    }`}
+                  >
+                    {/* Hover Copy Actions */}
+                    {segmentText && (
+                      <div className="absolute right-2.5 top-2.5 flex items-center gap-1 opacity-0 transition group-hover/bubble:opacity-100">
+                        <button
+                          type="button"
+                          onClick={() => handleCopyText(segKey, segmentText)}
+                          className="inline-flex items-center gap-1 rounded-lg bg-[#0e1621]/85 px-2 py-1 text-[11px] text-[#8ea1b5] ring-1 ring-white/10 backdrop-blur-sm transition hover:bg-[#22303c] hover:text-white"
+                          title={isMulti ? "复制本段" : "复制回复"}
+                        >
+                          {copiedKey === segKey ? (
+                            <>
+                              <Check className="h-3 w-3 text-emerald-400" />
+                              <span className="text-emerald-300">已复制</span>
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="h-3 w-3" />
+                              <span>{isMulti ? "复制本段" : "复制"}</span>
+                            </>
+                          )}
+                        </button>
+                        {isMulti && isLast && turn.assistantText && (
+                          <button
+                            type="button"
+                            onClick={() => handleCopyText("full", turn.assistantText)}
+                            className="inline-flex items-center gap-1 rounded-lg bg-[#0e1621]/85 px-2 py-1 text-[11px] text-[#8ea1b5] ring-1 ring-white/10 backdrop-blur-sm transition hover:bg-[#22303c] hover:text-white"
+                            title="复制整轮回复全文"
+                          >
+                            {copiedKey === "full" ? (
+                              <>
+                                <Check className="h-3 w-3 text-emerald-400" />
+                                <span className="text-emerald-300">已复制</span>
+                              </>
+                            ) : (
+                              <span>全文</span>
+                            )}
+                          </button>
+                        )}
+                      </div>
+                    )}
 
-            {/* Main Markdown Answer + Persistent Inline Live Status while streaming */}
-            {turn.assistantText && (
-              <div className="pa-markdown">
-                <ReactMarkdown
-                  remarkPlugins={REMARK_PLUGINS}
-                  components={MARKDOWN_COMPONENTS}
-                >
-                  {turn.assistantText}
-                </ReactMarkdown>
-              </div>
-            )}
+                    {/* Segment Markdown Content */}
+                    {segmentText && (
+                      <div className="pa-markdown">
+                        <ReactMarkdown
+                          remarkPlugins={REMARK_PLUGINS}
+                          components={MARKDOWN_COMPONENTS}
+                        >
+                          {segmentText}
+                        </ReactMarkdown>
+                      </div>
+                    )}
 
-            {turn.status === "streaming" && (
-              <div
-                className={`flex items-center gap-2.5 text-sm text-[#9ec4e6] ${
-                  turn.assistantText
-                    ? "mt-3 border-t border-white/[0.06] pt-2.5"
-                    : "py-1"
-                }`}
-              >
-                <TypingDots />
-                <span>{turn.liveStatus || "思考中..."}</span>
-              </div>
-            )}
+                    {/* Streaming indicator, errors, approvals, and telemetry live on the final bubble */}
+                    {isLast && turn.status === "streaming" && (
+                      <div
+                        className={`flex items-center gap-2.5 text-sm text-[#9ec4e6] ${
+                          segmentText
+                            ? "mt-3 border-t border-white/[0.06] pt-2.5"
+                            : "py-1"
+                        }`}
+                      >
+                        <TypingDots />
+                        <span>{turn.liveStatus || "思考中..."}</span>
+                      </div>
+                    )}
 
-            {turn.status !== "streaming" && turn.errorMessage && (
-              <div
-                className={`rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-200 ${
-                  turn.assistantText ? "mt-2.5" : ""
-                }`}
-              >
-                {turn.errorMessage}
-              </div>
-            )}
+                    {isLast && turn.status !== "streaming" && turn.errorMessage && (
+                      <div
+                        className={`rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-200 ${
+                          segmentText ? "mt-2.5" : ""
+                        }`}
+                      >
+                        {turn.errorMessage}
+                      </div>
+                    )}
 
-            {/* Inline Approvals (kept for mail-send / browser-config / security confirmation) */}
-            {turn.approvals.map((apr) => (
-              <ApprovalCard
-                key={apr.approval_id}
-                approval={apr}
-                onDecide={onDecideApproval}
-              />
-            ))}
+                    {isLast &&
+                      turn.approvals.map((apr) => (
+                        <ApprovalCard
+                          key={apr.approval_id}
+                          approval={apr}
+                          onDecide={onDecideApproval}
+                        />
+                      ))}
 
-            {/* Divider + Single-line Run Telemetry Footer */}
-            {(turn.telemetry || turn.status !== "streaming") && (
-              <div className="mt-3 border-t border-white/[0.08] pt-2">
-                <div className="flex flex-wrap items-center justify-between gap-2 text-[12px] text-[#8ea1b5]">
-                  <div className="flex items-center gap-1.5">
-                    {turn.telemetry ? (
-                      <>
-                        <Clock className="h-3.5 w-3.5 shrink-0 text-[#8ea1b5]" />
-                        <span>{formatTelemetryLine(turn.telemetry)}</span>
-                      </>
-                    ) : turn.status === "aborted" ? (
-                      <span className="text-amber-300">已中断</span>
-                    ) : null}
+                    {isLast && (turn.telemetry || turn.status !== "streaming") && (
+                      <div className="mt-3 border-t border-white/[0.08] pt-2">
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-[12px] text-[#8ea1b5]">
+                          <div className="flex items-center gap-1.5">
+                            {turn.telemetry ? (
+                              <>
+                                <Clock className="h-3.5 w-3.5 shrink-0 text-[#8ea1b5]" />
+                                <span>{formatTelemetryLine(turn.telemetry)}</span>
+                              </>
+                            ) : turn.status === "aborted" ? (
+                              <span className="text-amber-300">已中断</span>
+                            ) : null}
+                          </div>
+                          <span className="ml-auto text-[11px] text-[#6c7f92]">
+                            {formatTimeShort(turn.assistantTimestamp)}
+                          </span>
+                        </div>
+                      </div>
+                    )}
                   </div>
-                  <span className="ml-auto text-[11px] text-[#6c7f92]">
-                    {formatTimeShort(turn.assistantTimestamp)}
-                  </span>
+
+                  {/* Inline Artifact / Screenshot Gallery right below the final bubble */}
+                  {isLast && conn && botArtifactIds.length > 0 && (
+                    <ArtifactGallery
+                      conn={conn}
+                      artifactIds={botArtifactIds}
+                      onQuoteImage={onQuoteImage}
+                    />
+                  )}
                 </div>
               </div>
-            )}
-          </div>
-
-          {/* Inline Artifact / Screenshot Gallery right below the bubble (excluding attachments already shown in user bubble) */}
-          {conn && botArtifactIds.length > 0 && (
-            <ArtifactGallery
-              conn={conn}
-              artifactIds={botArtifactIds}
-              onQuoteImage={onQuoteImage}
-            />
-          )}
+            );
+          })}
         </div>
-      </div>
+      )}
     </div>
   );
 });

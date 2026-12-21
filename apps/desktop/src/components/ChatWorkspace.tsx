@@ -916,17 +916,59 @@ export function ChatWorkspace() {
     pinnedRef.current = true;
 
     if (wasBusy) {
-      // Mid-turn steering: immediately render user interjection without aborting the active turn
+      // Mid-turn steering: keep strict chronological order!
+      // If the active streaming turn already emitted assistant text, seal that partial reply above
+      // the new user message so subsequent deltas stream cleanly below the user's new message.
       const steerItem = {
         text: rawText,
         quote: quote || undefined,
         attachments: userAttachments.length > 0 ? userAttachments : undefined,
         timestamp: nowMs,
       };
-      updateBotTurn(targetBotId, "", (t) => ({
-        ...t,
-        steeredMessages: [...(t.steeredMessages || []), steerItem],
-      }));
+      let splitTurnActive = false;
+      setTurnsByBot((prev) => {
+        const list = prev[targetBotId] || [];
+        let streamIdx = -1;
+        for (let i = list.length - 1; i >= 0; i -= 1) {
+          if (list[i].status === "streaming") {
+            streamIdx = i;
+            break;
+          }
+        }
+        if (streamIdx === -1) return prev;
+        const activeTurn = list[streamIdx];
+        if (activeTurn.assistantText.trim()) {
+          splitTurnActive = true;
+          const nextList = list.slice();
+          nextList[streamIdx] = {
+            ...activeTurn,
+            id: `${activeTurn.id}-pre-${nowMs}`,
+            assistantTimestamp: nowMs,
+            status: "completed",
+            liveStatus: "",
+          };
+          nextList.push({
+            id: activeTurn.id,
+            userText: rawText,
+            userQuote: quote || undefined,
+            userAttachments: userAttachments.length > 0 ? userAttachments : undefined,
+            userTimestamp: nowMs,
+            assistantText: "",
+            assistantTimestamp: nowMs,
+            liveStatus: activeTurn.liveStatus || "思考中...",
+            approvals: [],
+            artifactIds: [],
+            status: "streaming",
+          });
+          return { ...prev, [targetBotId]: nextList };
+        }
+        const nextList = list.slice();
+        nextList[streamIdx] = {
+          ...activeTurn,
+          steeredMessages: [...(activeTurn.steeredMessages || []), steerItem],
+        };
+        return { ...prev, [targetBotId]: nextList };
+      });
       requestAnimationFrame(() => scrollToBottom(true));
 
       try {
@@ -939,7 +981,23 @@ export function ChatWorkspace() {
           setBusyByBot((prev) => ({ ...prev, [targetBotId]: true }));
           setLiveStatusByBot((prev) => ({ ...prev, [targetBotId]: "思考中..." }));
           setTurnsByBot((prev) => {
-            const list = (prev[targetBotId] || []).map((t) =>
+            const list = prev[targetBotId] || [];
+            if (splitTurnActive) {
+              const idx = list.findIndex(
+                (t) => t.userTimestamp === nowMs && t.userText === rawText
+              );
+              if (idx !== -1) {
+                const nextList = list.slice();
+                nextList[idx] = {
+                  ...nextList[idx],
+                  id: res.turn_id,
+                  liveStatus: "思考中...",
+                  status: "streaming",
+                };
+                return { ...prev, [targetBotId]: nextList };
+              }
+            }
+            const cleaned = list.map((t) =>
               t.steeredMessages?.includes(steerItem)
                 ? {
                     ...t,
@@ -950,7 +1008,7 @@ export function ChatWorkspace() {
             return {
               ...prev,
               [targetBotId]: [
-                ...list,
+                ...cleaned,
                 {
                   id: res.turn_id,
                   userText: rawText,

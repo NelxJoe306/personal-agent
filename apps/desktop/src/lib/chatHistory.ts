@@ -4,6 +4,178 @@ import type { ChatTurn, StoredMessage, TurnTelemetry, UserAttachmentRef } from "
 const ATTACHMENTS_PREFIX_RE = /^\[附件\]\n((?:- [^\n]+(?:\n|$))+)(?:\n)?([\s\S]*)$/;
 const ATTACHMENT_LINE_RE = /^- (.+?)\s+\((art_[0-9a-f]{16})\)$/;
 const QUOTE_PREFIX_RE = /^\[引用\]\n((?:> [^\n]*(?:\n|$))+)(?:\n)?([\s\S]*)$/;
+const HEADING_LINE_RE = /^#{1,3}\s+\S/;
+const HR_LINE_RE = /^(?:---+|\*\*\*+|___+)\s*$/;
+const FENCE_LINE_RE = /^ {0,3}(`{3,}|~{3,})/;
+
+export const AUTO_SPLIT_MIN_CHARS = 260;
+export const AUTO_SPLIT_TARGET_CHARS = 260;
+export const AUTO_SPLIT_MAX_BUBBLES = 5;
+
+interface MarkdownBlock {
+  text: string;
+  isHeading: boolean;
+  isHr: boolean;
+  isAtomicRich: boolean; // code fence or table
+}
+
+function parseTopLevelMarkdownBlocks(text: string): MarkdownBlock[] {
+  const normalized = text.replace(/\r\n/g, "\n");
+  const lines = normalized.split("\n");
+  const blocks: MarkdownBlock[] = [];
+  let buf: string[] = [];
+  let inFence = false;
+  let fenceChar = "";
+  let fenceLen = 0;
+
+  const flushBuf = (isAtomicRich = false) => {
+    const joined = buf.join("\n").trim();
+    buf = [];
+    if (!joined) return;
+    blocks.push({
+      text: joined,
+      isHeading: !isAtomicRich && HEADING_LINE_RE.test(joined) && !joined.includes("\n"),
+      isHr: !isAtomicRich && HR_LINE_RE.test(joined),
+      isAtomicRich: isAtomicRich || joined.startsWith("|"),
+    });
+  };
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (inFence) {
+      buf.push(line);
+      const closeMatch = line.match(FENCE_LINE_RE);
+      if (
+        closeMatch &&
+        closeMatch[1][0] === fenceChar &&
+        closeMatch[1].length >= fenceLen &&
+        trimmed.slice(closeMatch[1].length).trim() === ""
+      ) {
+        inFence = false;
+        fenceChar = "";
+        fenceLen = 0;
+        flushBuf(true);
+      }
+      continue;
+    }
+
+    const openMatch = line.match(FENCE_LINE_RE);
+    if (openMatch) {
+      flushBuf(false);
+      inFence = true;
+      fenceChar = openMatch[1][0];
+      fenceLen = openMatch[1].length;
+      buf.push(line);
+      continue;
+    }
+
+    if (trimmed === "") {
+      flushBuf(false);
+      continue;
+    }
+
+    if (HR_LINE_RE.test(trimmed)) {
+      flushBuf(false);
+      blocks.push({ text: trimmed, isHeading: false, isHr: true, isAtomicRich: false });
+      continue;
+    }
+
+    if (HEADING_LINE_RE.test(trimmed)) {
+      flushBuf(false);
+      blocks.push({ text: line.trimEnd(), isHeading: true, isHr: false, isAtomicRich: false });
+      continue;
+    }
+
+    buf.push(line);
+  }
+
+  flushBuf(inFence);
+  return blocks;
+}
+
+/**
+ * Split a long assistant Markdown reply into multiple IM bubbles along safe block boundaries.
+ * Never splits inside fenced code blocks, tables, or contiguous lists; short replies stay 1 bubble.
+ */
+export function splitAssistantReplyBubbles(
+  text: string,
+  options?: {
+    minChars?: number;
+    targetChars?: number;
+    maxBubbles?: number;
+    isStreaming?: boolean;
+  }
+): string[] {
+  const trimmed = text.trim();
+  if (!trimmed) return [];
+
+  const minChars = options?.minChars ?? AUTO_SPLIT_MIN_CHARS;
+  const targetChars = options?.targetChars ?? AUTO_SPLIT_TARGET_CHARS;
+  const maxBubbles = Math.max(1, options?.maxBubbles ?? AUTO_SPLIT_MAX_BUBBLES);
+  const isStreaming = Boolean(options?.isStreaming);
+
+  if (trimmed.length <= minChars || maxBubbles <= 1) {
+    return [trimmed];
+  }
+
+  const blocks = parseTopLevelMarkdownBlocks(trimmed);
+  if (blocks.length <= 1) {
+    return [trimmed];
+  }
+
+  const bubbles: string[] = [];
+  let currentParts: string[] = [];
+  let currentLen = 0;
+
+  const commitCurrent = () => {
+    if (currentParts.length === 0) return;
+    bubbles.push(currentParts.join("\n\n"));
+    currentParts = [];
+    currentLen = 0;
+  };
+
+  for (let i = 0; i < blocks.length; i += 1) {
+    const blk = blocks[i];
+    const canOpenMore = bubbles.length < maxBubbles - 1;
+
+    if (blk.isHr) {
+      if (canOpenMore && currentLen >= 60) {
+        commitCurrent();
+      } else if (currentParts.length > 0) {
+        currentParts.push(blk.text);
+        currentLen += blk.text.length + 2;
+      }
+      continue;
+    }
+
+    if (currentParts.length > 0 && canOpenMore) {
+      const headingSplit = blk.isHeading && currentLen >= 80;
+      const sizeSplit =
+        currentLen >= targetChars ||
+        (currentLen >= 130 && currentLen + blk.text.length > targetChars + 140);
+      if (headingSplit || sizeSplit) {
+        commitCurrent();
+      }
+    }
+
+    currentParts.push(blk.text);
+    currentLen += blk.text.length + (currentParts.length > 1 ? 2 : 0);
+  }
+  commitCurrent();
+
+  // Merge an orphan tiny trailing bubble after streaming completes (keeps single-line wrap-ups tidy)
+  if (
+    !isStreaming &&
+    bubbles.length >= 2 &&
+    bubbles[bubbles.length - 1].length < 48 &&
+    !HEADING_LINE_RE.test(bubbles[bubbles.length - 1])
+  ) {
+    const tail = bubbles.pop()!;
+    bubbles[bubbles.length - 1] = `${bubbles[bubbles.length - 1]}\n\n${tail}`;
+  }
+
+  return bubbles.length > 0 ? bubbles : [trimmed];
+}
 
 export function friendlyToolStatus(toolName: string, shortArg = ""): string {
   const n = toolName.toLowerCase();
