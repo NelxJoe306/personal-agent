@@ -539,6 +539,7 @@ ipcMain.handle("pa:get-system-location", async (event) => {
   }
   const psScript = [
     "$ErrorActionPreference = 'Stop'",
+    "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8",
     "Add-Type -AssemblyName System.Device",
     "$w = New-Object System.Device.Location.GeoCoordinateWatcher([System.Device.Location.GeoPositionAccuracy]::Default)",
     "$w.Start($false)",
@@ -548,8 +549,8 @@ ipcMain.handle("pa:get-system-location", async (event) => {
     "$perm = [string]$w.Permission",
     "$st = [string]$w.Status",
     "$w.Stop()",
-    "if ($perm -eq 'Denied') { Write-Output '{\"ok\":false,\"error\":\"Windows 位置权限未开启，请在系统设置 -> 隐私和安全性 -> 位置 中允许桌面应用访问位置。\"}'; exit 0 }",
-    "if ($loc.IsUnknown) { Write-Output ('{\"ok\":false,\"error\":\"未能从系统定位服务获取坐标 (' + $st + ')\"}'); exit 0 }",
+    "if ($perm -eq 'Denied') { Write-Output '{\"ok\":false,\"code\":\"denied\"}'; exit 0 }",
+    "if ($loc.IsUnknown) { Write-Output ('{\"ok\":false,\"code\":\"unknown\",\"status\":\"' + $st + '\"}'); exit 0 }",
     "@{ ok = $true; latitude = [math]::Round($loc.Latitude, 4); longitude = [math]::Round($loc.Longitude, 4) } | ConvertTo-Json -Compress",
   ].join("; ");
 
@@ -570,7 +571,21 @@ ipcMain.handle("pa:get-system-location", async (event) => {
             resolve({ ok: true, latitude: parsed.latitude, longitude: parsed.longitude });
             return;
           }
-          resolve({ ok: false, error: String(parsed?.error || "系统定位未返回坐标。") });
+          if (parsed?.code === "denied") {
+            resolve({
+              ok: false,
+              error: "Windows 位置权限未开启，请在系统设置 -> 隐私和安全性 -> 位置 中开启定位并允许桌面应用访问，或直接手动添加城市。",
+            });
+            return;
+          }
+          if (parsed?.code === "unknown") {
+            resolve({
+              ok: false,
+              error: `未能从系统定位服务获取坐标（${String(parsed.status || "Unknown")}），请确认系统位置服务已开启或手动添加城市。`,
+            });
+            return;
+          }
+          resolve({ ok: false, error: "系统定位未返回坐标，请手动输入城市名。" });
         } catch {
           resolve({ ok: false, error: "系统定位输出解析失败，请手动输入城市名。" });
         }

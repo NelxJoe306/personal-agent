@@ -215,10 +215,14 @@ class WeatherService:
         return self._allow_fake_ip() if callable(self._allow_fake_ip) else self._allow_fake_ip
 
     async def _http_get_json(self, url: str, *, timeout: float = WEATHER_REQUEST_TIMEOUT_SECONDS) -> dict[str, Any]:
+        # Hardcoded official weather/geocoding hosts are not user-controlled URLs; permit Clash/Mihomo
+        # TUN fake-ip (198.18.0.0/15) by default while still blocking loopback/RFC1918/link-local IPs.
+        configured_fake_ip = self._effective_fake_ip()
+        effective_fake_ip = True if configured_fake_ip is None else configured_fake_ip
         validated = await validate_public_url(
             url,
             dns_resolver=self._dns_resolver,
-            allow_fake_ip=self._effective_fake_ip(),
+            allow_fake_ip=effective_fake_ip,
         )
         if self._transport is not None:
             active_transport: httpx.AsyncBaseTransport = self._transport

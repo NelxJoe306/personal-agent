@@ -128,6 +128,19 @@ async def test_weather_service_dual_city_cache_and_manage_weather_tool(tmp_path:
     assert len(snaps2) == 2
     assert counts["calls"] == calls_after_first
 
+    # Clash TUN Fake-IP (198.18.0.0/15) works out of the box for hardcoded weather hosts, while loopback stays blocked
+    async def _fake_ip_dns(_h: str, _p: int) -> list[str]:
+        return ["198.18.0.115"]
+
+    async def _loopback_dns(_h: str, _p: int) -> list[str]:
+        return ["127.0.0.1"]
+
+    fakeip_svc = WeatherService(transport=transport, dns_resolver=_fake_ip_dns)
+    assert (await fakeip_svc.geocode_city("北京")).name == "北京"
+    loopback_svc = WeatherService(transport=transport, dns_resolver=_loopback_dns)
+    with pytest.raises(PermissionError, match="non-public address"):
+        await loopback_svc.geocode_city("北京")
+
     # Built-in manage_weather tool on chief_router (and forbidden on Workers)
     assert "manage_weather" in WORKER_FORBIDDEN_TOOLS
     paths = AgentPaths(home=tmp_path / "pa-home")
