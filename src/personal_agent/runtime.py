@@ -751,6 +751,11 @@ class AgentRuntime(_RuntimeMemoryAndFilesMixin):
             return False
         return self._worker_manager.has_running_workers()
 
+    async def stop_running_workers(self, reason: str = "stopped by user") -> int:
+        if self._worker_manager is None:
+            return 0
+        return await self._worker_manager.stop_all_running(reason=reason)
+
     def undo_last_edit(self) -> UndoEntry:
         return self.undo_stack.undo_last()
 

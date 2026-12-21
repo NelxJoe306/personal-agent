@@ -809,7 +809,27 @@ async def test_async_worker_smart_detach_checkpoint_stop_resume_and_no_outer_tim
         assert fast_res[0]["result"] == "fast inline ok"
         assert updates == []
 
+        # 2a-bis. Explicit wait=True does NOT emit stale checkpoints even if runtime exceeds checkpoint_interval_seconds
+        release_slow.clear()
+        updates_before = len(updates)
+
+        async def _release_soon() -> None:
+            await asyncio.sleep(0.09)  # > checkpoint_interval_seconds (0.05s)
+            release_slow.set()
+
+        rel_task = asyncio.create_task(_release_soon())
+        blocking_res = json.loads(
+            await run_worker.execute(
+                {"tasks": [{"title": "显式等待任务", "prompt": "SLOW_TASK"}], "wait": True},
+                None,
+            )
+        )
+        await rel_task
+        assert blocking_res[0]["status"] == "done"
+        assert len(updates) == updates_before  # 0 stale checkpoints emitted while wait=True!
+
         # 2b. Slow Worker exceeds grace window -> detaches into background WITHOUT cancelling, fires checkpoint & completed
+        release_slow.clear()
         slow_res = json.loads(
             await run_worker.execute({"tasks": [{"title": "慢任务", "prompt": "SLOW_TASK"}]}, None)
         )
@@ -1001,17 +1021,17 @@ async def test_server_midturn_chat_detaches_worker_and_delivers_completion_follo
                 router_replies.append(reply)
                 yield ModelEvent.done(AssistantMessage.text(reply))
                 return
-            if any(isinstance(m, ToolResultMessage) and m.name == "run_worker" for m in msgs):
-                reply = "收到你的插话，任务已转入后台继续跑，先回答你的新问题。"
-                router_replies.append(reply)
-                yield ModelEvent.done(AssistantMessage.text(reply))
-                return
-            yield ModelEvent.done(
-                AssistantMessage(
-                    [ToolCall("rw_1", "run_worker", {"tasks": [{"title": "长调研", "prompt": "查资料"}]})],
-                    stop_reason="tool_use",
+            if "长调研" in last_text:
+                yield ModelEvent.done(
+                    AssistantMessage(
+                        [ToolCall(f"rw_{len(msgs)}", "run_worker", {"tasks": [{"title": "长调研", "prompt": "查资料"}]})],
+                        stop_reason="tool_use",
+                    )
                 )
-            )
+                return
+            reply = "收到你的插话，任务已转入后台继续跑，先回答你的新问题。"
+            router_replies.append(reply)
+            yield ModelEvent.done(AssistantMessage.text(reply))
 
     rt = AgentRuntime(
         cwd=tmp_path,
@@ -1055,9 +1075,31 @@ async def test_server_midturn_chat_detaches_worker_and_delivers_completion_follo
             release_worker.set()
             for _ in range(80):
                 if any("BACKGROUND_REPORT_READY" in x for x in router_replies):
-                    break
+                    bots_now = (await client.get("/api/bots", headers=headers)).json()["bots"]
+                    if not bots_now[0].get("busy"):
+                        break
                 await asyncio.sleep(0.02)
             assert any("BACKGROUND_REPORT_READY" in x for x in router_replies)
+
+            # 4. User clicking Stop (/api/chat/abort) stops running Workers instead of detaching them into background
+            worker_started.clear()
+            release_worker.clear()
+            replies_before_abort = len(router_replies)
+            r3 = await client.post("/api/chat/send", headers=headers, json={"bot_id": bot_id, "message": "再来一个长调研"})
+            assert r3.status_code == 202
+            assert r3.json()["status"] == "started"
+            await asyncio.wait_for(worker_started.wait(), timeout=2.0)
+
+            r_abort = await client.post("/api/chat/abort", headers=headers, json={"bot_id": bot_id})
+            assert r_abort.status_code == 200
+            abort_json = r_abort.json()
+            assert abort_json["aborted"] is True
+            assert abort_json["stopped_workers"] == 1
+            assert not rt.has_running_workers()
+            release_worker.set()
+            await asyncio.sleep(0.08)
+            # No spurious post-abort background completion follow-up turn!
+            assert len(router_replies) == replies_before_abort
     finally:
         release_worker.set()
         await rt.aclose()

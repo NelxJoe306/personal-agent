@@ -644,6 +644,8 @@ class WorkerManager:
                 await asyncio.sleep(interval)
                 if worker.status != "running":
                     break
+                if not worker.detached:
+                    continue
                 worker.checkpoint_count += 1
                 snap = worker.to_status_dict(include_result=False)
                 snap["checkpoint_number"] = worker.checkpoint_count
@@ -1148,7 +1150,10 @@ class WorkerManager:
                 results.append(immediate_err)
                 continue
             assert worker is not None
-            if worker.task is not None and worker.task.done() and not worker.task.cancelled():
+            if worker.status == "stopped" or (worker.task is not None and worker.task.cancelled()):
+                worker.notified_done = True
+                results.append(worker.to_status_dict(include_result=True))
+            elif worker.task is not None and worker.task.done():
                 worker.notified_done = True
                 try:
                     results.append(worker.task.result())
@@ -1241,6 +1246,47 @@ class WorkerManager:
             "worker": w.to_status_dict(include_result=True),
             "resumable": bool(w.messages),
         }
+
+    async def stop_all_running(self, reason: str = "stopped by user") -> int:
+        """Stop every currently running Worker without triggering completion follow-up callbacks."""
+        running = [
+            w for w in list(self._workers.values()) if w.status == "running" and w.task is not None and not w.task.done()
+        ]
+        if not running:
+            self.detach_waiting_calls()
+            return 0
+        tasks: list[asyncio.Task[Any]] = []
+        note = reason.strip()
+        for w in running:
+            w.notified_done = True
+            w.status = "stopped"
+            if w.finished_at is None:
+                w.finished_at = time.monotonic()
+            w.result_text = (
+                f"Stopped ({note}) after {w.elapsed_seconds()}s ({w.step_count} steps)."
+                if note
+                else f"Stopped after {w.elapsed_seconds()}s ({w.step_count} steps)."
+            )
+            if w.watcher_task is not None and not w.watcher_task.done():
+                w.watcher_task.cancel()
+                tasks.append(w.watcher_task)
+            if w.child is not None:
+                abort_fn = getattr(w.child, "abort", None)
+                if callable(abort_fn):
+                    try:
+                        abort_fn()
+                    except Exception:
+                        pass
+            if w.task is not None and not w.task.done():
+                w.task.cancel()
+                tasks.append(w.task)
+        self.detach_waiting_calls()
+        if tasks:
+            try:
+                await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), timeout=2.0)
+            except TimeoutError:
+                pass
+        return len(running)
 
     async def aclose(self) -> None:
         self.detach_waiting_calls()

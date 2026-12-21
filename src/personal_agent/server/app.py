@@ -354,18 +354,25 @@ def create_server_app(
                 denied = broker.deny_for_bot(target_bot_id)
                 slot.pending_steers.clear()
                 slot.pending_system_events.clear()
-                slot.runtime.detach_waiting_workers()
+                stopped_workers = await slot.runtime.stop_running_workers(reason="stopped by user")
                 slot.runtime.abort()
-                return JSONResponse({"aborted": True, "bot_id": target_bot_id, "denied_approvals": denied})
+                return JSONResponse(
+                    {
+                        "aborted": True,
+                        "bot_id": target_bot_id,
+                        "denied_approvals": denied,
+                        "stopped_workers": stopped_workers,
+                    }
+                )
             existing_bot = await asyncio.to_thread(bot_store.get_bot, target_bot_id)
             if existing_bot is None:
                 return _json_error(404, f"Bot not found: {target_bot_id}", code="not_found")
             denied = broker.deny_for_bot(target_bot_id)
             return JSONResponse({"aborted": False, "bot_id": target_bot_id, "denied_approvals": denied})
         denied = broker.deny_all()
-        runtime.detach_waiting_workers()
+        stopped_workers = await runtime.stop_running_workers(reason="stopped by user")
         runtime.abort()
-        return JSONResponse({"aborted": True, "denied_approvals": denied})
+        return JSONResponse({"aborted": True, "denied_approvals": denied, "stopped_workers": stopped_workers})
 
     def _launch_bot_turn(
         bot: Any,
@@ -383,7 +390,8 @@ def create_server_app(
 
         async def _run_bot_turn() -> None:
             rt = slot.runtime
-            aborted_or_failed = False
+            turn_aborted = False
+            turn_failed = False
 
             def _pub(ev_name: str, payload: dict[str, Any]) -> None:
                 event_hub.publish(ev_name, {"bot_id": bot.id, "turn_id": turn_id, **payload})
@@ -426,10 +434,10 @@ def create_server_app(
                 )
                 result = await rt.prompt(message)
                 if str(getattr(result, "status", "")) == "aborted":
-                    aborted_or_failed = True
+                    turn_aborted = True
                 await tracker.finish_and_emit(rt, result)
             except Exception as exc:
-                aborted_or_failed = True
+                turn_failed = True
                 _pub("bot_error", {"message": str(exc)})
             finally:
                 if rt is runtime:
@@ -455,7 +463,9 @@ def create_server_app(
                         slot.needs_tools_sync = False
                     except Exception:
                         logger.warning("Deferred Bot slot tools sync failed for %s", bot.id, exc_info=True)
-                if slot.pending_system_events and not aborted_or_failed:
+                # Drain queued background Worker updates unless user explicitly aborted
+                # or a system follow-up turn itself failed (prevents infinite error loops).
+                if slot.pending_system_events and not turn_aborted and not (turn_failed and is_system_followup):
                     _schedule_system_followup_drain(slot)
 
         slot.task = asyncio.create_task(_run_bot_turn(), name=f"server:bot-turn:{bot.id}")

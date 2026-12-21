@@ -103,7 +103,9 @@ export function ChatWorkspace() {
   const [bgTasks, setBgTasks] = useState<BackgroundTaskSummary[]>([]);
   const [bgTasksLoading, setBgTasksLoading] = useState(false);
   const [bgTasksBadgeCount, setBgTasksBadgeCount] = useState(0);
-  const [detachedWorkers, setDetachedWorkers] = useState<WorkerActivityItem[]>([]);
+  const [detachedWorkersByBot, setDetachedWorkersByBot] = useState<
+    Record<string, WorkerActivityItem[]>
+  >({});
 
   // Sidebar & Modals
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
@@ -162,21 +164,26 @@ export function ChatWorkspace() {
     () => (activeBotId ? pendingAttachmentsByBot[activeBotId] || [] : []),
     [activeBotId, pendingAttachmentsByBot]
   );
-  // Aggregate live/recent Workers across turns & detached background Workers for the Tasks & Workers panel
+  // Aggregate live/recent Workers scoped to the active Bot (or all Bots when viewing Tasks without an active chat)
   const sessionWorkers = useMemo(() => {
     const map = new Map<string, WorkerActivityItem>();
-    for (const botTurns of Object.values(turnsByBot)) {
-      for (const turn of botTurns) {
+    const targetBotIds = activeBotId
+      ? [activeBotId]
+      : Array.from(
+          new Set([...Object.keys(turnsByBot), ...Object.keys(detachedWorkersByBot)])
+        );
+    for (const bid of targetBotIds) {
+      for (const turn of turnsByBot[bid] || []) {
         for (const w of turn.workers || []) {
           map.set(w.key, w);
         }
       }
-    }
-    for (const w of detachedWorkers) {
-      map.set(w.key, w);
+      for (const w of detachedWorkersByBot[bid] || []) {
+        map.set(w.key, w);
+      }
     }
     return Array.from(map.values());
-  }, [turnsByBot, detachedWorkers]);
+  }, [activeBotId, turnsByBot, detachedWorkersByBot]);
   // Drafts are kept purely client-side until send, so attachedFiles strictly reflects already-sent session files
   const sessionFiles = attachedFiles;
 
@@ -581,7 +588,10 @@ export function ChatWorkspace() {
           });
         } else if (frame.event === "bot_subagent_event") {
           const workerStatus = formatWorkerLiveStatus(d);
-          setDetachedWorkers((prev) => applyWorkerEvent(prev, d));
+          setDetachedWorkersByBot((prev) => ({
+            ...prev,
+            [botId]: applyWorkerEvent(prev[botId], d),
+          }));
           if (turnId) {
             setLiveStatusByBot((prev) => ({ ...prev, [botId]: workerStatus }));
             updateBotTurn(botId, turnId, (t) => ({
@@ -1268,6 +1278,7 @@ export function ChatWorkspace() {
     const bRes = await listBots(conn);
     setBots(bRes.bots);
     setTurnsByBot((prev) => ({ ...prev, [botId]: [] }));
+    setDetachedWorkersByBot((prev) => ({ ...prev, [botId]: [] }));
     setPendingAttachmentsByBot((prev) => {
       for (const att of prev[botId] || []) {
         if (att.previewUrl) {
@@ -1296,6 +1307,11 @@ export function ChatWorkspace() {
     const bRes = await listBots(conn);
     setBots(bRes.bots);
     setTurnsByBot((prev) => {
+      const next = { ...prev };
+      delete next[botId];
+      return next;
+    });
+    setDetachedWorkersByBot((prev) => {
       const next = { ...prev };
       delete next[botId];
       return next;
