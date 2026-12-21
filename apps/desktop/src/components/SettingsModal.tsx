@@ -39,6 +39,7 @@ interface SettingsModalProps {
   busy: boolean;
   onClose: () => void;
   onModeChange: (mode: "default" | "strict" | "plan" | "turbo") => Promise<void>;
+  onAllowFakeIpChange: (enabled: boolean) => Promise<void>;
   onSelectModel: (profile: string, model?: string, thinking?: string) => Promise<void>;
   onRefreshModels: () => Promise<void>;
   onUpdateUserProfile: (updates: Partial<UserProfile>) => Promise<void>;
@@ -55,6 +56,7 @@ export function SettingsModal({
   busy,
   onClose,
   onModeChange,
+  onAllowFakeIpChange,
   onSelectModel,
   onRefreshModels,
   onUpdateUserProfile,
@@ -372,6 +374,35 @@ export function SettingsModal({
                     </button>
                   ))}
                 </div>
+              </div>
+
+              {/* Proxy Fake-IP Compatibility */}
+              <div className="flex items-center justify-between gap-3 rounded-xl border border-[#22303c] bg-[#0e1621]/80 px-3.5 py-2.5">
+                <div className="min-w-0">
+                  <div className="font-semibold text-white">允许代理 Fake-IP (198.18.0.0/15)</div>
+                  <div className="mt-0.5 text-[11px] text-[#8ea1b5]">
+                    使用 Clash / Mihomo TUN 假 IP 模式时开启，使 web_fetch 与订阅源抓取不再被 SSRF 拦截（仍严禁访问 127.0.0.1 及内网）。
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  disabled={switching}
+                  onClick={() => {
+                    const nextVal = !Boolean(status?.allow_fake_ip);
+                    void runSwitch(
+                      () => onAllowFakeIpChange(nextVal),
+                      nextVal ? "已开启代理 Fake-IP 放行" : "已关闭代理 Fake-IP 放行",
+                      "更新网络设置失败"
+                    );
+                  }}
+                  className={`shrink-0 rounded-lg px-3 py-1.5 text-[11px] font-semibold transition ${
+                    status?.allow_fake_ip
+                      ? "bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-500/40 hover:bg-emerald-500/30"
+                      : "bg-[#17212b] text-slate-300 ring-1 ring-[#22303c] hover:bg-[#22303c]"
+                  }`}
+                >
+                  {status?.allow_fake_ip ? "已开启" : "已关闭"}
+                </button>
               </div>
 
               {/* Profiles List */}

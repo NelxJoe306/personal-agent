@@ -232,7 +232,7 @@ class WakeupCoordinator:
         notifiers: Sequence[Notifier] = (),
         transport: httpx.AsyncBaseTransport | None = None,
         dns_resolver: DnsResolver | None = None,
-        allow_fake_ip: bool | None = None,
+        allow_fake_ip: bool | Callable[[], bool | None] | None = None,
     ) -> None:
         self.daemon_store = daemon_store
         self.mail_store = mail_store
@@ -382,13 +382,14 @@ class WakeupCoordinator:
                     sync_errors[f"mail:{acc_id}"] = f"{type(exc).__name__}: {exc}"
 
             # 2. Sync enabled Tier-1 RSS/Atom/GitHub feeds
+            effective_fake_ip = self._allow_fake_ip() if callable(self._allow_fake_ip) else self._allow_fake_ip
             feed_summary = await sync_all_feeds(
                 cfg,
                 self.feeds_store,
                 now=now_utc,
                 transport=self._transport,
                 dns_resolver=self._dns_resolver,
-                allow_fake_ip=self._allow_fake_ip,
+                allow_fake_ip=effective_fake_ip,
             )
             for src_id, err in feed_summary.errors.items():
                 sync_errors[f"feed:{src_id}"] = err

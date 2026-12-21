@@ -14,6 +14,8 @@ export function friendlyToolStatus(toolName: string, shortArg = ""): string {
     return "正在查看网页...";
   }
   if (n === "run_worker" || n === "run_subagents" || n === "dispatch_coding_task") return "正在协同处理...";
+  if (n === "check_worker") return "正在查看后台进度...";
+  if (n === "stop_worker") return "正在终止后台任务...";
   if (n === "search_ledger" || n === "fetch_messages") return "正在回忆记忆...";
   if (n === "read" || n === "read_attached_file") return "正在查阅内容...";
   return "正在处理...";
@@ -158,7 +160,25 @@ export function storedMessagesToTurns(
 
   for (const m of messages) {
     if (m.role === "user") {
-      const parsed = parseUserMessagePayload(m.text || "");
+      const rawText = m.text || "";
+      const isSystemWorkerUpdate = rawText.trimStart().startsWith("[System: Background Worker Update]");
+      if (isSystemWorkerUpdate) {
+        finalizeCurrent();
+        seq += 1;
+        current = {
+          id: m.id || `bg-${seq}`,
+          userText: "",
+          userTimestamp: m.timestamp || Date.now(),
+          assistantText: "",
+          assistantTimestamp: m.timestamp || Date.now(),
+          isPush: true,
+          approvals: [],
+          artifactIds: [],
+          status: "completed",
+        };
+        continue;
+      }
+      const parsed = parseUserMessagePayload(rawText);
       // Consecutive UserMessage within a short window before any assistant/tool output represents a persisted mid-turn steer
       const msgTs = m.timestamp || 0;
       const withinSteerWindow =

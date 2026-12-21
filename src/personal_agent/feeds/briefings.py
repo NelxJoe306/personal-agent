@@ -168,6 +168,7 @@ class BriefingScheduler:
             blobs=self.runtime.blobs,
             transport=self.runtime._web_transport,
             dns_resolver=self.runtime._web_dns_resolver,
+            allow_fake_ip=lambda: True if getattr(self.runtime.config, "allow_fake_ip", False) else None,
         )
         allow_browser = bool(self.runtime.allow_shell and self.runtime.sandbox_mode != "docker")
         browser_tools = (

@@ -34,6 +34,7 @@ def create_feeds_tools(
     permission_gate: PermissionGate | None = None,
     transport: httpx.AsyncBaseTransport | None = None,
     dns_resolver: DnsResolver | None = None,
+    allow_fake_ip: bool | Callable[[], bool | None] | None = None,
     trigger_briefing_fn: Callable[[BriefingJobConfig], dict[str, Any]] | None = None,
     on_briefing_deleted: Callable[[str], None] | None = None,
 ) -> list[Any]:
@@ -276,11 +277,13 @@ def create_feeds_tools(
             if permission_gate is not None:
                 await permission_gate.authorize("manage_feeds", "web-fetch", {"action": "sync"})
             cfg = await asyncio.to_thread(load_feeds_config, feeds_config_path)
+            effective_fake_ip = allow_fake_ip() if callable(allow_fake_ip) else allow_fake_ip
             summary = await sync_all_feeds(
                 cfg,
                 feeds_store,
                 transport=transport,
                 dns_resolver=dns_resolver,
+                allow_fake_ip=effective_fake_ip,
             )
             return json.dumps(
                 {

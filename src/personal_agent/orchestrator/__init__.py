@@ -38,10 +38,15 @@ from .tools import create_orchestrator_tools
 from .verifier import ArtifactDeliverer, ArtifactVerifier, IndependentVerifier, PatchDeliverer
 from .worker import OrchestratorWorker, RunOutcome
 from .worker_tool import (
+    DEFAULT_WORKER_CHECKPOINT_SECONDS,
+    DEFAULT_WORKER_GRACE_WAIT_SECONDS,
     WORKER_COMPACTION_THRESHOLD_TOKENS,
     WORKER_FORBIDDEN_TOOLS,
     WorkerCompactionState,
+    WorkerManager,
+    WorkerUpdateCallback,
     create_general_worker_tool,
+    create_worker_tools,
 )
 from .worktree import WorktreeHandle, WorktreeManager
 
@@ -54,6 +59,8 @@ __all__ = [
     "CodingExecutor",
     "DEFAULT_EXEC_TIMEOUT_SECONDS",
     "DEFAULT_LEASE_SECONDS",
+    "DEFAULT_WORKER_CHECKPOINT_SECONDS",
+    "DEFAULT_WORKER_GRACE_WAIT_SECONDS",
     "DeliveryReceipt",
     "EventRecord",
     "ExecutionEvidence",
@@ -82,6 +89,8 @@ __all__ = [
     "WORKER_COMPACTION_THRESHOLD_TOKENS",
     "WORKER_FORBIDDEN_TOOLS",
     "WorkerCompactionState",
+    "WorkerManager",
+    "WorkerUpdateCallback",
     "WorktreeError",
     "WorktreeHandle",
     "WorktreeManager",
@@ -91,4 +100,5 @@ __all__ = [
     "create_general_worker_tool",
     "create_lightweight_subagent_tool",
     "create_orchestrator_tools",
+    "create_worker_tools",
 ]

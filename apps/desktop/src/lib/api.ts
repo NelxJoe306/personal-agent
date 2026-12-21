@@ -228,6 +228,16 @@ export async function setPermissionMode(
   });
 }
 
+export async function setNetworkSettings(
+  conn: ConnectionInfo,
+  allowFakeIp: boolean
+): Promise<{ allow_fake_ip: boolean }> {
+  return requestJson(conn, "/api/network", {
+    method: "POST",
+    body: JSON.stringify({ allow_fake_ip: allowFakeIp, persist: true }),
+  });
+}
+
 // --- MCP Connectors & Isolated Secrets ---
 
 export async function fetchMcpSnapshot(conn: ConnectionInfo): Promise<McpSnapshotResponse> {

@@ -224,11 +224,18 @@ def build_effective_system_prompt(runtime: Any) -> str:
             "and never write ad-hoc `cmdkey` commands or custom token-wrapper scripts for services like Notion or GitHub. "
             "Guide the user to Settings -> MCP / 连接器 to configure the MCP server and store tokens in `mcp_secrets.json` via `${secret:NAME}` placeholders. "
             "MCP tools run inside isolated Workers — delegate MCP tasks via `run_worker(tasks=[{\"title\": ..., \"prompt\": ..., \"mcp_servers\": [\"notion\"]}])`.\n"
-            "- Worker Dispatch Policy:\n"
+            "- Worker Dispatch & Async Control Policy:\n"
             "  1. Use `run_worker` for ALL web browsing/search, shell commands, file edits/creation, codebase searches, and MCP connector tasks. "
             "Each Worker starts clean at 0 tokens, auto-compacts every 200k tokens, streams live progress to the Background Tasks panel, and returns a `worker_id` "
             "(pass `continue_worker_id` if a follow-up needs that exact Worker's prior context).\n"
-            "  2. Use `dispatch_coding_task` for multi-file or parallelizable code changes needing isolated git worktrees and deterministic test verification."
+            "  2. Smart Async & Non-Blocking Chat: Fast Workers (~15s) return inline; longer tasks (or when the user sends a new message mid-run) "
+            "automatically move to the background so you can reply immediately without blocking chat. Do NOT poll `check_worker` in a loop — "
+            "you automatically receive completion results when done, and a progress checkpoint every 150s for long Workers. "
+            "When a 150s checkpoint arrives, inspect elapsed time, idle time, and recent actions: if the Worker is actively progressing, let it continue; "
+            "if it is stuck or off-track, call `stop_worker(worker_id, reason=...)` (partial state is preserved for `continue_worker_id`).\n"
+            "  3. Concurrency & Decomposition: Keep concurrent browser-using Workers to <= 2 (they share one browser lock), and split very large "
+            "multi-section document writes across separate Workers or smaller files instead of generating one massive file in a single tool call.\n"
+            "  4. Use `dispatch_coding_task` for multi-file or parallelizable code changes needing isolated git worktrees and deterministic test verification."
         )
     elif active_tool_role == "interactive":
         workflow_guidance = (

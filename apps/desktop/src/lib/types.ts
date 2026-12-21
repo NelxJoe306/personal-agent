@@ -24,6 +24,7 @@ export interface ServerStatus {
   resolved_model: string;
   thinking_level: string;
   permission_mode: "default" | "strict" | "plan" | "turbo";
+  allow_fake_ip?: boolean;
   sandbox_mode: string;
   is_ready: boolean;
   session: {
