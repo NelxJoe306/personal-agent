@@ -13,6 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 FeedKind = Literal["rss", "github_releases", "json_feed"]
 BriefingScheduleKind = Literal["daily", "weekly"]
+BriefingDeliveryMode = Literal["proactive_chat", "direct"]
 
 _SOURCE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 _TIME_OF_DAY_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
@@ -169,6 +170,7 @@ class BriefingJobConfig(BaseModel):
     weekday: int = Field(default=0, ge=0, le=6)  # 0=Monday .. 6=Sunday
     enabled: bool = True
     catch_up_on_wakeup: bool = True
+    delivery_mode: BriefingDeliveryMode = "proactive_chat"
     content: str = Field(..., min_length=1, max_length=12_000)
 
     @field_validator("id", mode="before")
@@ -205,6 +207,14 @@ class BriefingJobConfig(BaseModel):
         if val < 0 or val > 6:
             raise ValueError("weekday must be between 0 (Monday) and 6 (Sunday).")
         return val
+
+    @field_validator("delivery_mode", mode="before")
+    @classmethod
+    def _validate_delivery_mode(cls, value: Any) -> str:
+        raw = str(value or "proactive_chat").strip().lower()
+        if raw not in {"proactive_chat", "direct"}:
+            raise ValueError("delivery_mode must be 'proactive_chat' or 'direct'.")
+        return raw
 
     @field_validator("content", mode="before")
     @classmethod

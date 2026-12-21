@@ -4,7 +4,7 @@ import asyncio
 import json
 import logging
 import secrets
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -112,6 +112,7 @@ class BriefingScheduler:
         feeds_config_path: Path,
         get_target_session_id: Callable[[], str],
         notifiers: Sequence[Notifier] = (),
+        on_proactive_message: Callable[[str, str, str, NotificationRecord], Awaitable[bool]] | None = None,
         on_subagent_event: SubagentEventCallback | None = None,
         next_subagent_index: Callable[[], int] | None = None,
     ) -> None:
@@ -120,6 +121,7 @@ class BriefingScheduler:
         self.feeds_config_path = feeds_config_path
         self._get_target_session_id = get_target_session_id
         self.notifiers: list[Notifier] = list(notifiers)
+        self._on_proactive_message = on_proactive_message
         self._on_subagent_event = on_subagent_event
         self._next_subagent_index = next_subagent_index or (lambda: 1)
         self._running_tasks: dict[str, asyncio.Task[dict[str, Any]]] = {}
@@ -340,7 +342,18 @@ class BriefingScheduler:
                 now=now_utc,
             )
             if created:
+                proactive_handled = False
+                if job.delivery_mode == "proactive_chat" and self._on_proactive_message is not None:
+                    try:
+                        proactive_handled = bool(
+                            await self._on_proactive_message(notif_title, final_text, "briefing", notif)
+                        )
+                    except Exception:
+                        logger.warning("Proactive briefing handoff failed; falling back to direct notifier", exc_info=True)
+                        proactive_handled = False
                 for notifier in self.notifiers:
+                    if proactive_handled and getattr(notifier, "name", "") == "desktop_sse":
+                        continue
                     try:
                         await notifier.send(notif)
                     except Exception:

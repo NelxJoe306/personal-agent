@@ -14,6 +14,7 @@ from starlette.routing import Route
 from ..bots import BotStore
 from ..documents import IMAGE_SUFFIX_BY_MIME, MAX_IMAGE_BYTES, detect_image_mime
 from ..runtime import AgentRuntime
+from ..weather import MAX_WEATHER_CITIES, WeatherCityConfig
 from .approvals import ApprovalBroker
 from .bot_pool import BotPool
 from .serializers import (
@@ -237,6 +238,17 @@ def build_bot_and_home_routes(
         recent_emails_raw = await asyncio.to_thread(runtime.mail_store.search_messages, "", limit=5)
         notifs = await asyncio.to_thread(runtime.daemon_store.list_notifications, limit=10)
         counts = await asyncio.to_thread(runtime.daemon_store.summary_counts)
+        weather_cities = list(getattr(runtime.config, "weather_cities", []))
+        weather_snaps: list[dict[str, Any]] = []
+        if weather_cities:
+            try:
+                snaps = await asyncio.wait_for(
+                    runtime.weather_service.fetch_cities(weather_cities, timeout=4.0),
+                    timeout=4.5,
+                )
+                weather_snaps = [s.to_dict() for s in snaps]
+            except Exception:
+                weather_snaps = []
         return JSONResponse(
             {
                 "workspace": str(runtime.cwd),
@@ -247,6 +259,110 @@ def build_bot_and_home_routes(
                 "unread_notifications": int(counts.get("unread_notifications", 0)),
                 "pending_approvals": len(broker.list_pending()),
                 "browser": runtime.probe_browser_status().to_dict(),
+                "weather_cities": [c.to_dict() for c in weather_cities],
+                "weather": weather_snaps,
+            }
+        )
+
+    async def api_get_weather(request: Request) -> JSONResponse:
+        if err := require_auth(request):
+            return err
+        force_refresh = request.query_params.get("refresh", "").lower() in {"1", "true", "yes"}
+        cities = list(getattr(runtime.config, "weather_cities", []))
+        snaps = await runtime.weather_service.fetch_cities(cities, force_refresh=force_refresh)
+        return JSONResponse(
+            {
+                "max_cities": MAX_WEATHER_CITIES,
+                "cities": [c.to_dict() for c in cities],
+                "snapshots": [s.to_dict() for s in snaps],
+            }
+        )
+
+    async def api_update_weather_cities(request: Request) -> JSONResponse:
+        if err := require_auth(request):
+            return err
+        try:
+            body = await _read_json_object(request)
+        except ValueError as exc:
+            return _json_error(400, str(exc), code="bad_request")
+        action = str(body.get("action", "add")).strip().lower()
+        current = list(getattr(runtime.config, "weather_cities", []))
+
+        try:
+            if action == "add":
+                city_name = str(body.get("city", "")).strip()
+                if not city_name:
+                    return _json_error(400, "city cannot be empty.", code="bad_request")
+                resolved = await runtime.weather_service.geocode_city(city_name)
+                deduped = [c for c in current if c.name.lower() != resolved.name.lower()]
+                if len(deduped) < MAX_WEATHER_CITIES:
+                    next_cities = [*deduped, resolved]
+                else:
+                    next_cities = [deduped[0], resolved]
+            elif action == "set_location":
+                raw_lat = body.get("latitude")
+                raw_lon = body.get("longitude")
+                if isinstance(raw_lat, bool) or isinstance(raw_lon, bool) or raw_lat is None or raw_lon is None:
+                    return _json_error(400, "latitude and longitude are required numbers.", code="bad_request")
+                lat = float(raw_lat)
+                lon = float(raw_lon)
+                given_name = str(body.get("name", "")).strip()
+                loc_name = given_name or await runtime.weather_service.reverse_geocode(lat, lon)
+                loc_cfg = WeatherCityConfig(
+                    name=loc_name,
+                    latitude=lat,
+                    longitude=lon,
+                    timezone="auto",
+                    is_current_location=True,
+                )
+                others = [
+                    c for c in current if not c.is_current_location and c.name.lower() != loc_cfg.name.lower()
+                ]
+                next_cities = [loc_cfg, *others][:MAX_WEATHER_CITIES]
+            elif action == "remove":
+                if "index" in body and body["index"] is not None:
+                    raw_idx = body["index"]
+                    if isinstance(raw_idx, bool):
+                        return _json_error(400, "index must be an integer.", code="bad_request")
+                    idx = int(raw_idx)
+                    if idx < 0 or idx >= len(current):
+                        return _json_error(404, f"City index out of range: {idx}", code="not_found")
+                    next_cities = [c for i, c in enumerate(current) if i != idx]
+                else:
+                    target_name = str(body.get("name", "")).strip().lower()
+                    if not target_name:
+                        return _json_error(400, "index or name is required.", code="bad_request")
+                    next_cities = [c for c in current if c.name.lower() != target_name]
+            elif action == "replace":
+                raw_cities = body.get("cities")
+                if not isinstance(raw_cities, list):
+                    return _json_error(400, "cities must be a list.", code="bad_request")
+                parsed: list[WeatherCityConfig] = []
+                for item in raw_cities[:MAX_WEATHER_CITIES]:
+                    if isinstance(item, str) and item.strip():
+                        parsed.append(await runtime.weather_service.geocode_city(item.strip()))
+                    else:
+                        cfg_item = WeatherCityConfig.from_dict(item)
+                        if cfg_item is not None:
+                            parsed.append(cfg_item)
+                next_cities = parsed
+            else:
+                return _json_error(400, f"Unsupported action: {action}", code="bad_request")
+        except LookupError as exc:
+            return _json_error(404, str(exc), code="not_found")
+        except (ValueError, TypeError) as exc:
+            return _json_error(400, str(exc), code="bad_request")
+        except Exception as exc:
+            return _json_error(502, f"天气或城市定位查询失败：{exc}", code="weather_error")
+
+        persisted = runtime.set_weather_cities(next_cities, persist=True)
+        await bot_pool.sync_all_idle()
+        snaps = await runtime.weather_service.fetch_cities(persisted, force_refresh=True)
+        return JSONResponse(
+            {
+                "max_cities": MAX_WEATHER_CITIES,
+                "cities": [c.to_dict() for c in persisted],
+                "snapshots": [s.to_dict() for s in snaps],
             }
         )
 
@@ -275,6 +391,8 @@ def build_bot_and_home_routes(
 
     return [
         Route("/api/home", api_home_dashboard, methods=["GET"]),
+        Route("/api/weather", api_get_weather, methods=["GET"]),
+        Route("/api/weather/cities", api_update_weather_cities, methods=["POST"]),
         Route("/api/mail/sync", api_mail_sync_now, methods=["POST"]),
         Route("/api/bots", api_list_bots, methods=["GET"]),
         Route("/api/bots", api_create_bot, methods=["POST"]),

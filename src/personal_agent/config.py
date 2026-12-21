@@ -29,6 +29,7 @@ from .paths import AgentPaths
 from .permissions import PERMISSION_MODES
 from .provider_router import FailoverProvider, ProviderTarget
 from .runtime_ext import RuntimeTimeouts
+from .weather import MAX_WEATHER_CITIES, WeatherCityConfig
 
 logger = logging.getLogger(__name__)
 
@@ -151,6 +152,7 @@ class AppConfig:
     browser: BrowserConfig | None = None
     permission_mode: str = ""
     allow_fake_ip: bool = False
+    weather_cities: list[WeatherCityConfig] = field(default_factory=list)
     schema_version: int = CONFIG_SCHEMA_VERSION
     recovery_notice: str = ""
 
@@ -355,6 +357,19 @@ def _parse_permission_mode(raw: Any) -> str:
     return clean if clean in PERMISSION_MODES else ""
 
 
+def _parse_weather_cities(raw: Any) -> list[WeatherCityConfig]:
+    if not isinstance(raw, list):
+        return []
+    parsed: list[WeatherCityConfig] = []
+    for item in raw:
+        city = WeatherCityConfig.from_dict(item)
+        if city is not None:
+            parsed.append(city)
+        if len(parsed) >= MAX_WEATHER_CITIES:
+            break
+    return parsed
+
+
 def _load_config_file(path: Path, paths: AgentPaths, *, legacy_credentials: bool = True) -> AppConfig:
     raw = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(raw, dict):
@@ -372,6 +387,7 @@ def _load_config_file(path: Path, paths: AgentPaths, *, legacy_credentials: bool
     browser_cfg = _parse_browser_config(raw.get("browser"))
     perm_mode = _parse_permission_mode(raw.get("permission_mode"))
     allow_fake_ip = bool(raw.get("allow_fake_ip", False))
+    weather_cities = _parse_weather_cities(raw.get("weather_cities"))
 
     # v2 multi-profile schema
     profiles_raw = raw.get("profiles")
@@ -391,6 +407,7 @@ def _load_config_file(path: Path, paths: AgentPaths, *, legacy_credentials: bool
             browser=browser_cfg,
             permission_mode=perm_mode,
             allow_fake_ip=allow_fake_ip,
+            weather_cities=weather_cities,
             schema_version=max(version, CONFIG_SCHEMA_VERSION),
         )
 
@@ -406,6 +423,7 @@ def _load_config_file(path: Path, paths: AgentPaths, *, legacy_credentials: bool
             browser=browser_cfg,
             permission_mode=perm_mode,
             allow_fake_ip=allow_fake_ip,
+            weather_cities=weather_cities,
             schema_version=CONFIG_SCHEMA_VERSION,
         )
 
@@ -415,6 +433,7 @@ def _load_config_file(path: Path, paths: AgentPaths, *, legacy_credentials: bool
         browser=browser_cfg,
         permission_mode=perm_mode,
         allow_fake_ip=allow_fake_ip,
+        weather_cities=weather_cities,
         schema_version=CONFIG_SCHEMA_VERSION,
     )
 
@@ -497,6 +516,8 @@ def _snapshot_config(config: AppConfig, paths: AgentPaths) -> dict[str, Any]:
         payload["permission_mode"] = clean_mode
     if config.allow_fake_ip:
         payload["allow_fake_ip"] = True
+    if config.weather_cities:
+        payload["weather_cities"] = [c.to_dict() for c in config.weather_cities[:MAX_WEATHER_CITIES]]
     return payload
 
 

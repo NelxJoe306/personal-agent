@@ -23,6 +23,7 @@ from .orchestrator import (
 )
 from .runtime_prompt import PlanItem, _normalize_plan_status
 from .tools import _resolve_in_workspace, create_coding_tools
+from .weather import create_weather_tools
 from .web_tools import create_web_tools
 
 ToolRole = Literal["interactive", "chief_router", "coding_worker", "verifier", "router"]
@@ -56,6 +57,7 @@ BUILTIN_TOOL_NAMES: frozenset[str] = frozenset(
         "manage_browser",
         "browser_run",
         "manage_feeds",
+        "manage_weather",
         "share_image",
     }
 )
@@ -400,9 +402,15 @@ def assemble_builtin_tools(runtime: Any, *, role: ToolRole | None = None) -> lis
             else runtime.daemon_store.set_state(f"briefing_run:{jid}", "")
         ),
     )
+    weather_tools = create_weather_tools(
+        weather_service=runtime.weather_service,
+        get_cities=lambda: list(getattr(runtime.config, "weather_cities", [])),
+        save_cities=runtime.set_weather_cities,
+        permission_gate=runtime.permissions,
+    )
     if active_role == "chief_router":
         # Piro-bot Router role: user conversation, memory, email, quick file reads, browser status/connect,
-        # feeds management, screenshots, and Worker dispatch. Heavy/multi-step tools (bash/write/edit/glob/
+        # feeds & weather management, screenshots, and Worker dispatch. Heavy/multi-step tools (bash/write/edit/glob/
         # grep/web_fetch/browser_run) and ALL MCP tools live on isolated Workers so raw outputs never bloat the main chat.
         router_read = [t for t in coding if t.name == "read"]
         return [
@@ -411,6 +419,7 @@ def assemble_builtin_tools(runtime: Any, *, role: ToolRole | None = None) -> lis
             *mail_tools,
             *browser_tools,
             *feeds_tools,
+            *weather_tools,
             *worker_tools,
             *orchestrator_tools,
             *create_daemon_tools(runtime),
@@ -425,6 +434,7 @@ def assemble_builtin_tools(runtime: Any, *, role: ToolRole | None = None) -> lis
         *mail_tools,
         *browser_tools,
         *feeds_tools,
+        *weather_tools,
         *worker_tools,
         lightweight_subagent_tool,
         *orchestrator_tools,

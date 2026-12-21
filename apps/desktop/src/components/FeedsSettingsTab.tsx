@@ -28,6 +28,7 @@ import {
   upsertFeedSource,
 } from "@/lib/api";
 import type {
+  BriefingDeliveryMode,
   BriefingJobSummary,
   BriefingScheduleKind,
   ConnectionInfo,
@@ -68,6 +69,7 @@ export function FeedsSettingsTab({ conn, onError, onInfo }: FeedsSettingsTabProp
   const [bWeekday, setBWeekday] = useState(0);
   const [bEnabled, setBEnabled] = useState(true);
   const [bCatchUp, setBCatchUp] = useState(true);
+  const [bDeliveryMode, setBDeliveryMode] = useState<BriefingDeliveryMode>("proactive_chat");
   const [bContent, setBContent] = useState("");
 
   // Collapsible legacy RSS section
@@ -116,6 +118,7 @@ export function FeedsSettingsTab({ conn, onError, onInfo }: FeedsSettingsTabProp
     setBWeekday(0);
     setBEnabled(true);
     setBCatchUp(true);
+    setBDeliveryMode("proactive_chat");
     setBContent("");
     setShowBriefingForm(true);
     onError("");
@@ -130,6 +133,7 @@ export function FeedsSettingsTab({ conn, onError, onInfo }: FeedsSettingsTabProp
     setBWeekday(job.weekday);
     setBEnabled(job.enabled);
     setBCatchUp(job.catch_up_on_wakeup);
+    setBDeliveryMode(job.delivery_mode === "direct" ? "direct" : "proactive_chat");
     setBContent(job.content);
     setShowBriefingForm(true);
     onError("");
@@ -154,6 +158,7 @@ export function FeedsSettingsTab({ conn, onError, onInfo }: FeedsSettingsTabProp
         weekday: bWeekday,
         enabled: bEnabled,
         catch_up_on_wakeup: bCatchUp,
+        delivery_mode: bDeliveryMode,
         content: bContent.trim(),
       });
       setSnap(next);
@@ -179,6 +184,7 @@ export function FeedsSettingsTab({ conn, onError, onInfo }: FeedsSettingsTabProp
         weekday: job.weekday,
         enabled: !job.enabled,
         catch_up_on_wakeup: job.catch_up_on_wakeup,
+        delivery_mode: job.delivery_mode === "direct" ? "direct" : "proactive_chat",
         content: job.content,
       });
       setSnap(next);
@@ -453,16 +459,29 @@ export function FeedsSettingsTab({ conn, onError, onInfo }: FeedsSettingsTabProp
               />
             </div>
 
-            <div className="flex items-center justify-between gap-2 pt-0.5">
-              <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-[#8ea1b5]">
-                <input
-                  type="checkbox"
-                  checked={bCatchUp}
-                  onChange={(e) => setBCatchUp(e.target.checked)}
-                  className="rounded border-[#22303c] bg-[#17212b]"
-                />
-                电脑关机/休眠错过时间点时，唤醒后自动补跑一次
-              </label>
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+              <div className="flex flex-wrap items-center gap-3">
+                <label className="inline-flex items-center gap-1.5 text-[11px] text-[#8ea1b5]">
+                  <span>投递方式</span>
+                  <select
+                    value={bDeliveryMode}
+                    onChange={(e) => setBDeliveryMode(e.target.value as BriefingDeliveryMode)}
+                    className="rounded-md border border-[#22303c] bg-[#17212b] px-2 py-1 text-[11px] text-white outline-none focus:border-[#5288c1]"
+                  >
+                    <option value="proactive_chat">Piro-bot 主动发起对话</option>
+                    <option value="direct">原文直推（保留完整原文）</option>
+                  </select>
+                </label>
+                <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-[#8ea1b5]">
+                  <input
+                    type="checkbox"
+                    checked={bCatchUp}
+                    onChange={(e) => setBCatchUp(e.target.checked)}
+                    className="rounded border-[#22303c] bg-[#17212b]"
+                  />
+                  错过时间点唤醒后补跑一次
+                </label>
+              </div>
               <div className="flex items-center gap-2">
                 <button
                   type="button"
@@ -506,6 +525,9 @@ export function FeedsSettingsTab({ conn, onError, onInfo }: FeedsSettingsTabProp
                       <span className="inline-flex items-center gap-1 rounded bg-[#2b5278]/40 px-2 py-0.5 text-[10px] font-medium text-[#9ec7f0]">
                         <CalendarClock className="h-3 w-3" />
                         {formatScheduleBadge(job)}
+                      </span>
+                      <span className="rounded bg-white/[0.06] px-1.5 py-0.5 text-[10px] text-[#9cb0c4]">
+                        {job.delivery_mode === "direct" ? "原文直推" : "主动对话"}
                       </span>
                       {job.running ? (
                         <span className="inline-flex items-center gap-1 rounded bg-amber-500/15 px-2 py-0.5 text-[10px] text-amber-300">

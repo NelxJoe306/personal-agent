@@ -49,6 +49,7 @@ def create_feeds_tools(
         time_of_day: str = "08:00",
         weekday: int = 0,
         catch_up_on_wakeup: bool = True,
+        delivery_mode: str = "proactive_chat",
         job_id: str = "",
         url: str = "",
         kind: str = "rss",
@@ -66,7 +67,7 @@ def create_feeds_tools(
             action: One of:
                 Briefing schedule actions (PRIMARY — supports arbitrary websites, X accounts, GitHub, newsletters, custom rules):
                 - "list_briefings": List all scheduled briefing jobs with their full `content`, schedule, and enabled status.
-                - "save_briefing": Create or update a scheduled briefing job (requires `name` and `content`; optional `job_id`, `schedule_kind`="daily"|"weekly", `time_of_day`="HH:MM", `weekday`=0..6 where 0=Monday, `enabled`, `catch_up_on_wakeup`). To edit an existing briefing's sources/accounts/exclusions, read it with `list_briefings` first, update `content`, and pass its `job_id`.
+                - "save_briefing": Create or update a scheduled briefing job (requires `name` and `content`; optional `job_id`, `schedule_kind`="daily"|"weekly", `time_of_day`="HH:MM", `weekday`=0..6 where 0=Monday, `delivery_mode`="proactive_chat"|"direct" where "proactive_chat" lets Piro-bot initiate a conversation with memory/context and "direct" pushes verbatim content directly without re-summarizing, `enabled`, `catch_up_on_wakeup`). To edit an existing briefing's sources/accounts/exclusions, read it with `list_briefings` first, update `content`, and pass its `job_id`.
                 - "delete_briefing": Delete a scheduled briefing job (requires `job_id`).
                 - "toggle_briefing": Enable/disable a scheduled briefing job (requires `job_id`; optional `enabled`).
                 - "run_briefing": Trigger an immediate background Worker run for `job_id` and push the result to chat.
@@ -83,6 +84,7 @@ def create_feeds_tools(
             time_of_day: Local 24-hour time "HH:MM", e.g. "07:00" or "12:00" (for `save_briefing`).
             weekday: 0=Monday .. 6=Sunday when `schedule_kind="weekly"` (for `save_briefing`).
             catch_up_on_wakeup: If true, missed scheduled runs auto-catch-up once on PC wakeup/startup.
+            delivery_mode: "proactive_chat" (Piro-bot initiates chat turn, default) or "direct" (push verbatim content directly).
             job_id: Existing briefing job slug ID (optional for `save_briefing`, required for `delete_briefing`/`toggle_briefing`/`run_briefing`).
             url: Public http(s) RSS/Atom/JSON feed URL or "owner/repo" for `add`.
             kind: "rss", "github_releases", or "json_feed" for `add`.
@@ -143,6 +145,7 @@ def create_feeds_tools(
                     "weekday": weekday,
                     "enabled": True if enabled is None else bool(enabled),
                     "catch_up_on_wakeup": bool(catch_up_on_wakeup),
+                    "delivery_mode": delivery_mode.strip().lower() or "proactive_chat",
                     "content": clean_content,
                 }
             )

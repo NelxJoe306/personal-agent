@@ -87,6 +87,40 @@ export interface HomeEmailSummary {
   is_outbound: boolean;
 }
 
+export interface WeatherCityConfig {
+  name: string;
+  latitude: number;
+  longitude: number;
+  timezone: string;
+  is_current_location: boolean;
+}
+
+export interface WeatherSnapshot {
+  city: string;
+  latitude: number;
+  longitude: number;
+  is_current_location: boolean;
+  temperature_c: number | null;
+  apparent_c: number | null;
+  temp_min_c: number | null;
+  temp_max_c: number | null;
+  weather_code: number;
+  condition: string;
+  icon: "sun" | "cloud-sun" | "cloud" | "fog" | "rain" | "snow" | "storm" | string;
+  precip_prob: number | null;
+  wind_kmh: number | null;
+  humidity: number | null;
+  advice: string;
+  fetched_at: number;
+  error?: string;
+}
+
+export interface WeatherResponse {
+  max_cities: number;
+  cities: WeatherCityConfig[];
+  snapshots: WeatherSnapshot[];
+}
+
 export interface HomeDashboardData {
   workspace: string;
   user_profile: UserProfile;
@@ -96,6 +130,8 @@ export interface HomeDashboardData {
   unread_notifications: number;
   pending_approvals: number;
   browser: BrowserStatus;
+  weather_cities?: WeatherCityConfig[];
+  weather?: WeatherSnapshot[];
 }
 
 export interface StoredMessage {
@@ -369,6 +405,7 @@ export interface InboxNotification {
 
 export type FeedKind = "rss" | "github_releases" | "json_feed";
 export type BriefingScheduleKind = "daily" | "weekly";
+export type BriefingDeliveryMode = "proactive_chat" | "direct";
 
 export interface BriefingJobSummary {
   id: string;
@@ -378,6 +415,7 @@ export interface BriefingJobSummary {
   weekday: number;
   enabled: boolean;
   catch_up_on_wakeup: boolean;
+  delivery_mode?: BriefingDeliveryMode;
   content: string;
   last_slot: string;
   last_run_at: string;
@@ -464,8 +502,16 @@ export interface WakeupResponse {
   cooldown_minutes: number;
 }
 
+export interface SystemLocationResult {
+  ok: boolean;
+  latitude?: number;
+  longitude?: number;
+  error?: string;
+}
+
 export interface DesktopBridge {
   getConnection: () => Promise<ConnectionInfo>;
+  getSystemLocation?: () => Promise<SystemLocationResult>;
   notify: (title: string, body: string, sessionId?: string) => void;
   onFocusSession?: (cb: (sessionId: string) => void) => () => void;
 }

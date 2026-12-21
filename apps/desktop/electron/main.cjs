@@ -1,6 +1,6 @@
 "use strict";
 
-const { spawn, execFileSync } = require("node:child_process");
+const { spawn, execFile, execFileSync } = require("node:child_process");
 const fs = require("node:fs");
 const path = require("node:path");
 const zlib = require("node:zlib");
@@ -16,6 +16,7 @@ const {
   nativeImage,
   powerMonitor,
   protocol,
+  session,
   shell,
 } = require("electron");
 
@@ -529,6 +530,55 @@ ipcMain.handle("pa:get-connection", (event) => {
   return { ...connectionInfo };
 });
 
+ipcMain.handle("pa:get-system-location", async (event) => {
+  if (!isTrustedIpcEvent(event)) {
+    return { ok: false, error: "Untrusted IPC origin." };
+  }
+  if (process.platform !== "win32") {
+    return { ok: false, error: "System geolocation IPC is only implemented on Windows; fallback to browser geolocation." };
+  }
+  const psScript = [
+    "$ErrorActionPreference = 'Stop'",
+    "Add-Type -AssemblyName System.Device",
+    "$w = New-Object System.Device.Location.GeoCoordinateWatcher([System.Device.Location.GeoPositionAccuracy]::Default)",
+    "$w.Start($false)",
+    "$sw = [Diagnostics.Stopwatch]::StartNew()",
+    "while ($w.Status -ne 'Ready' -and $w.Permission -ne 'Denied' -and $sw.ElapsedMilliseconds -lt 5500) { Start-Sleep -Milliseconds 150 }",
+    "$loc = $w.Position.Location",
+    "$perm = [string]$w.Permission",
+    "$st = [string]$w.Status",
+    "$w.Stop()",
+    "if ($perm -eq 'Denied') { Write-Output '{\"ok\":false,\"error\":\"Windows 位置权限未开启，请在系统设置 -> 隐私和安全性 -> 位置 中允许桌面应用访问位置。\"}'; exit 0 }",
+    "if ($loc.IsUnknown) { Write-Output ('{\"ok\":false,\"error\":\"未能从系统定位服务获取坐标 (' + $st + ')\"}'); exit 0 }",
+    "@{ ok = $true; latitude = [math]::Round($loc.Latitude, 4); longitude = [math]::Round($loc.Longitude, 4) } | ConvertTo-Json -Compress",
+  ].join("; ");
+
+  return new Promise((resolve) => {
+    execFile(
+      "powershell.exe",
+      ["-NoProfile", "-NonInteractive", "-Command", psScript],
+      { timeout: 7500, windowsHide: true },
+      (err, stdout) => {
+        if (err) {
+          resolve({ ok: false, error: "系统定位服务暂不可用，请确认已开启 Windows 位置权限或手动输入城市名。" });
+          return;
+        }
+        try {
+          const line = String(stdout || "").trim().split(/\r?\n/).pop() || "";
+          const parsed = JSON.parse(line);
+          if (parsed && parsed.ok && typeof parsed.latitude === "number" && typeof parsed.longitude === "number") {
+            resolve({ ok: true, latitude: parsed.latitude, longitude: parsed.longitude });
+            return;
+          }
+          resolve({ ok: false, error: String(parsed?.error || "系统定位未返回坐标。") });
+        } catch {
+          resolve({ ok: false, error: "系统定位输出解析失败，请手动输入城市名。" });
+        }
+      }
+    );
+  });
+});
+
 ipcMain.on("pa:notify", (event, payload) => {
   if (!isTrustedIpcEvent(event)) {
     return;
@@ -569,6 +619,15 @@ if (!gotLock) {
     }
 
     registerStaticProtocol();
+
+    // Allow browser geolocation permission strictly for our trusted local Desktop app origin.
+    session.defaultSession.setPermissionRequestHandler((webContents, permission, callback) => {
+      if (permission === "geolocation" && isAllowedAppUrl(webContents.getURL(), CLI_OPTS.dev)) {
+        callback(true);
+        return;
+      }
+      callback(false);
+    });
 
     try {
       connectionInfo = await startPythonBackend(CLI_OPTS);

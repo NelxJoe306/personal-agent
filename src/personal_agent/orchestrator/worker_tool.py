@@ -72,6 +72,7 @@ WORKER_FORBIDDEN_TOOLS: frozenset[str] = frozenset(
         "list_threads",
         "manage_browser",
         "manage_feeds",
+        "manage_weather",
         "update_plan",
         "list_inbox",
         "list_pending_approvals",

@@ -16,6 +16,8 @@ export function friendlyToolStatus(toolName: string, shortArg = ""): string {
   if (n === "run_worker" || n === "run_subagents" || n === "dispatch_coding_task") return "正在协同处理...";
   if (n === "check_worker") return "正在查看后台进度...";
   if (n === "stop_worker") return "正在终止后台任务...";
+  if (n === "manage_weather") return "正在查询天气...";
+  if (n === "manage_feeds") return "正在管理订阅与简报...";
   if (n === "search_ledger" || n === "fetch_messages") return "正在回忆记忆...";
   if (n === "read" || n === "read_attached_file") return "正在查阅内容...";
   return "正在处理...";
@@ -161,8 +163,11 @@ export function storedMessagesToTurns(
   for (const m of messages) {
     if (m.role === "user") {
       const rawText = m.text || "";
-      const isSystemWorkerUpdate = rawText.trimStart().startsWith("[System: Background Worker Update]");
-      if (isSystemWorkerUpdate) {
+      const trimmedStart = rawText.trimStart();
+      const isSystemTriggered =
+        trimmedStart.startsWith("[System: Background Worker Update]") ||
+        trimmedStart.startsWith("[System: Proactive Message]");
+      if (isSystemTriggered) {
         finalizeCurrent();
         seq += 1;
         current = {

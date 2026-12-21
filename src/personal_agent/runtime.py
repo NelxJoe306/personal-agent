@@ -118,6 +118,7 @@ from .storage import (
     SessionRecord,
 )
 from .tools import UndoEntry, WorkspaceUndoStack
+from .weather import MAX_WEATHER_CITIES, WeatherCityConfig, WeatherService
 
 logger = logging.getLogger(__name__)
 
@@ -200,6 +201,11 @@ class AgentRuntime(_RuntimeMemoryAndFilesMixin):
         self.mail_config: MailConfig = mail_config or load_mail_config(self.paths.mail_config_path)
         self.mail_store: MailStore = mail_store or MailStore(self.paths.mail_db_path, blobs=self.blobs)
         self.feeds_store: FeedsStore = FeedsStore(self.paths.feeds_db_path)
+        self.weather_service: WeatherService = WeatherService(
+            transport=self._web_transport,
+            dns_resolver=self._web_dns_resolver,
+            allow_fake_ip=lambda: True if getattr(self.config, "allow_fake_ip", False) else None,
+        )
         self._briefing_trigger_hook: Callable[[Any], dict[str, Any]] | None = None
         self._briefing_delete_hook: Callable[[str], None] | None = None
         self._mail_adapters: dict[str, MailAdapter] | None = dict(mail_adapters) if mail_adapters is not None else None
@@ -736,6 +742,19 @@ class AgentRuntime(_RuntimeMemoryAndFilesMixin):
             self.config = update_config(self.paths, _save_fake_ip, initial=self.config)
         return val
 
+    def set_weather_cities(
+        self, cities: list[WeatherCityConfig], *, persist: bool = True
+    ) -> list[WeatherCityConfig]:
+        cleaned = list(cities[:MAX_WEATHER_CITIES])
+        self.config.weather_cities = cleaned
+        if persist:
+            def _save_weather(cfg: AppConfig) -> bool:
+                cfg.weather_cities = list(cleaned)
+                return True
+
+            self.config = update_config(self.paths, _save_weather, initial=self.config)
+        return list(self.config.weather_cities)
+
     def set_worker_update_callback(self, callback: WorkerUpdateCallback | None) -> None:
         self._worker_update_callback = callback
         if self._worker_manager is not None:
@@ -1153,6 +1172,7 @@ class AgentRuntime(_RuntimeMemoryAndFilesMixin):
             self.config.extra_skill_paths = list(reloaded_cfg.extra_skill_paths)
             self.config.browser = reloaded_cfg.browser
             self.config.allow_fake_ip = reloaded_cfg.allow_fake_ip
+            self.config.weather_cities = list(reloaded_cfg.weather_cities)
             if reloaded_cfg.browser is not None and reloaded_cfg.browser.binary_dir:
                 ensure_binary_dir_on_path(reloaded_cfg.browser.binary_dir)
             self.skills_ext.set_extra_skill_paths(self._configured_extra_skill_paths(reloaded_cfg))

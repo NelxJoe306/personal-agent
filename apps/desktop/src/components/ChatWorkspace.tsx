@@ -21,6 +21,7 @@ import {
   deleteBot,
   fetchHome,
   fetchStatus,
+  fetchWeather,
   listBackgroundTasks,
   listBots,
   listFiles,
@@ -39,6 +40,7 @@ import {
   triggerLifecycleWakeup,
   updateBot,
   updateUserProfile,
+  updateWeatherCities,
   uploadAvatar,
   uploadFile,
 } from "@/lib/api";
@@ -48,6 +50,7 @@ import {
   storedMessagesToTurns,
 } from "@/lib/chatHistory";
 import { fileToBase64 } from "@/lib/files";
+import { requestDeviceLocation } from "@/lib/location";
 import { extractArtifactIds, isLoopbackHttpUrl } from "@/lib/sse";
 import { applyWorkerEvent, formatWorkerLiveStatus } from "@/lib/workerEvents";
 import type {
@@ -458,29 +461,32 @@ export function ChatWorkspace() {
           const body = String(d.body || d.event_type || "");
           const targetBotId = typeof d.bot_id === "string" ? d.bot_id : "";
           const sessionId = typeof d.session_id === "string" ? d.session_id : "";
+          const isProactiveChat = Boolean(d.proactive_chat);
           window.paDesktop?.notify(title, body, targetBotId || sessionId);
 
-          if (targetBotId && activeBotIdRef.current !== targetBotId) {
-            setUnreadByBot((prev) => ({
-              ...prev,
-              [targetBotId]: (prev[targetBotId] || 0) + 1,
-            }));
-          } else if (
-            targetBotId &&
-            activeBotIdRef.current === targetBotId &&
-            !busyByBotRef.current[targetBotId]
-          ) {
-            activateBot(conn, targetBotId)
-              .then((res) =>
-                setTurnsByBot((prev) => ({
-                  ...prev,
-                  [targetBotId]: storedMessagesToTurns(
-                    res.messages,
-                    res.context_window || 1_000_000
-                  ),
-                }))
-              )
-              .catch(() => {});
+          if (!isProactiveChat) {
+            if (targetBotId && activeBotIdRef.current !== targetBotId) {
+              setUnreadByBot((prev) => ({
+                ...prev,
+                [targetBotId]: (prev[targetBotId] || 0) + 1,
+              }));
+            } else if (
+              targetBotId &&
+              activeBotIdRef.current === targetBotId &&
+              !busyByBotRef.current[targetBotId]
+            ) {
+              activateBot(conn, targetBotId)
+                .then((res) =>
+                  setTurnsByBot((prev) => ({
+                    ...prev,
+                    [targetBotId]: storedMessagesToTurns(
+                      res.messages,
+                      res.context_window || 1_000_000
+                    ),
+                  }))
+                )
+                .catch(() => {});
+            }
           }
 
           listBots(conn)
@@ -1225,6 +1231,31 @@ export function ChatWorkspace() {
     setStatus(st);
   };
 
+  const handleLocateWeather = async () => {
+    if (!conn) return;
+    const coords = await requestDeviceLocation();
+    await updateWeatherCities(conn, {
+      action: "set_location",
+      latitude: coords.latitude,
+      longitude: coords.longitude,
+    });
+    const h = await fetchHome(conn);
+    setHomeData(h);
+  };
+
+  const handleRefreshWeather = async () => {
+    if (!conn) return;
+    await fetchWeather(conn, true);
+    const h = await fetchHome(conn);
+    setHomeData(h);
+  };
+
+  const handleWeatherUpdated = async () => {
+    if (!conn) return;
+    const h = await fetchHome(conn);
+    setHomeData(h);
+  };
+
   const handleSelectModel = async (profile: string, model?: string, thinking?: string) => {
     if (!conn) return;
     await selectModel(conn, { profile, model, thinking_level: thinking });
@@ -1519,6 +1550,12 @@ export function ChatWorkspace() {
             onMarkAllRead={handleMarkAllRead}
             onOpenPushBot={handleOpenPushBot}
             onAskChiefWithPrompt={(p) => void handleAskChiefWithPrompt(p)}
+            onLocateWeather={handleLocateWeather}
+            onRefreshWeather={handleRefreshWeather}
+            onOpenWeatherSettings={() => {
+              setSettingsTab("profile");
+              setSettingsOpen(true);
+            }}
           />
         ) : (
           <>
@@ -1769,6 +1806,7 @@ export function ChatWorkspace() {
         onRefreshModels={handleRefreshModels}
         onUpdateUserProfile={handleUpdateUserProfile}
         onUploadUserAvatar={handleUploadUserAvatar}
+        onWeatherUpdated={handleWeatherUpdated}
       />
 
       {/* Bot Create / Edit Modal */}

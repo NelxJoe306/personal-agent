@@ -164,6 +164,7 @@ def build_feeds_and_lifecycle_routes(
                     "weekday": body.get("weekday", 0),
                     "enabled": bool(body.get("enabled", True)),
                     "catch_up_on_wakeup": bool(body.get("catch_up_on_wakeup", True)),
+                    "delivery_mode": str(body.get("delivery_mode", "proactive_chat")).strip().lower() or "proactive_chat",
                     "content": raw_content,
                 }
             )
