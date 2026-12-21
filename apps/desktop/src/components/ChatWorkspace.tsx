@@ -35,6 +35,7 @@ import {
   setPermissionMode,
   subscribeGlobalEvents,
   syncMailNow,
+  triggerLifecycleWakeup,
   updateBot,
   updateUserProfile,
   uploadAvatar,
@@ -105,7 +106,7 @@ export function ChatWorkspace() {
   // Sidebar & Modals
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [settingsTab, setSettingsTab] = useState<"models" | "mcp" | "profile">("models");
+  const [settingsTab, setSettingsTab] = useState<"models" | "mcp" | "feeds" | "profile">("models");
   const [botEditorOpen, setBotEditorOpen] = useState(false);
   const [editingBot, setEditingBot] = useState<BotProfile | null>(null);
 
@@ -666,9 +667,21 @@ export function ChatWorkspace() {
       }
     });
 
+    let onlineWakeTimer: ReturnType<typeof setTimeout> | null = null;
+    const handleNetworkOnline = () => {
+      if (onlineWakeTimer) clearTimeout(onlineWakeTimer);
+      onlineWakeTimer = setTimeout(() => {
+        onlineWakeTimer = null;
+        void triggerLifecycleWakeup(conn, "online", false).catch(() => {});
+      }, 4000);
+    };
+    window.addEventListener("online", handleNetworkOnline);
+
     return () => {
       globalAbort.abort();
       unsubFocus?.();
+      window.removeEventListener("online", handleNetworkOnline);
+      if (onlineWakeTimer) clearTimeout(onlineWakeTimer);
     };
   }, [conn, refreshCore, handleSelectBot, updateBotTurn]);
 

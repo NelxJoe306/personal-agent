@@ -47,6 +47,7 @@ from .runner import (
 )
 from .scheduler import CronScheduler, compute_next_run, parse_cron_expression
 from .store import DAEMON_SCHEMA_VERSION, DEFAULT_EVENT_LEASE_SECONDS, DaemonStore
+from .wakeup import VALID_WAKEUP_REASONS, WakeupCoordinator, WakeupResult
 
 __all__ = [
     "APPROVAL_TRANSITIONS",
@@ -81,6 +82,9 @@ __all__ = [
     "RouterSessionHandler",
     "StatelessTriageRouterHandler",
     "TaskResumeApprovalExecutor",
+    "VALID_WAKEUP_REASONS",
+    "WakeupCoordinator",
+    "WakeupResult",
     "WebhookKind",
     "WebhookNotifier",
     "WebhookTargetConfig",

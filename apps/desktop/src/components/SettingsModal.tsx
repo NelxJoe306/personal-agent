@@ -7,6 +7,7 @@ import {
   Plug,
   Plus,
   RefreshCw,
+  Rss,
   Trash2,
   User,
   X,
@@ -25,11 +26,12 @@ import type {
   UserProfile,
 } from "@/lib/types";
 import { BOT_AVATAR_COLORS, UserAvatar } from "./BotAvatar";
+import { FeedsSettingsTab } from "./FeedsSettingsTab";
 import { McpSettingsTab } from "./McpSettingsTab";
 
 interface SettingsModalProps {
   open: boolean;
-  initialTab?: "models" | "mcp" | "profile";
+  initialTab?: "models" | "mcp" | "feeds" | "profile";
   conn: ConnectionInfo;
   status: ServerStatus | null;
   models: ModelsResponse | null;
@@ -58,7 +60,7 @@ export function SettingsModal({
   onUpdateUserProfile,
   onUploadUserAvatar,
 }: SettingsModalProps) {
-  const [tab, setTab] = useState<"models" | "mcp" | "profile">(initialTab);
+  const [tab, setTab] = useState<"models" | "mcp" | "feeds" | "profile">(initialTab);
   const [error, setError] = useState("");
   const [info, setInfo] = useState("");
   const [switching, setSwitching] = useState(false);
@@ -283,6 +285,22 @@ export function SettingsModal({
             >
               <Plug className="h-3.5 w-3.5" />
               MCP / 连接器
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setTab("feeds");
+                setError("");
+                setInfo("");
+              }}
+              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+                tab === "feeds"
+                  ? "bg-[#2b5278] text-white"
+                  : "text-[#8ea1b5] hover:bg-white/[0.05] hover:text-white"
+              }`}
+            >
+              <Rss className="h-3.5 w-3.5" />
+              信息源 / 简报
             </button>
             <button
               type="button"
@@ -647,6 +665,12 @@ export function SettingsModal({
             <McpSettingsTab
               conn={conn}
               busy={busy}
+              onError={setError}
+              onInfo={setInfo}
+            />
+          ) : tab === "feeds" ? (
+            <FeedsSettingsTab
+              conn={conn}
               onError={setError}
               onInfo={setInfo}
             />

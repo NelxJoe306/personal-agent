@@ -366,6 +366,103 @@ export interface InboxNotification {
   created_at: string;
 }
 
+export type FeedKind = "rss" | "github_releases" | "json_feed";
+export type BriefingScheduleKind = "daily" | "weekly";
+
+export interface BriefingJobSummary {
+  id: string;
+  name: string;
+  schedule_kind: BriefingScheduleKind;
+  time_of_day: string;
+  weekday: number;
+  enabled: boolean;
+  catch_up_on_wakeup: boolean;
+  content: string;
+  last_slot: string;
+  last_run_at: string;
+  last_status: string;
+  last_error: string;
+  running: boolean;
+}
+
+export interface FeedSourceSummary {
+  id: string;
+  name: string;
+  kind: FeedKind;
+  url: string;
+  enabled: boolean;
+  max_items: number;
+  tags: string[];
+  last_synced_at: string;
+  last_error: string;
+  item_count: number;
+}
+
+export interface FeedItemSummary {
+  id: string;
+  source_id: string;
+  source_name: string;
+  item_hash: string;
+  title: string;
+  link: string;
+  summary: string;
+  published_at: string;
+  fetched_at: string;
+}
+
+export interface FeedPresetTemplate {
+  preset_id: string;
+  label: string;
+  kind: FeedKind;
+  default_id: string;
+  default_name: string;
+  default_url: string;
+  placeholder: string;
+  tags: string[];
+}
+
+export interface WakeupStatusSnapshot {
+  daily_brief_enabled: boolean;
+  cooldown_minutes: number;
+  last_daily_date: string;
+  last_check_at: string;
+  last_brief_at: string;
+}
+
+export interface FeedsSnapshotResponse {
+  config_path: string;
+  daily_brief_enabled: boolean;
+  cooldown_minutes: number;
+  wakeup: WakeupStatusSnapshot;
+  briefings: BriefingJobSummary[];
+  sources: FeedSourceSummary[];
+  recent_items: FeedItemSummary[];
+  presets: FeedPresetTemplate[];
+}
+
+export interface WakeupResponse {
+  status: "delivered" | "skipped_cooldown" | "quiet_no_updates";
+  mode: "daily_brief" | "delta";
+  reason: string;
+  new_emails: number;
+  new_feed_items: number;
+  total_emails: number;
+  total_feed_items: number;
+  pending_tasks: number;
+  pending_approvals: number;
+  sources_checked: number;
+  mail_accounts_checked: number;
+  llm_called: boolean;
+  notification_id: string;
+  briefing_title: string;
+  briefing_body: string;
+  sync_errors: Record<string, string>;
+  last_daily_date: string;
+  last_check_at: string;
+  last_brief_at: string;
+  cooldown_minutes: number;
+}
+
 export interface DesktopBridge {
   getConnection: () => Promise<ConnectionInfo>;
   notify: (title: string, body: string, sessionId?: string) => void;
