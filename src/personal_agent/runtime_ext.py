@@ -55,11 +55,12 @@ class RuntimeTimeouts:
         *,
         max_model_requests: int | None = None,
         max_tool_calls: int | None = None,
+        disable_tool_timeout: bool = False,
     ) -> RunLimits:
         return RunLimits(
             max_model_requests=max_model_requests,
             max_tool_calls=max_tool_calls,
-            tool_timeout=self.tool_execution_timeout,
+            tool_timeout=None if disable_tool_timeout else self.tool_execution_timeout,
             run_timeout=self.run_timeout,
             cleanup_timeout=self.shutdown_grace_timeout,
         )

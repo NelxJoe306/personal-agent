@@ -98,7 +98,7 @@ def _reject_ip_error(host: str, ip_str: str) -> PermissionError:
     if _is_clash_fake_ip(ip_str):
         return PermissionError(
             f"SSRF blocked: host '{host}' resolved to '{ip_str}' (198.18.0.0/15, typically Clash/Mihomo fake-ip mode). "
-            "Switch proxy to redir-host, or opt in explicitly with PERSONAL_AGENT_ALLOW_FAKE_IP=1."
+            "Enable Settings -> 允许代理 Fake-IP (allow_fake_ip=true), switch proxy to redir-host, or set PERSONAL_AGENT_ALLOW_FAKE_IP=1."
         )
     return PermissionError(
         f"SSRF blocked: host '{host}' resolved to non-public address '{ip_str}'."
@@ -453,10 +453,13 @@ def create_web_tools(
     transport: httpx.AsyncBaseTransport | None = None,
     dns_resolver: DnsResolver | None = None,
     network_backend: httpcore.AsyncNetworkBackend | None = None,
-    allow_fake_ip: bool | None = None,
+    allow_fake_ip: bool | Callable[[], bool | None] | None = None,
     total_timeout_seconds: float = WEB_TOTAL_TIMEOUT_SECONDS,
 ) -> list[Any]:
     """Create SSRF-safe (DNS-pinned, no-proxy, total-timeout) web_fetch tool."""
+
+    def _resolve_allow_fake_ip() -> bool | None:
+        return allow_fake_ip() if callable(allow_fake_ip) else allow_fake_ip
 
     # Bounded per-session pagination cache: url -> (monotonic_ts, final_url, markdown_text, blob_artifact_id)
     _page_cache: dict[str, tuple[float, str, str, str | None]] = {}
@@ -476,8 +479,9 @@ def create_web_tools(
             max_chars: Maximum characters to return in this slice (default 12000).
             start_index: Character offset for reading subsequent slices of long pages.
         """
+        effective_fake_ip = _resolve_allow_fake_ip()
         validated = await validate_public_url(
-            url, dns_resolver=dns_resolver, allow_fake_ip=allow_fake_ip
+            url, dns_resolver=dns_resolver, allow_fake_ip=effective_fake_ip
         )
         if permission_gate is not None:
             await permission_gate.authorize("web_fetch", "web-fetch", {"url": validated.url})
@@ -533,7 +537,7 @@ def create_web_tools(
                                 next_validated = await validate_public_url(
                                     next_url,
                                     dns_resolver=dns_resolver,
-                                    allow_fake_ip=allow_fake_ip,
+                                    allow_fake_ip=effective_fake_ip,
                                 )
                                 if prev_parts.scheme.lower() == "https" and next_parts.scheme.lower() == "http":
                                     raise PermissionError(

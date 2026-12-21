@@ -82,6 +82,7 @@ class BotSlot:
     task: asyncio.Task[None] | None = None
     event_sink: Callable[[Event], None] | None = None
     pending_steers: list[str] = field(default_factory=list)
+    pending_system_events: list[str] = field(default_factory=list)
     needs_config_sync: bool = False
     needs_tools_sync: bool = False
     send_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -101,11 +102,13 @@ class BotPool:
         bot_store: BotStore,
         broker: ApprovalBroker,
         chat_busy: list[bool],
+        on_slot_created: Callable[[BotSlot], None] | None = None,
     ) -> None:
         self._runtime = primary_runtime
         self._bot_store = bot_store
         self._broker = broker
         self._chat_busy = chat_busy
+        self._on_slot_created = on_slot_created
         self.slots: dict[str, BotSlot] = {}
         self._primary_owner_bot_id: str | None = None
         self._global_active_profile: str = primary_runtime.config.active_profile or ""
@@ -140,6 +143,8 @@ class BotPool:
                     self._primary_owner_bot_id = bot.id
                 slot = BotSlot(bot_id=bot.id, runtime=self._runtime, owns_runtime=False)
                 self.slots[bot.id] = slot
+                if self._on_slot_created is not None:
+                    self._on_slot_created(slot)
                 return slot
             child_mail_kwargs: dict[str, Any] = {"mail_store": self._runtime.mail_store}
             if getattr(self._runtime, "_mail_config_injected", False):
@@ -166,6 +171,8 @@ class BotPool:
             slot = BotSlot(bot_id=bot.id, runtime=child, owns_runtime=True, needs_config_sync=True)
             child.subscribe(slot.dispatch)
             self.slots[bot.id] = slot
+            if self._on_slot_created is not None:
+                self._on_slot_created(slot)
             return slot
 
     async def sync_slot_config(self, slot: BotSlot, bot: Any | None = None) -> None:
@@ -251,6 +258,8 @@ class BotPool:
             self._primary_owner_bot_id = None
         if slot.task is not None and not slot.task.done():
             self._broker.deny_for_bot(bot_id)
+            slot.pending_system_events.clear()
+            slot.runtime.detach_waiting_workers()
             slot.runtime.abort()
             try:
                 await asyncio.wait_for(asyncio.shield(slot.task), timeout=2.0)

@@ -305,6 +305,7 @@ def build_feeds_and_lifecycle_routes(
             feeds_store,
             transport=runtime._web_transport,
             dns_resolver=runtime._web_dns_resolver,
+            allow_fake_ip=True if getattr(runtime.config, "allow_fake_ip", False) else None,
         )
         snap = await asyncio.to_thread(
             _build_feeds_snapshot, runtime, feeds_store, wakeup, briefing_scheduler

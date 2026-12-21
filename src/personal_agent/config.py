@@ -150,6 +150,7 @@ class AppConfig:
     extra_skill_paths: list[str] = field(default_factory=list)
     browser: BrowserConfig | None = None
     permission_mode: str = ""
+    allow_fake_ip: bool = False
     schema_version: int = CONFIG_SCHEMA_VERSION
     recovery_notice: str = ""
 
@@ -370,6 +371,7 @@ def _load_config_file(path: Path, paths: AgentPaths, *, legacy_credentials: bool
     extra_skill_paths = _parse_extra_skill_paths(raw.get("extra_skill_paths"))
     browser_cfg = _parse_browser_config(raw.get("browser"))
     perm_mode = _parse_permission_mode(raw.get("permission_mode"))
+    allow_fake_ip = bool(raw.get("allow_fake_ip", False))
 
     # v2 multi-profile schema
     profiles_raw = raw.get("profiles")
@@ -388,6 +390,7 @@ def _load_config_file(path: Path, paths: AgentPaths, *, legacy_credentials: bool
             extra_skill_paths=extra_skill_paths,
             browser=browser_cfg,
             permission_mode=perm_mode,
+            allow_fake_ip=allow_fake_ip,
             schema_version=max(version, CONFIG_SCHEMA_VERSION),
         )
 
@@ -402,6 +405,7 @@ def _load_config_file(path: Path, paths: AgentPaths, *, legacy_credentials: bool
             extra_skill_paths=extra_skill_paths,
             browser=browser_cfg,
             permission_mode=perm_mode,
+            allow_fake_ip=allow_fake_ip,
             schema_version=CONFIG_SCHEMA_VERSION,
         )
 
@@ -410,6 +414,7 @@ def _load_config_file(path: Path, paths: AgentPaths, *, legacy_credentials: bool
         extra_skill_paths=extra_skill_paths,
         browser=browser_cfg,
         permission_mode=perm_mode,
+        allow_fake_ip=allow_fake_ip,
         schema_version=CONFIG_SCHEMA_VERSION,
     )
 
@@ -490,6 +495,8 @@ def _snapshot_config(config: AppConfig, paths: AgentPaths) -> dict[str, Any]:
     clean_mode = _parse_permission_mode(config.permission_mode)
     if clean_mode:
         payload["permission_mode"] = clean_mode
+    if config.allow_fake_ip:
+        payload["allow_fake_ip"] = True
     return payload
 
 

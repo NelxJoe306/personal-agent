@@ -362,6 +362,23 @@ def build_workspace_routes(
         await bot_pool.sync_all_idle()
         return JSONResponse({"permission_mode": new_mode, "available_modes": list(PERMISSION_MODES)})
 
+    async def api_set_network(request: Request) -> JSONResponse:
+        if err := require_auth(request):
+            return err
+        try:
+            body = await _read_json_object(request)
+        except ValueError as exc:
+            return _json_error(400, str(exc), code="bad_request")
+        raw_allow = body.get("allow_fake_ip")
+        if not isinstance(raw_allow, bool):
+            return _json_error(400, "allow_fake_ip must be a boolean.", code="bad_request")
+        raw_persist = body.get("persist", True)
+        if not isinstance(raw_persist, bool):
+            return _json_error(400, "persist must be a boolean.", code="bad_request")
+        val = runtime.set_allow_fake_ip(raw_allow, persist=raw_persist)
+        await bot_pool.sync_all_idle()
+        return JSONResponse({"allow_fake_ip": val})
+
     async def _resolve_file_target(bot_id: str) -> tuple[AgentRuntime, str]:
         clean_bid = bot_id.strip()
         if not clean_bid:
@@ -637,6 +654,7 @@ def build_workspace_routes(
         Route("/api/models/profiles", api_upsert_model_profile, methods=["POST"]),
         Route("/api/models/profiles/{profile_name}", api_delete_model_profile, methods=["DELETE"]),
         Route("/api/mode", api_set_mode, methods=["POST"]),
+        Route("/api/network", api_set_network, methods=["POST"]),
         Route("/api/files", api_list_files, methods=["GET"]),
         Route("/api/files/attach", api_attach_file, methods=["POST"]),
         Route("/api/files/upload", api_upload_file, methods=["POST"]),

@@ -722,3 +722,384 @@ async def test_worker_prompt_shares_static_prefix_and_isolates_read_images_and_f
     tool_ends = [p for ev, p in emitted if ev == "tool_end"]
     assert len(tool_ends) == 1
     assert tool_ends[0]["artifact_ids"] == ["art_abcdef0123456789"]
+
+
+@pytest.mark.asyncio
+async def test_async_worker_smart_detach_checkpoint_stop_resume_and_no_outer_timeout(
+    tmp_path: Path, agent_paths: AgentPaths
+) -> None:
+    """Verify Smart Async detach, 150s-style checkpoint alerts, mid-turn detach, stop+resume, and chief_router tool_timeout=None."""
+    from personal_agent.orchestrator import create_worker_tools
+
+    # 1. chief_router mounts check_worker + stop_worker and disables outer RunLimits.tool_timeout
+    rt = AgentRuntime(
+        cwd=tmp_path,
+        paths=agent_paths,
+        provider=ScriptedProvider([]),
+        model="mock-model",
+        allow_shell=True,
+        tool_role="chief_router",
+    )
+    try:
+        names = {n for n, _ in rt.list_tools()}
+        assert {"run_worker", "check_worker", "stop_worker"}.issubset(names)
+        assert rt._agent is not None
+        assert rt._agent.limits.tool_timeout is None
+    finally:
+        await rt.aclose()
+
+    # 2. Smart Async: fast worker returns inline (0 callbacks); slow worker detaches, emits checkpoint, then completes
+    updates: list[tuple[str, dict[str, Any]]] = []
+    release_slow = asyncio.Event()
+    seq = 0
+
+    def _next_idx() -> int:
+        nonlocal seq
+        seq += 1
+        return seq
+
+    class _TimedProvider:
+        async def stream(self, request: Any, cancel: Any = None) -> Any:
+            all_text = " ".join(str(getattr(m, "content", "")) for m in request.messages)
+            last = str(getattr(request.messages[-1], "content", ""))
+            if "RESUME_AFTER_STOP" in last:
+                yield ModelEvent.done(AssistantMessage.text(f"resumed ok (msgs={len(request.messages)})"))
+                return
+            if "SLOW_TASK" in all_text:
+                await release_slow.wait()
+                yield ModelEvent.done(AssistantMessage.text("slow finished ok"))
+                return
+            if "STOP_ME_TASK" in all_text:
+                # First step completes a tool call so partial state is non-empty, then hangs on step 2
+                if len(request.messages) <= 2:
+                    yield ModelEvent.done(
+                        AssistantMessage(
+                            [ToolCall("tc_step1", "echo_tool", {"msg": "step1"})],
+                            stop_reason="tool_use",
+                        )
+                    )
+                    return
+                await asyncio.sleep(60.0)
+                yield ModelEvent.done(AssistantMessage.text("never reached"))
+                return
+            yield ModelEvent.done(AssistantMessage.text("fast inline ok"))
+
+    @tool
+    async def echo_tool(msg: str) -> str:
+        return f"echo:{msg}"
+
+    mgr, tools = create_worker_tools(
+        cwd=tmp_path,
+        get_provider_and_model=lambda: (_TimedProvider(), "mock", "off"),
+        next_subagent_index=_next_idx,
+        on_subagent_event=lambda _ev: None,
+        build_worker_tools=lambda _gate, _mcp: [echo_tool],
+        grace_wait_seconds=0.06,
+        checkpoint_interval_seconds=0.05,
+        on_worker_update=lambda kind, payload: updates.append((kind, payload)),
+    )
+    run_worker, check_worker, stop_worker = tools
+
+    try:
+        # 2a. Fast Worker completes inside grace window -> inline "done", zero background updates
+        fast_res = json.loads(
+            await run_worker.execute({"tasks": [{"title": "快任务", "prompt": "FAST_TASK"}]}, None)
+        )
+        assert fast_res[0]["status"] == "done"
+        assert fast_res[0]["result"] == "fast inline ok"
+        assert updates == []
+
+        # 2a-bis. Explicit wait=True does NOT emit stale checkpoints even if runtime exceeds checkpoint_interval_seconds
+        release_slow.clear()
+        updates_before = len(updates)
+
+        async def _release_soon() -> None:
+            await asyncio.sleep(0.09)  # > checkpoint_interval_seconds (0.05s)
+            release_slow.set()
+
+        rel_task = asyncio.create_task(_release_soon())
+        blocking_res = json.loads(
+            await run_worker.execute(
+                {"tasks": [{"title": "显式等待任务", "prompt": "SLOW_TASK"}], "wait": True},
+                None,
+            )
+        )
+        await rel_task
+        assert blocking_res[0]["status"] == "done"
+        assert len(updates) == updates_before  # 0 stale checkpoints emitted while wait=True!
+
+        # 2b. Slow Worker exceeds grace window -> detaches into background WITHOUT cancelling, fires checkpoint & completed
+        release_slow.clear()
+        slow_res = json.loads(
+            await run_worker.execute({"tasks": [{"title": "慢任务", "prompt": "SLOW_TASK"}]}, None)
+        )
+        assert slow_res[0]["status"] == "running_in_background"
+        slow_id = slow_res[0]["worker_id"]
+        assert mgr.has_running_workers()
+
+        # Wait for at least one checkpoint callback
+        for _ in range(40):
+            if any(k == "checkpoint" and p["worker_id"] == slow_id for k, p in updates):
+                break
+            await asyncio.sleep(0.02)
+        assert any(k == "checkpoint" and p["worker_id"] == slow_id for k, p in updates)
+
+        # check_worker reports live running status
+        chk = json.loads(await check_worker.execute({"worker_id": slow_id}, None))
+        assert chk["found"] is True
+        assert chk["worker"]["status"] == "running"
+        assert chk["worker"]["checkpoints_sent"] >= 1
+
+        # Release the slow worker -> finishes cleanly and emits "completed"
+        release_slow.set()
+        for _ in range(40):
+            if any(k == "completed" and p["worker_id"] == slow_id for k, p in updates):
+                break
+            await asyncio.sleep(0.02)
+        completed_events = [p for k, p in updates if k == "completed" and p["worker_id"] == slow_id]
+        assert len(completed_events) == 1
+        assert completed_events[0]["status"] == "done"
+        assert completed_events[0]["result"] == "slow finished ok"
+
+        # 2c. Mid-turn detach_waiting_calls() immediately releases waiting run_worker without killing Worker
+        release_slow.clear()
+        mgr.grace_wait_seconds = 10.0  # Long grace window that would otherwise block
+        dispatch_task = asyncio.create_task(
+            run_worker.execute({"tasks": [{"title": "插话剥离", "prompt": "SLOW_TASK"}]}, None)
+        )
+        await asyncio.sleep(0.03)
+        detached_count = mgr.detach_waiting_calls()
+        assert detached_count == 1
+        detached_res = json.loads(await asyncio.wait_for(dispatch_task, timeout=1.0))
+        assert detached_res[0]["status"] == "running_in_background"
+        assert mgr.has_running_workers()
+        release_slow.set()
+        await asyncio.sleep(0.05)
+
+        # 2d. stop_worker terminates stuck Worker cleanly, preserves sanitized resumable state, and continue_worker_id succeeds
+        mgr.grace_wait_seconds = 0.05
+        stuck_res = json.loads(
+            await run_worker.execute({"tasks": [{"title": "卡住任务", "prompt": "STOP_ME_TASK"}]}, None)
+        )
+        assert stuck_res[0]["status"] == "running_in_background"
+        stuck_id = stuck_res[0]["worker_id"]
+        await asyncio.sleep(0.04)  # Let step 1 complete
+        stop_out = json.loads(
+            await stop_worker.execute({"worker_id": stuck_id, "reason": "stalled on step 2"}, None)
+        )
+        assert stop_out["stopped"] is True
+        assert stop_out["worker"]["status"] == "stopped"
+        assert stop_out["resumable"] is True
+
+        # Resume the stopped Worker via continue_worker_id
+        mgr.grace_wait_seconds = 2.0
+        resumed = json.loads(
+            await run_worker.execute(
+                {
+                    "tasks": [
+                        {
+                            "title": "续跑卡住任务",
+                            "prompt": "RESUME_AFTER_STOP",
+                            "continue_worker_id": stuck_id,
+                        }
+                    ]
+                },
+                None,
+            )
+        )
+        assert resumed[0]["status"] == "done"
+        assert resumed[0]["worker_id"] == stuck_id
+        assert "resumed ok" in resumed[0]["result"]
+    finally:
+        release_slow.set()
+        await mgr.aclose()
+
+
+@pytest.mark.asyncio
+async def test_allow_fake_ip_config_api_and_web_fetch_opt_in(
+    tmp_path: Path, agent_paths: AgentPaths
+) -> None:
+    """allow_fake_ip defaults to False, persists via POST /api/network, permits 198.18.0.0/15, and still blocks loopback/RFC1918."""
+    import httpx
+    from personal_agent.config import load_config
+    from personal_agent.server.app import ServerConfig, create_server_app
+    from personal_agent.web_tools import create_web_tools
+
+    async def _fake_dns(host: str, _port: int) -> list[str]:
+        if host == "fakeip.example.com":
+            return ["198.18.0.219"]
+        if host == "loopback.example.com":
+            return ["127.0.0.1"]
+        if host == "lan.example.com":
+            return ["10.0.0.5"]
+        return ["93.184.216.34"]
+
+    def _mock_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, text="<html><body><h1>OK via Fake-IP</h1></body></html>", headers={"content-type": "text/html"})
+
+    rt = AgentRuntime(
+        cwd=tmp_path,
+        paths=agent_paths,
+        provider=ScriptedProvider([]),
+        model="mock-model",
+        allow_shell=True,
+        tool_role="chief_router",
+        web_transport=httpx.MockTransport(_mock_handler),
+        web_dns_resolver=_fake_dns,
+    )
+    app = create_server_app(rt, config=ServerConfig(token="test-tok"))
+    headers = {"Authorization": "Bearer test-tok"}
+
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8765"
+        ) as client:
+            st0 = (await client.get("/api/status", headers=headers)).json()
+            assert st0["allow_fake_ip"] is False
+
+            # Default False -> 198.18.0.219 is blocked
+            web_fetch = create_web_tools(
+                transport=httpx.MockTransport(_mock_handler),
+                dns_resolver=_fake_dns,
+                allow_fake_ip=lambda: True if rt.config.allow_fake_ip else None,
+            )[0]
+            with pytest.raises(PermissionError, match="198.18.0.0/15"):
+                await web_fetch.execute({"url": "https://fakeip.example.com/"}, None)
+
+            # Invalid non-bool payload rejected with 400
+            bad = await client.post("/api/network", headers=headers, json={"allow_fake_ip": "yes"})
+            assert bad.status_code == 400
+
+            # Toggle True via API -> persists in config.json & takes effect immediately
+            r_on = await client.post("/api/network", headers=headers, json={"allow_fake_ip": True})
+            assert r_on.status_code == 200
+            assert r_on.json() == {"allow_fake_ip": True}
+            assert load_config(agent_paths).allow_fake_ip is True
+            st1 = (await client.get("/api/status", headers=headers)).json()
+            assert st1["allow_fake_ip"] is True
+
+            # Now 198.18.0.219 succeeds while loopback & RFC1918 remain strictly blocked!
+            ok_out = await web_fetch.execute({"url": "https://fakeip.example.com/"}, None)
+            assert "OK via Fake-IP" in ok_out
+            with pytest.raises(PermissionError, match="non-public address"):
+                await web_fetch.execute({"url": "https://loopback.example.com/"}, None)
+            with pytest.raises(PermissionError, match="non-public address"):
+                await web_fetch.execute({"url": "https://lan.example.com/"}, None)
+    finally:
+        await rt.aclose()
+
+
+@pytest.mark.asyncio
+async def test_server_midturn_chat_detaches_worker_and_delivers_completion_followup(
+    tmp_path: Path, agent_paths: AgentPaths
+) -> None:
+    """Mid-turn user message detaches waiting run_worker into background, gets immediate reply, then background Worker auto-delivers result."""
+    import httpx
+    from personal_agent.server.app import ServerConfig, create_server_app
+
+    worker_started = asyncio.Event()
+    release_worker = asyncio.Event()
+    router_replies: list[str] = []
+
+    class _EndToEndProvider:
+        async def stream(self, request: Any, cancel: Any = None) -> Any:
+            sys_p = str(getattr(request, "system_prompt", "") or "")
+            msgs = list(getattr(request, "messages", []) or [])
+            if not sys_p and msgs and isinstance(msgs[0], SystemMessage):
+                sys_p = str(msgs[0].content)
+            last_text = str(getattr(msgs[-1], "content", ""))
+
+            if "isolated execution Worker" in sys_p:
+                worker_started.set()
+                await release_worker.wait()
+                yield ModelEvent.done(AssistantMessage.text("BACKGROUND_REPORT_READY"))
+                return
+
+            # Router calls
+            if "[System: Background Worker Update]" in last_text:
+                reply = "后台任务完成了：BACKGROUND_REPORT_READY"
+                router_replies.append(reply)
+                yield ModelEvent.done(AssistantMessage.text(reply))
+                return
+            if "长调研" in last_text:
+                yield ModelEvent.done(
+                    AssistantMessage(
+                        [ToolCall(f"rw_{len(msgs)}", "run_worker", {"tasks": [{"title": "长调研", "prompt": "查资料"}]})],
+                        stop_reason="tool_use",
+                    )
+                )
+                return
+            reply = "收到你的插话，任务已转入后台继续跑，先回答你的新问题。"
+            router_replies.append(reply)
+            yield ModelEvent.done(AssistantMessage.text(reply))
+
+    rt = AgentRuntime(
+        cwd=tmp_path,
+        paths=agent_paths,
+        provider=_EndToEndProvider(),
+        model="mock-model",
+        allow_shell=True,
+        tool_role="chief_router",
+    )
+    app = create_server_app(rt, config=ServerConfig(token="tok-e2e"))
+    headers = {"Authorization": "Bearer tok-e2e"}
+
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8765"
+        ) as client:
+            bots = (await client.get("/api/bots", headers=headers)).json()["bots"]
+            bot_id = bots[0]["id"]
+
+            # 1. Start Turn 1 (dispatches Worker that waits on release_worker)
+            r1 = await client.post("/api/chat/send", headers=headers, json={"bot_id": bot_id, "message": "帮我做个长调研"})
+            assert r1.status_code == 202
+            await asyncio.wait_for(worker_started.wait(), timeout=2.0)
+
+            # 2. User sends a second message while Worker is still running -> immediately detaches Worker & steers!
+            r2 = await client.post("/api/chat/send", headers=headers, json={"bot_id": bot_id, "message": "顺便问下今天天气"})
+            assert r2.status_code == 202
+            r2_json = r2.json()
+            assert r2_json["status"] == "steered"
+            assert r2_json["detached_workers"] == 1
+
+            # Wait for Router Turn 1 to finish immediately while Worker is still running in background
+            for _ in range(60):
+                if any("先回答你的新问题" in x for x in router_replies):
+                    break
+                await asyncio.sleep(0.02)
+            assert any("先回答你的新问题" in x for x in router_replies)
+            assert rt.has_running_workers()
+
+            # 3. Release background Worker -> automatically triggers follow-up Router turn delivering result!
+            release_worker.set()
+            for _ in range(80):
+                if any("BACKGROUND_REPORT_READY" in x for x in router_replies):
+                    bots_now = (await client.get("/api/bots", headers=headers)).json()["bots"]
+                    if not bots_now[0].get("busy"):
+                        break
+                await asyncio.sleep(0.02)
+            assert any("BACKGROUND_REPORT_READY" in x for x in router_replies)
+
+            # 4. User clicking Stop (/api/chat/abort) stops running Workers instead of detaching them into background
+            worker_started.clear()
+            release_worker.clear()
+            replies_before_abort = len(router_replies)
+            r3 = await client.post("/api/chat/send", headers=headers, json={"bot_id": bot_id, "message": "再来一个长调研"})
+            assert r3.status_code == 202
+            assert r3.json()["status"] == "started"
+            await asyncio.wait_for(worker_started.wait(), timeout=2.0)
+
+            r_abort = await client.post("/api/chat/abort", headers=headers, json={"bot_id": bot_id})
+            assert r_abort.status_code == 200
+            abort_json = r_abort.json()
+            assert abort_json["aborted"] is True
+            assert abort_json["stopped_workers"] == 1
+            assert not rt.has_running_workers()
+            release_worker.set()
+            await asyncio.sleep(0.08)
+            # No spurious post-abort background completion follow-up turn!
+            assert len(router_replies) == replies_before_abort
+    finally:
+        release_worker.set()
+        await rt.aclose()
