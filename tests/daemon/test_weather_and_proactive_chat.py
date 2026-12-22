@@ -335,3 +335,87 @@ async def test_weather_http_api_location_and_proactive_daily_greeting_and_briefi
     finally:
         await app.state.briefing_scheduler.aclose()
         await rt.aclose()
+
+
+@pytest.mark.asyncio
+async def test_briefing_scheduler_rejects_limit_reached_preamble_as_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Briefing Worker hitting max_model_requests after a step-1 preamble MUST fail instead of pushing the preamble as 'done'."""
+    from pi_python import TextContent, ToolCall
+    from personal_agent.feeds import briefings as briefings_mod
+    from personal_agent.feeds.briefings import BriefingScheduler
+
+    monkeypatch.setattr(briefings_mod, "BRIEFING_MAX_MODEL_REQUESTS", 2)
+
+    class _AlwaysToolCallProvider:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def stream(self, request: Any, cancel: Any = None) -> Any:
+            self.calls += 1
+            if self.calls == 1:
+                yield ModelEvent.done(
+                    AssistantMessage(
+                        [
+                            TextContent("我会先加载浏览器技能，然后再开始抓取各个来源。"),
+                            ToolCall("tc_1", "read_skill", {"name": "ego-browser"}),
+                        ],
+                        stop_reason="tool_use",
+                    )
+                )
+                return
+            yield ModelEvent.done(
+                AssistantMessage(
+                    [ToolCall(f"tc_{self.calls}", "read_skill", {"name": "ego-browser"})],
+                    stop_reason="tool_use",
+                )
+            )
+
+    paths = AgentPaths(home=tmp_path / "pa-home")
+    rt = AgentRuntime(
+        cwd=tmp_path,
+        paths=paths,
+        provider=_AlwaysToolCallProvider(),
+        model="mock-model",
+        allow_shell=False,
+        permission_mode="turbo",
+        tool_role="chief_router",
+    )
+    delivered_notifs: list[Any] = []
+
+    class _CapNotifier:
+        name = "capture"
+
+        async def send(self, notif: Any) -> Any:
+            delivered_notifs.append(notif)
+            return None
+
+    scheduler = BriefingScheduler(
+        runtime=rt,
+        daemon_store=rt.daemon_store,
+        feeds_config_path=paths.feeds_config_path,
+        get_target_session_id=lambda: rt.session.id,
+        notifiers=[_CapNotifier()],  # type: ignore[list-item]
+    )
+    job = BriefingJobConfig(
+        id="ai-morning",
+        name="AI 早报",
+        schedule_kind="daily",
+        time_of_day="07:00",
+        delivery_mode="proactive_chat",
+        content="TLDR AI、OpenAI News",
+    )
+    try:
+        started, task = scheduler.trigger_job(job, slot="2026-12-22", reason="schedule")
+        assert started is True
+        outcome = await task
+        assert outcome["status"] == "failed"
+        assert "limit_reached" in outcome["error"]
+        assert delivered_notifs == []
+        state = scheduler.get_job_state("ai-morning")
+        assert state["last_status"] == "failed"
+        assert state["last_slot"] == ""  # Never falsely marked done!
+    finally:
+        await scheduler.aclose()
+        await rt.aclose()

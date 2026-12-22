@@ -1103,3 +1103,131 @@ async def test_server_midturn_chat_detaches_worker_and_delivers_completion_follo
     finally:
         release_worker.set()
         await rt.aclose()
+
+
+@pytest.mark.asyncio
+async def test_worker_step_budget_soft_landing_and_browser_run_api_error_hint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Workers receive KV-safe soft-landing advisories near max_model_requests, and browser_run hints read_skill on JS API errors."""
+    from personal_agent.orchestrator import create_worker_tools
+
+    seen_last_tool_texts: list[str] = []
+    earlier_msg_snapshots: list[list[str]] = []
+
+    class _BudgetAwareProvider:
+        def __init__(self) -> None:
+            self.step = 0
+
+        async def stream(self, request: Any, cancel: Any = None) -> Any:
+            self.step += 1
+            msgs = list(request.messages)
+            earlier_msg_snapshots.append([str(getattr(m, "content", "")) for m in msgs[:-1]])
+            last_txt = ""
+            if isinstance(msgs[-1], ToolResultMessage):
+                last_txt = "\n".join(getattr(b, "text", "") for b in msgs[-1].content)
+                seen_last_tool_texts.append(last_txt)
+            if "FINAL STEP" in last_txt:
+                yield ModelEvent.done(AssistantMessage.text("软着陆成功：已汇总前序抓取的全部结论。"))
+                return
+            yield ModelEvent.done(
+                AssistantMessage(
+                    [ToolCall(f"tc_{self.step}", "ping_tool", {"n": self.step})],
+                    stop_reason="tool_use",
+                )
+            )
+
+    @tool
+    async def ping_tool(n: int) -> str:
+        return f"pong:{n}"
+
+    mgr, tools = create_worker_tools(
+        cwd=tmp_path,
+        get_provider_and_model=lambda: (_BudgetAwareProvider(), "mock", "off"),
+        next_subagent_index=lambda: 1,
+        on_subagent_event=lambda _ev: None,
+        build_worker_tools=lambda _gate, _mcp: [ping_tool],
+        max_model_requests=5,
+        max_tool_calls=20,
+        grace_wait_seconds=None,
+        checkpoint_interval_seconds=None,
+    )
+    run_worker = tools[0]
+    try:
+        raw = await run_worker.execute({"tasks": [{"title": "软着陆测试", "prompt": "抓 10 个站"}]}, None)
+        rows = json.loads(raw)
+        assert rows[0]["status"] == "done"
+        assert "软着陆成功" in rows[0]["result"]
+        # Request #2..#4 saw Low remaining step budget; Request #5 saw FINAL STEP
+        assert any("Low remaining step budget" in t for t in seen_last_tool_texts)
+        assert any("FINAL STEP" in t for t in seen_last_tool_texts)
+        # Earlier tool results were never mutated (advisory only ever appears on the latest ToolResultMessage)
+        assert all("Runtime Step Budget Notice" not in s for s in earlier_msg_snapshots[-1])
+    finally:
+        await mgr.aclose()
+
+    # browser_run appends read_skill("ego-browser") hint on JS ReferenceError / TypeError
+    fake_bin = tmp_path / "ego-browser.exe"
+    fake_bin.write_text("stub", encoding="utf-8")
+    fake_status = BrowserStatus(
+        adapter="ego_lite",
+        display_name="Ego Lite",
+        installed=True,
+        connected=True,
+        skill_name="ego-browser",
+        skill_path=str(tmp_path),
+        binary_path=str(fake_bin),
+        install_url="https://example.com",
+        hint="",
+    )
+
+    class _ErrStdin:
+        def write(self, _d: bytes) -> None:
+            pass
+
+        async def drain(self) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+    class _ErrStdout:
+        def __init__(self, payload: bytes) -> None:
+            self._buf = payload
+
+        async def read(self, _n: int = -1) -> bytes:
+            out = self._buf
+            self._buf = b""
+            return out
+
+    class _ErrProc:
+        def __init__(self) -> None:
+            self.pid = 99998
+            self.returncode = 1
+            self.stdin = _ErrStdin()
+            self.stdout = _ErrStdout(b"ReferenceError: browser is not defined\n")
+
+        async def wait(self) -> int:
+            return 1
+
+    async def _fake_err_exec(*_args: Any, **_kwargs: Any) -> _ErrProc:
+        return _ErrProc()
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _fake_err_exec)
+    monkeypatch.setattr("personal_agent.browser.tools._windows_job", lambda _pid: (lambda _term: None))
+
+    btools = create_browser_tools(
+        registry=BrowserRegistry(),
+        get_config=lambda: BrowserConfig(adapter="ego_lite", skill_path=str(tmp_path)),
+        on_connect=lambda _cfg: fake_status,
+        on_disconnect=lambda: fake_status,
+        permission_gate=PermissionGate(mode="turbo"),
+        include_manage_tool=False,
+        include_run_tool=True,
+        cwd=tmp_path,
+        get_status=lambda **_kw: fake_status,
+    )
+    out = await btools[0].execute({"script": "await browser.newPage()"}, None)
+    assert "exit_code=1" in out
+    assert "ReferenceError: browser is not defined" in out
+    assert 'read_skill(name="ego-browser")' in out

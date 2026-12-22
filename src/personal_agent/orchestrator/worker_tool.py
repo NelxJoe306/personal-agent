@@ -30,7 +30,7 @@ from pi_python import (
 from pi_python.estimate import estimate_message_tokens
 
 from ..permissions import PermissionGate, redact_audit_text
-from ..runtime_ext import annotate_tool_stall_advisory
+from ..runtime_ext import annotate_step_budget_advisory, annotate_tool_stall_advisory
 from ..runtime_prompt import _detect_os_desc
 from .models import SubagentEvent, SubagentEventCallback
 from .subagent import _extract_assistant_text, _extract_thinking_text, _short_tool_arg
@@ -789,9 +789,21 @@ class WorkerManager:
                 attempt=attempt,
             )
 
+        requests_used = 0
+
         def _transform_worker_context(messages: list[Message], *_args: Any) -> list[Message]:
+            nonlocal requests_used
             compacted = compaction.transform(messages, on_compacted=_on_compacted)
-            return annotate_tool_stall_advisory(compacted)
+            advised = annotate_tool_stall_advisory(compacted)
+            budgeted = annotate_step_budget_advisory(
+                advised,
+                requests_used=requests_used,
+                max_model_requests=self.max_model_requests,
+                tool_calls_used=worker.tool_calls,
+                max_tool_calls=self.max_tool_calls,
+            )
+            requests_used += 1
+            return budgeted
 
         def _capture_partial_state() -> None:
             if child is None:
