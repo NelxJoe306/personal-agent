@@ -282,13 +282,13 @@ export const MessageTurn = React.memo(function MessageTurn({
                         : "rounded-2xl rounded-bl-sm"
                     }`}
                   >
-                    {/* Hover Copy Actions */}
+                    {/* Hover Copy Actions (anchored above the top-right rim so it never overlaps first-line text) */}
                     {segmentText && (
-                      <div className="absolute right-2.5 top-2.5 flex items-center gap-1 opacity-0 transition group-hover/bubble:opacity-100">
+                      <div className="absolute -top-3 right-2.5 z-10 flex items-center gap-1 opacity-0 transition group-hover/bubble:opacity-100">
                         <button
                           type="button"
                           onClick={() => handleCopyText(segKey, segmentText)}
-                          className="inline-flex items-center gap-1 rounded-lg bg-[#0e1621]/85 px-2 py-1 text-[11px] text-[#8ea1b5] ring-1 ring-white/10 backdrop-blur-sm transition hover:bg-[#22303c] hover:text-white"
+                          className="inline-flex items-center gap-1 rounded-lg bg-[#131d29] px-2 py-0.5 text-[11px] text-[#9fb2c5] shadow-md ring-1 ring-white/15 transition hover:bg-[#22303c] hover:text-white"
                           title={isMulti ? "复制本段" : "复制回复"}
                         >
                           {copiedKey === segKey ? (
@@ -307,7 +307,7 @@ export const MessageTurn = React.memo(function MessageTurn({
                           <button
                             type="button"
                             onClick={() => handleCopyText("full", turn.assistantText)}
-                            className="inline-flex items-center gap-1 rounded-lg bg-[#0e1621]/85 px-2 py-1 text-[11px] text-[#8ea1b5] ring-1 ring-white/10 backdrop-blur-sm transition hover:bg-[#22303c] hover:text-white"
+                            className="inline-flex items-center gap-1 rounded-lg bg-[#131d29] px-2 py-0.5 text-[11px] text-[#9fb2c5] shadow-md ring-1 ring-white/15 transition hover:bg-[#22303c] hover:text-white"
                             title="复制整轮回复全文"
                           >
                             {copiedKey === "full" ? (

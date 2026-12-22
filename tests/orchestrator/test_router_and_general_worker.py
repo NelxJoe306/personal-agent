@@ -1231,3 +1231,69 @@ async def test_worker_step_budget_soft_landing_and_browser_run_api_error_hint(
     assert "exit_code=1" in out
     assert "ReferenceError: browser is not defined" in out
     assert 'read_skill(name="ego-browser")' in out
+
+
+@pytest.mark.asyncio
+async def test_worker_no_hard_step_cutoff_and_step_milestone_checkpoint(tmp_path: Path) -> None:
+    """Default WorkerManager has no hard 40-step cutoff and emits step-milestone checkpoints for Router judgment."""
+    from personal_agent.orchestrator import create_worker_tools
+
+    updates: list[tuple[str, dict[str, Any]]] = []
+    done_ev = asyncio.Event()
+
+    def _on_update(kind: str, payload: dict[str, Any]) -> None:
+        updates.append((kind, payload))
+        if kind == "completed":
+            done_ev.set()
+
+    class _SixStepProvider:
+        def __init__(self) -> None:
+            self.step = 0
+
+        async def stream(self, request: Any, cancel: Any = None) -> Any:
+            self.step += 1
+            if self.step < 6:
+                await asyncio.sleep(0.01)
+                yield ModelEvent.done(
+                    AssistantMessage(
+                        [ToolCall(f"s_{self.step}", "tick", {"n": self.step})],
+                        stop_reason="tool_use",
+                    )
+                )
+                return
+            yield ModelEvent.done(AssistantMessage.text("6步任务顺利完成并已落盘"))
+
+    @tool
+    async def tick(n: int) -> str:
+        return f"tick:{n}"
+
+    mgr, tools = create_worker_tools(
+        cwd=tmp_path,
+        get_provider_and_model=lambda: (_SixStepProvider(), "mock", "off"),
+        next_subagent_index=lambda: 1,
+        on_subagent_event=lambda _ev: None,
+        build_worker_tools=lambda _gate, _mcp: [tick],
+        grace_wait_seconds=0.0,
+        checkpoint_interval_seconds=60.0,
+        checkpoint_step_interval=3,
+        on_worker_update=_on_update,
+    )
+    assert mgr.max_model_requests is None
+    assert mgr.max_tool_calls is None
+    run_worker = tools[0]
+    try:
+        raw = await run_worker.execute({"tasks": [{"title": "多步抓取", "prompt": "抓6条"}], "wait": False}, None)
+        rows = json.loads(raw)
+        assert rows[0]["status"] == "running_in_background"
+        await asyncio.wait_for(done_ev.wait(), timeout=3.0)
+
+        step_cps = [p for k, p in updates if k == "checkpoint" and p.get("trigger") == "steps"]
+        assert len(step_cps) >= 1
+        assert step_cps[0]["reference_steps"] == 3
+        assert step_cps[0]["steps_done"] >= 3
+        completed = [p for k, p in updates if k == "completed"]
+        assert len(completed) == 1
+        assert completed[0]["status"] == "done"
+        assert "6步任务顺利完成" in completed[0]["result"]
+    finally:
+        await mgr.aclose()

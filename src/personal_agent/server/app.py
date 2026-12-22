@@ -139,18 +139,24 @@ def create_server_app(
         recent_str = ", ".join(str(x) for x in recent[-6:]) if recent else "(none)"
         if kind == "checkpoint":
             cp_num = payload.get("checkpoint_number", 1)
-            ref_s = payload.get("reference_seconds", 150.0)
+            trigger = str(payload.get("trigger") or "time")
             streaming = bool(payload.get("streaming_active", False))
+            if trigger == "steps":
+                ref_steps = payload.get("reference_steps", 30)
+                cp_header = f"Background Worker {ref_steps}-Step Milestone Checkpoint (#{cp_num}):"
+            else:
+                ref_s = payload.get("reference_seconds", 150.0)
+                cp_header = f"Background Worker {ref_s}s Progress Checkpoint (#{cp_num}):"
             return (
                 "[System: Background Worker Update]\n"
-                f"Background Worker {ref_s}s Progress Checkpoint (#{cp_num}):\n"
+                f"{cp_header}\n"
                 f"- worker_id: {wid}\n"
                 f"- title: {title}\n"
                 f"- elapsed_s: {elapsed}s | idle_s: {idle}s | streaming_active: {streaming}\n"
                 f"- steps_done: {steps} | tool_calls: {tools}\n"
                 f"- recent_actions: {recent_str}\n\n"
-                "Evaluate whether this Worker is making healthy progress or stuck/looping:\n"
-                f'- If stuck, looping, or off-track, call `stop_worker(worker_id="{wid}", reason=...)` now and explain to the user what happened.\n'
+                "Workers have NO hard wall-clock or step cutoff — YOU decide whether to let it continue or stop it:\n"
+                f'- If stuck, looping, or burning steps without real progress, call `stop_worker(worker_id="{wid}", reason=...)` now (partial state is preserved for `continue_worker_id`) and explain to the user.\n'
                 "- If making healthy progress (active streaming or recent non-repeating actions), do NOT stop it; give the user a 1-sentence progress update and let it continue."
             )
         status = str(payload.get("status") or "done")
