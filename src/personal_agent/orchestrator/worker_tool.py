@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 import re
+import shutil
 import sys
 import time
 from collections import OrderedDict, deque
@@ -44,6 +45,9 @@ MAX_RECENT_WORKERS = 16
 DEFAULT_WORKER_GRACE_WAIT_SECONDS = 15.0
 DEFAULT_WORKER_CHECKPOINT_SECONDS = 150.0
 DEFAULT_WORKER_CHECKPOINT_STEPS = 30
+WORKER_CHECKPOINT_IDLE_ALERT_SECONDS = 60.0
+WORKER_CHECKPOINT_LONG_CHECKIN_EVERY = 4
+WORKER_SCRATCH_DIRNAME = ".pa-scratch"
 
 WORKER_COMPACTION_THRESHOLD_TOKENS = 200_000
 WORKER_COMPACTION_KEEP_RECENT_STEPS = 4
@@ -79,11 +83,89 @@ WORKER_FORBIDDEN_TOOLS: frozenset[str] = frozenset(
         "list_pending_approvals",
         "propose_approval",
         "save_checkpoint",
+        "manage_memory",
         "search_ledger",
         "fetch_messages",
         "read_attached_file",
     }
 )
+
+
+def checkpoint_needs_router_decision(payload: dict[str, Any]) -> bool:
+    """Decide whether a Worker checkpoint warrants waking the main Router LLM vs silent UI-only progress.
+
+    Always wakes on step milestones (e.g. every 30 steps), stall/inactivity, repetitive loops,
+    error bursts, or periodic long-running check-ins (every 4th time checkpoint = 10 min).
+    Healthy periodic time heartbeats stay UI-only to avoid burning main-context cache tokens and chat spam.
+    """
+    trigger = str(payload.get("trigger") or "time").strip().lower()
+    if trigger == "steps":
+        return True
+    idle_s = float(payload.get("idle_s") or 0.0)
+    streaming = bool(payload.get("streaming_active", False))
+    if not streaming and idle_s >= WORKER_CHECKPOINT_IDLE_ALERT_SECONDS:
+        return True
+    recent = [str(x).strip() for x in (payload.get("recent_actions") or []) if str(x).strip()]
+    if recent:
+        tail6 = recent[-6:]
+        err_count = sum(
+            1 for item in tail6 if "[error]" in item or item.endswith(" error") or "(error)" in item
+        )
+        if err_count >= 3:
+            return True
+        if len(recent) >= 3 and len(set(recent[-3:])) == 1:
+            return True
+        if len(recent) >= 4 and len(set(recent[-4:])) <= 2:
+            return True
+    cp_num = int(payload.get("checkpoint_number") or 0)
+    if cp_num > 0 and cp_num % WORKER_CHECKPOINT_LONG_CHECKIN_EVERY == 0:
+        return True
+    return False
+
+
+def _dir_latest_mtime(path: Path) -> float:
+    latest = path.stat().st_mtime
+    for root, dirs, files in os.walk(path, followlinks=False):
+        root_p = Path(root)
+        for name in (*dirs, *files):
+            try:
+                st = (root_p / name).lstat()
+                if st.st_mtime > latest:
+                    latest = st.st_mtime
+            except OSError:
+                continue
+    return latest
+
+
+def prune_worker_scratch(
+    cwd: Path,
+    *,
+    max_age_days: float = 7.0,
+    keep_worker_ids: set[str] | frozenset[str] = frozenset(),
+    now: float | None = None,
+) -> int:
+    """Remove expired `wrk_*` temp directories inside `<cwd>/.pa-scratch/` without ever touching user files."""
+    scratch_root = cwd.resolve() / WORKER_SCRATCH_DIRNAME
+    if not scratch_root.exists() or scratch_root.is_symlink() or scratch_root.is_junction() or not scratch_root.is_dir():
+        return 0
+    cutoff = (time.time() if now is None else float(now)) - max(0.0, float(max_age_days)) * 86400.0
+    removed = 0
+    for child in list(scratch_root.iterdir()):
+        if not child.name.startswith("wrk_") or child.name in keep_worker_ids:
+            continue
+        if child.is_symlink() or child.is_junction() or not child.is_dir():
+            continue
+        try:
+            latest_mtime = _dir_latest_mtime(child)
+        except OSError:
+            continue
+        if latest_mtime <= cutoff:
+            try:
+                shutil.rmtree(child, ignore_errors=False)
+                removed += 1
+            except OSError:
+                continue
+    return removed
 
 
 def _msg_tokens(msg: Message) -> int:
@@ -650,6 +732,7 @@ class WorkerManager:
             snap["reference_seconds"] = round(self.checkpoint_interval_seconds, 1)
         elif trigger == "steps" and self.checkpoint_step_interval:
             snap["reference_steps"] = int(self.checkpoint_step_interval)
+        snap["needs_decision"] = checkpoint_needs_router_decision(snap)
         self._notify_update("checkpoint", snap)
 
     async def _watch_worker_checkpoints(self, worker: _ManagedWorker) -> None:
@@ -679,7 +762,9 @@ class WorkerManager:
             "- Be step-efficient: use native read/grep/glob/edit over shell commands; batch independent read-only calls in parallel; "
             "for scripted scans or analysis, write ONE complete script and run it once instead of iterating tiny scratch scripts (`_tmp1..N.py`).\n"
             "- Finish cleanly and promptly: once the deliverable is written and core facts/outputs are verified, stop immediately — "
-            "do NOT polish or re-edit the same markdown/report repeatedly, and remove temporary helper scripts before finishing.\n"
+            "do NOT polish or re-edit the same markdown/report repeatedly. Put ALL temporary helper scripts, raw scraped JSON/JSONL/HTML dumps, "
+            f"and intermediate debug screenshots inside the per-worker scratch dir (`{WORKER_SCRATCH_DIRNAME}/<worker_id>/` given in the task header) — "
+            "NEVER leave `_*.json`, `_*.py`, or debug `.png` clutter in the workspace root; write ONLY final user-facing deliverables to the workspace root or `reports/`.\n"
             "- Browser & Visuals: for ego-browser scripting, ALWAYS call `read_skill(name=\"ego-browser\")` once if unsure of the API "
             "(NEVER run `bash(\"ego-browser skill\")`), then execute scripts directly via `browser_run(script=...)` (no temporary `.mjs` files). "
             "When scraping multiple pages or listings, loop across items inside ONE `browser_run` script and save gathered data incrementally to the target file instead of burning 1 tool call per page. "
@@ -728,8 +813,11 @@ class WorkerManager:
         ]
         tool_list_summary = ", ".join(str(getattr(t, "name", "")) for t in worker_tools) or "(none)"
         child_system = self._build_child_system(tool_list_summary)
+        scratch_rel = f"{WORKER_SCRATCH_DIRNAME}/{worker_id}"
         effective_user_prompt = (
-            prompt_text if is_continuation else f"[Task: {effective_title}]\n{prompt_text}"
+            prompt_text
+            if is_continuation
+            else f"[Task: {effective_title}]\n[Scratch Temp Dir: {scratch_rel} (put raw dumps/temp scripts/debug shots here, NOT workspace root)]\n{prompt_text}"
         )
 
         streamed_thinking = False
