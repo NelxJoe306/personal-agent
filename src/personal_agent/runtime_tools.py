@@ -17,12 +17,13 @@ from .documents import (
 from .feeds import create_feeds_tools
 from .mail import create_mail_tools
 from .orchestrator import (
-    create_general_worker_tool,
     create_lightweight_subagent_tool,
     create_orchestrator_tools,
+    create_worker_tools,
 )
 from .runtime_prompt import PlanItem, _normalize_plan_status
 from .tools import _resolve_in_workspace, create_coding_tools
+from .weather import create_weather_tools
 from .web_tools import create_web_tools
 
 ToolRole = Literal["interactive", "chief_router", "coding_worker", "verifier", "router"]
@@ -44,6 +45,8 @@ BUILTIN_TOOL_NAMES: frozenset[str] = frozenset(
         "update_plan",
         "run_subagents",
         "run_worker",
+        "check_worker",
+        "stop_worker",
         "dispatch_coding_task",
         "get_task_status",
         "list_tasks",
@@ -54,6 +57,7 @@ BUILTIN_TOOL_NAMES: frozenset[str] = frozenset(
         "manage_browser",
         "browser_run",
         "manage_feeds",
+        "manage_weather",
         "share_image",
     }
 )
@@ -207,11 +211,13 @@ def assemble_builtin_tools(runtime: Any, *, role: ToolRole | None = None) -> lis
         bash_idle_timeout=runtime.timeouts.tool_idle_timeout,
         browser_run_available=browser_run_available,
     )
+    allow_fake_ip_getter = lambda: True if getattr(runtime.config, "allow_fake_ip", False) else None
     web_tools = create_web_tools(
         permission_gate=runtime.permissions,
         blobs=runtime.blobs,
         transport=runtime._web_transport,
         dns_resolver=runtime._web_dns_resolver,
+        allow_fake_ip=allow_fake_ip_getter,
     )
     if active_role == "verifier":
         readonly_coding = [t for t in coding if getattr(t, "permission_tier", "") == "read-only"]
@@ -299,6 +305,7 @@ def assemble_builtin_tools(runtime: Any, *, role: ToolRole | None = None) -> lis
             blobs=runtime.blobs,
             transport=runtime._web_transport,
             dns_resolver=runtime._web_dns_resolver,
+            allow_fake_ip=allow_fake_ip_getter,
         )
         worker_browser = (
             create_browser_tools(
@@ -334,14 +341,25 @@ def assemble_builtin_tools(runtime: Any, *, role: ToolRole | None = None) -> lis
                 mcp_tools.append(tool_obj)
         return [*builtins, *mcp_tools]
 
-    general_worker_tool = create_general_worker_tool(
-        cwd=runtime.cwd,
-        get_provider_and_model=lambda: (runtime._provider, runtime._model, runtime._thinking_level),
-        next_subagent_index=runtime._next_subagent_index,
-        on_subagent_event=runtime._emit_subagent_event,
-        build_worker_tools=_build_worker_tools,
-        permission_gate=runtime.permissions,
-    )
+    existing_mgr = getattr(runtime, "_worker_manager", None)
+    if existing_mgr is not None:
+        existing_mgr.rebind(
+            build_worker_tools=_build_worker_tools,
+            permission_gate=runtime.permissions,
+            on_worker_update=getattr(runtime, "_worker_update_callback", None),
+        )
+        worker_tools = existing_mgr.create_tools()
+    else:
+        worker_mgr, worker_tools = create_worker_tools(
+            cwd=runtime.cwd,
+            get_provider_and_model=lambda: (runtime._provider, runtime._model, runtime._thinking_level),
+            next_subagent_index=runtime._next_subagent_index,
+            on_subagent_event=runtime._emit_subagent_event,
+            build_worker_tools=_build_worker_tools,
+            permission_gate=runtime.permissions,
+            on_worker_update=getattr(runtime, "_worker_update_callback", None),
+        )
+        runtime._worker_manager = worker_mgr
     lightweight_subagent_tool = create_lightweight_subagent_tool(
         cwd=runtime.cwd,
         private_dir=runtime.paths.home,
@@ -369,6 +387,7 @@ def assemble_builtin_tools(runtime: Any, *, role: ToolRole | None = None) -> lis
         permission_gate=runtime.permissions,
         transport=runtime._web_transport,
         dns_resolver=runtime._web_dns_resolver,
+        allow_fake_ip=allow_fake_ip_getter,
         trigger_briefing_fn=lambda job: (
             runtime._briefing_trigger_hook(job)
             if getattr(runtime, "_briefing_trigger_hook", None) is not None
@@ -383,9 +402,15 @@ def assemble_builtin_tools(runtime: Any, *, role: ToolRole | None = None) -> lis
             else runtime.daemon_store.set_state(f"briefing_run:{jid}", "")
         ),
     )
+    weather_tools = create_weather_tools(
+        weather_service=runtime.weather_service,
+        get_cities=lambda: list(getattr(runtime.config, "weather_cities", [])),
+        save_cities=runtime.set_weather_cities,
+        permission_gate=runtime.permissions,
+    )
     if active_role == "chief_router":
         # Piro-bot Router role: user conversation, memory, email, quick file reads, browser status/connect,
-        # feeds management, screenshots, and Worker dispatch. Heavy/multi-step tools (bash/write/edit/glob/
+        # feeds & weather management, screenshots, and Worker dispatch. Heavy/multi-step tools (bash/write/edit/glob/
         # grep/web_fetch/browser_run) and ALL MCP tools live on isolated Workers so raw outputs never bloat the main chat.
         router_read = [t for t in coding if t.name == "read"]
         return [
@@ -394,7 +419,8 @@ def assemble_builtin_tools(runtime: Any, *, role: ToolRole | None = None) -> lis
             *mail_tools,
             *browser_tools,
             *feeds_tools,
-            general_worker_tool,
+            *weather_tools,
+            *worker_tools,
             *orchestrator_tools,
             *create_daemon_tools(runtime),
             create_share_image_tool(runtime),
@@ -408,7 +434,8 @@ def assemble_builtin_tools(runtime: Any, *, role: ToolRole | None = None) -> lis
         *mail_tools,
         *browser_tools,
         *feeds_tools,
-        general_worker_tool,
+        *weather_tools,
+        *worker_tools,
         lightweight_subagent_tool,
         *orchestrator_tools,
         *create_daemon_tools(runtime),

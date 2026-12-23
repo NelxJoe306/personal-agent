@@ -194,6 +194,8 @@ def create_browser_tools(
         """Execute an ego-browser Node.js ESM script directly via stdin (native UTF-8, quotes, and top-level await).
 
         ALWAYS prefer this tool over write(*.mjs) + bash('ego-browser nodejs ...') — no temporary .mjs files needed.
+        The runtime exposes the `ego` global (NOT Playwright `browser`/`page`); if unsure of `ego.*` / `ego.helpers.*`
+        methods, call `read_skill(name="ego-browser")` once first instead of probing globals by trial and error.
         """
         if not isinstance(script, str) or not script.strip():
             raise ValueError("script cannot be empty")
@@ -320,7 +322,22 @@ def create_browser_tools(
             if dropped_prefix and output and len(output) <= MAX_BASH_CHARS:
                 output = "[earlier output truncated to memory cap]\n" + output
             body = _truncate(output, MAX_BASH_CHARS, tail=True) if output else "(no output)"
-            return f"exit_code={proc.returncode}\n{body}"
+            api_hint = ""
+            if proc.returncode != 0 and any(
+                marker in output
+                for marker in (
+                    "ReferenceError:",
+                    "TypeError:",
+                    "is not defined",
+                    "is not a function",
+                    "Cannot read properties of undefined",
+                )
+            ):
+                api_hint = (
+                    '\n[Hint] Script failed with a JS API/symbol error. Do NOT guess ego-browser globals or helper names — '
+                    'call read_skill(name="ego-browser") once to check the exact API before calling browser_run again.'
+                )
+            return f"exit_code={proc.returncode}\n{body}{api_hint}"
 
     setattr(browser_run, "permission_tier", "shell-exec")
     tools_out.append(browser_run)

@@ -67,6 +67,8 @@ from .orchestrator import (
     SubagentEvent,
     SubagentEventCallback,
     SubprocessCodingExecutor,
+    WorkerManager,
+    WorkerUpdateCallback,
 )
 from .paths import AgentPaths
 from .permissions import (
@@ -116,6 +118,7 @@ from .storage import (
     SessionRecord,
 )
 from .tools import UndoEntry, WorkspaceUndoStack
+from .weather import MAX_WEATHER_CITIES, WeatherCityConfig, WeatherService
 
 logger = logging.getLogger(__name__)
 
@@ -198,6 +201,11 @@ class AgentRuntime(_RuntimeMemoryAndFilesMixin):
         self.mail_config: MailConfig = mail_config or load_mail_config(self.paths.mail_config_path)
         self.mail_store: MailStore = mail_store or MailStore(self.paths.mail_db_path, blobs=self.blobs)
         self.feeds_store: FeedsStore = FeedsStore(self.paths.feeds_db_path)
+        self.weather_service: WeatherService = WeatherService(
+            transport=self._web_transport,
+            dns_resolver=self._web_dns_resolver,
+            allow_fake_ip=lambda: True if getattr(self.config, "allow_fake_ip", False) else None,
+        )
         self._briefing_trigger_hook: Callable[[Any], dict[str, Any]] | None = None
         self._briefing_delete_hook: Callable[[str], None] | None = None
         self._mail_adapters: dict[str, MailAdapter] | None = dict(mail_adapters) if mail_adapters is not None else None
@@ -228,6 +236,8 @@ class AgentRuntime(_RuntimeMemoryAndFilesMixin):
         self._plan_listeners: list[Callable[[list[PlanItem]], Any]] = []
         self._subagent_listeners: list[SubagentEventCallback] = []
         self._subagent_seq: int = 0
+        self._worker_manager: WorkerManager | None = None
+        self._worker_update_callback: WorkerUpdateCallback | None = None
         self.active_bot_name: str = ""
         self.active_bot_persona: str = ""
         self.extensions = ExtensionRegistry()
@@ -721,6 +731,50 @@ class AgentRuntime(_RuntimeMemoryAndFilesMixin):
             self._rebuild_agent_tools()
         return validated
 
+    def set_allow_fake_ip(self, enabled: bool, *, persist: bool = True) -> bool:
+        val = bool(enabled)
+        self.config.allow_fake_ip = val
+        if persist:
+            def _save_fake_ip(cfg: AppConfig) -> bool:
+                cfg.allow_fake_ip = val
+                return True
+
+            self.config = update_config(self.paths, _save_fake_ip, initial=self.config)
+        return val
+
+    def set_weather_cities(
+        self, cities: list[WeatherCityConfig], *, persist: bool = True
+    ) -> list[WeatherCityConfig]:
+        cleaned = list(cities[:MAX_WEATHER_CITIES])
+        self.config.weather_cities = cleaned
+        if persist:
+            def _save_weather(cfg: AppConfig) -> bool:
+                cfg.weather_cities = list(cleaned)
+                return True
+
+            self.config = update_config(self.paths, _save_weather, initial=self.config)
+        return list(self.config.weather_cities)
+
+    def set_worker_update_callback(self, callback: WorkerUpdateCallback | None) -> None:
+        self._worker_update_callback = callback
+        if self._worker_manager is not None:
+            self._worker_manager.set_update_callback(callback)
+
+    def detach_waiting_workers(self) -> int:
+        if self._worker_manager is None:
+            return 0
+        return self._worker_manager.detach_waiting_calls()
+
+    def has_running_workers(self) -> bool:
+        if self._worker_manager is None:
+            return False
+        return self._worker_manager.has_running_workers()
+
+    async def stop_running_workers(self, reason: str = "stopped by user") -> int:
+        if self._worker_manager is None:
+            return 0
+        return await self._worker_manager.stop_all_running(reason=reason)
+
     def undo_last_edit(self) -> UndoEntry:
         return self.undo_stack.undo_last()
 
@@ -834,7 +888,9 @@ class AgentRuntime(_RuntimeMemoryAndFilesMixin):
             tools=self._tools,
             messages=list(messages) if messages else None,
             hooks=Hooks(transform_context=self._transform_context),
-            limits=self.timeouts.to_run_limits(),
+            limits=self.timeouts.to_run_limits(
+                disable_tool_timeout=(self.effective_tool_role == "chief_router")
+            ),
         )
         for listener in self._listeners:
             self._unsubscribes.append(self._agent.subscribe(listener))
@@ -1115,6 +1171,8 @@ class AgentRuntime(_RuntimeMemoryAndFilesMixin):
             reloaded_cfg = load_config(self.paths)
             self.config.extra_skill_paths = list(reloaded_cfg.extra_skill_paths)
             self.config.browser = reloaded_cfg.browser
+            self.config.allow_fake_ip = reloaded_cfg.allow_fake_ip
+            self.config.weather_cities = list(reloaded_cfg.weather_cities)
             if reloaded_cfg.browser is not None and reloaded_cfg.browser.binary_dir:
                 ensure_binary_dir_on_path(reloaded_cfg.browser.binary_dir)
             self.skills_ext.set_extra_skill_paths(self._configured_extra_skill_paths(reloaded_cfg))
@@ -1476,6 +1534,13 @@ class AgentRuntime(_RuntimeMemoryAndFilesMixin):
         self._unsubscribes.clear()
 
     async def aclose(self) -> None:
+        if self._worker_manager is not None:
+            try:
+                await asyncio.wait_for(
+                    self._worker_manager.aclose(), timeout=self.timeouts.shutdown_grace_timeout
+                )
+            except (asyncio.CancelledError, asyncio.TimeoutError, Exception):
+                pass
         if self._orchestrator_stop is not None:
             self._orchestrator_stop.set()
         if self._orchestrator_task is not None and not self._orchestrator_task.done():

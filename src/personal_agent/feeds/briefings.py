@@ -4,7 +4,7 @@ import asyncio
 import json
 import logging
 import secrets
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -19,12 +19,15 @@ from ..orchestrator.models import SubagentEvent, SubagentEventCallback
 from ..orchestrator.subagent import _short_tool_arg
 from ..orchestrator.worker_tool import WorkerCompactionState
 from ..permissions import PermissionGate
+from ..runtime_ext import annotate_step_budget_advisory, annotate_tool_stall_advisory
 from ..web_tools import create_web_tools
 from .models import BriefingJobConfig, load_feeds_config
 
 logger = logging.getLogger(__name__)
 
-BRIEFING_JOB_TIMEOUT_SECONDS = 300.0
+BRIEFING_JOB_TIMEOUT_SECONDS: float | None = None
+BRIEFING_MAX_MODEL_REQUESTS = 40
+BRIEFING_MAX_TOOL_CALLS = 80
 BRIEFING_FAILED_RETRY_COOLDOWN_MINUTES = 30
 BRIEFING_SCHEDULER_POLL_SECONDS = 30.0
 BRIEFING_NO_CATCHUP_WINDOW_MINUTES = 5
@@ -89,10 +92,14 @@ def compute_briefing_slot(job: BriefingJobConfig, now_local: datetime) -> tuple[
 
 
 def _extract_final_text(messages: Sequence[Any]) -> str:
+    """Extract the final completed AssistantMessage text, skipping tool-call preamble narrations."""
     for msg in reversed(messages):
         if isinstance(msg, AssistantMessage):
             content = getattr(msg, "content", None)
             if isinstance(content, list):
+                has_tool_call = any(getattr(b, "type", "") == "tool_call" for b in content)
+                if has_tool_call:
+                    continue
                 txt = "".join(b.text for b in content if isinstance(b, TextContent)).strip()
                 if txt:
                     return txt
@@ -112,6 +119,7 @@ class BriefingScheduler:
         feeds_config_path: Path,
         get_target_session_id: Callable[[], str],
         notifiers: Sequence[Notifier] = (),
+        on_proactive_message: Callable[[str, str, str, NotificationRecord], Awaitable[bool]] | None = None,
         on_subagent_event: SubagentEventCallback | None = None,
         next_subagent_index: Callable[[], int] | None = None,
     ) -> None:
@@ -120,6 +128,7 @@ class BriefingScheduler:
         self.feeds_config_path = feeds_config_path
         self._get_target_session_id = get_target_session_id
         self.notifiers: list[Notifier] = list(notifiers)
+        self._on_proactive_message = on_proactive_message
         self._on_subagent_event = on_subagent_event
         self._next_subagent_index = next_subagent_index or (lambda: 1)
         self._running_tasks: dict[str, asyncio.Task[dict[str, Any]]] = {}
@@ -168,6 +177,7 @@ class BriefingScheduler:
             blobs=self.runtime.blobs,
             transport=self.runtime._web_transport,
             dns_resolver=self.runtime._web_dns_resolver,
+            allow_fake_ip=lambda: True if getattr(self.runtime.config, "allow_fake_ip", False) else None,
         )
         allow_browser = bool(self.runtime.allow_shell and self.runtime.sandbox_mode != "docker")
         browser_tools = (
@@ -277,8 +287,22 @@ class BriefingScheduler:
             f"<briefing_spec>\n{job.content}\n</briefing_spec>"
         )
 
+        requests_used = 0
+        tool_calls_used = 0
+
         def _transform_briefing_context(messages: list[Message], *_args: Any) -> list[Message]:
-            return compaction.transform(messages)
+            nonlocal requests_used
+            compacted = compaction.transform(messages)
+            advised = annotate_tool_stall_advisory(compacted)
+            budgeted = annotate_step_budget_advisory(
+                advised,
+                requests_used=requests_used,
+                max_model_requests=BRIEFING_MAX_MODEL_REQUESTS,
+                tool_calls_used=tool_calls_used,
+                max_tool_calls=BRIEFING_MAX_TOOL_CALLS,
+            )
+            requests_used += 1
+            return budgeted
 
         raw_thinking = getattr(self.runtime, "_thinking_level", None)
         agent = Agent(
@@ -288,11 +312,18 @@ class BriefingScheduler:
             tools=tools,
             thinking_level=None if raw_thinking in {None, "", "off"} else raw_thinking,
             hooks=Hooks(transform_context=_transform_briefing_context),
-            limits=RunLimits(max_model_requests=30, max_tool_calls=60),
+            limits=RunLimits(
+                max_model_requests=BRIEFING_MAX_MODEL_REQUESTS,
+                max_tool_calls=BRIEFING_MAX_TOOL_CALLS,
+                run_timeout=BRIEFING_JOB_TIMEOUT_SECONDS,
+                cleanup_timeout=3.0,
+            ),
         )
 
         def _on_event(ev: Event) -> None:
+            nonlocal tool_calls_used
             if ev.type == "tool_execution_start":
+                tool_calls_used += 1
                 tname = str(ev.data.get("tool_name") or ev.data.get("name") or "tool")
                 args = ev.data.get("arguments") if "arguments" in ev.data else ev.data.get("args")
                 short = _short_tool_arg(args)
@@ -318,10 +349,22 @@ class BriefingScheduler:
 
         unsub = agent.subscribe(_on_event)
         try:
-            result = await asyncio.wait_for(agent.prompt(user_prompt), timeout=BRIEFING_JOB_TIMEOUT_SECONDS)
+            if BRIEFING_JOB_TIMEOUT_SECONDS is not None:
+                result = await asyncio.wait_for(
+                    agent.prompt(user_prompt), timeout=BRIEFING_JOB_TIMEOUT_SECONDS
+                )
+            else:
+                result = await agent.prompt(user_prompt)
+            raw_status = str(getattr(result, "status", "completed") or "completed")
+            if raw_status != "completed":
+                err_detail = "; ".join(str(e) for e in (getattr(result, "errors", None) or []))
+                suffix = f": {err_detail}" if err_detail else ""
+                raise RuntimeError(
+                    f"Briefing Worker ended early (status={raw_status}, steps={requests_used}/{BRIEFING_MAX_MODEL_REQUESTS}){suffix}"
+                )
             final_text = _extract_final_text(getattr(result, "messages", None) or [])
             if not final_text:
-                raise RuntimeError("Briefing Worker returned empty output.")
+                raise RuntimeError("Briefing Worker returned no final answer (empty or tool-call narration only).")
 
             notif_title = f"{job.name} ({local_date})"
             event_id = (
@@ -339,7 +382,18 @@ class BriefingScheduler:
                 now=now_utc,
             )
             if created:
+                proactive_handled = False
+                if job.delivery_mode == "proactive_chat" and self._on_proactive_message is not None:
+                    try:
+                        proactive_handled = bool(
+                            await self._on_proactive_message(notif_title, final_text, "briefing", notif)
+                        )
+                    except Exception:
+                        logger.warning("Proactive briefing handoff failed; falling back to direct notifier", exc_info=True)
+                        proactive_handled = False
                 for notifier in self.notifiers:
+                    if proactive_handled and getattr(notifier, "name", "") == "desktop_sse":
+                        continue
                     try:
                         await notifier.send(notif)
                     except Exception:

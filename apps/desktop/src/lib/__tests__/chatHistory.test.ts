@@ -5,6 +5,7 @@ import {
   formatUserMessagePayload,
   parseQuotedMessage,
   parseUserMessagePayload,
+  splitAssistantReplyBubbles,
   storedMessagesToTurns,
 } from "../chatHistory";
 
@@ -92,4 +93,35 @@ test("formatUserMessagePayload and parseUserMessagePayload round-trip attachment
   assert.equal(turns.length, 1);
   assert.equal(turns[0].userText, "");
   assert.deepEqual(turns[0].userAttachments, [atts[0]]);
+});
+
+test("splitAssistantReplyBubbles keeps short replies intact and splits long multi-section replies safely", () => {
+  // Short reply (<= 260 chars) stays in 1 bubble
+  const shortReply = "第一段内容简短清晰。\n\n第二段也很短。";
+  assert.deepEqual(splitAssistantReplyBubbles(shortReply), [shortReply]);
+
+  // Long reply with headings and fenced code blocks splits along section boundaries without breaking fences
+  const longReply = [
+    "先给你讲清楚核心原因：现在的渲染模型把每一轮对话强绑定成一个卡片，导致连续插话时顺序错乱，而且长回复会堆成一个巨型气泡影响阅读体验，我们需要在前端按语义块自动切分，既不增加额外模型轮次，又能保持流式输出顺滑。",
+    "## 具体实现方案",
+    "我们按顶层 Markdown 块（普通段落、标题、代码块、表格）解析回复，只在安全边界处切分气泡。下面给出核心示例：",
+    "```ts\nfunction demo() {\n  const a = 1;\n\n  const b = 2;\n  return a + b;\n}\n```",
+    "## 边界保护与上限",
+    "单轮最多拆成 5 个气泡，超过上限时合并到最后一个气泡里避免刷屏；同时流式输出阶段不会把刚起头的新段落强行合回去，等整轮结束后再顺手收口过短的尾句。",
+  ].join("\n\n");
+
+  const bubbles = splitAssistantReplyBubbles(longReply);
+  assert.ok(bubbles.length >= 2 && bubbles.length <= 5, `expected 2..5 bubbles, got ${bubbles.length}`);
+  // Code block containing an internal blank line must stay completely intact inside a single bubble
+  const codeBubble = bubbles.find((b) => b.includes("function demo()"));
+  assert.ok(codeBubble, "expected code block bubble");
+  assert.ok(codeBubble.includes("```ts") && codeBubble.includes("return a + b;\n}\n```"));
+});
+
+test("splitAssistantReplyBubbles respects maxBubbles cap", () => {
+  const sections = Array.from({ length: 10 }, (_, idx) => {
+    return `## 第 ${idx + 1} 节\n\n${"这是用来测试多段回复上限的一段正文内容。".repeat(8)}`;
+  }).join("\n\n");
+  const bubbles = splitAssistantReplyBubbles(sections);
+  assert.equal(bubbles.length, 5);
 });

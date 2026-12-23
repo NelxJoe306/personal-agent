@@ -21,6 +21,7 @@ import {
   deleteBot,
   fetchHome,
   fetchStatus,
+  fetchWeather,
   listBackgroundTasks,
   listBots,
   listFiles,
@@ -32,12 +33,14 @@ import {
   revokeFile,
   selectModel,
   sendChatMessage,
+  setNetworkSettings,
   setPermissionMode,
   subscribeGlobalEvents,
   syncMailNow,
   triggerLifecycleWakeup,
   updateBot,
   updateUserProfile,
+  updateWeatherCities,
   uploadAvatar,
   uploadFile,
 } from "@/lib/api";
@@ -47,6 +50,7 @@ import {
   storedMessagesToTurns,
 } from "@/lib/chatHistory";
 import { fileToBase64 } from "@/lib/files";
+import { requestDeviceLocation } from "@/lib/location";
 import { extractArtifactIds, isLoopbackHttpUrl } from "@/lib/sse";
 import { applyWorkerEvent, formatWorkerLiveStatus } from "@/lib/workerEvents";
 import type {
@@ -102,6 +106,9 @@ export function ChatWorkspace() {
   const [bgTasks, setBgTasks] = useState<BackgroundTaskSummary[]>([]);
   const [bgTasksLoading, setBgTasksLoading] = useState(false);
   const [bgTasksBadgeCount, setBgTasksBadgeCount] = useState(0);
+  const [detachedWorkersByBot, setDetachedWorkersByBot] = useState<
+    Record<string, WorkerActivityItem[]>
+  >({});
 
   // Sidebar & Modals
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
@@ -160,18 +167,26 @@ export function ChatWorkspace() {
     () => (activeBotId ? pendingAttachmentsByBot[activeBotId] || [] : []),
     [activeBotId, pendingAttachmentsByBot]
   );
-  // Aggregate live/recent Workers across turns for the Tasks & Workers panel
+  // Aggregate live/recent Workers scoped to the active Bot (or all Bots when viewing Tasks without an active chat)
   const sessionWorkers = useMemo(() => {
     const map = new Map<string, WorkerActivityItem>();
-    for (const botTurns of Object.values(turnsByBot)) {
-      for (const turn of botTurns) {
+    const targetBotIds = activeBotId
+      ? [activeBotId]
+      : Array.from(
+          new Set([...Object.keys(turnsByBot), ...Object.keys(detachedWorkersByBot)])
+        );
+    for (const bid of targetBotIds) {
+      for (const turn of turnsByBot[bid] || []) {
         for (const w of turn.workers || []) {
           map.set(w.key, w);
         }
       }
+      for (const w of detachedWorkersByBot[bid] || []) {
+        map.set(w.key, w);
+      }
     }
     return Array.from(map.values());
-  }, [turnsByBot]);
+  }, [activeBotId, turnsByBot, detachedWorkersByBot]);
   // Drafts are kept purely client-side until send, so attachedFiles strictly reflects already-sent session files
   const sessionFiles = attachedFiles;
 
@@ -446,29 +461,32 @@ export function ChatWorkspace() {
           const body = String(d.body || d.event_type || "");
           const targetBotId = typeof d.bot_id === "string" ? d.bot_id : "";
           const sessionId = typeof d.session_id === "string" ? d.session_id : "";
+          const isProactiveChat = Boolean(d.proactive_chat);
           window.paDesktop?.notify(title, body, targetBotId || sessionId);
 
-          if (targetBotId && activeBotIdRef.current !== targetBotId) {
-            setUnreadByBot((prev) => ({
-              ...prev,
-              [targetBotId]: (prev[targetBotId] || 0) + 1,
-            }));
-          } else if (
-            targetBotId &&
-            activeBotIdRef.current === targetBotId &&
-            !busyByBotRef.current[targetBotId]
-          ) {
-            activateBot(conn, targetBotId)
-              .then((res) =>
-                setTurnsByBot((prev) => ({
-                  ...prev,
-                  [targetBotId]: storedMessagesToTurns(
-                    res.messages,
-                    res.context_window || 1_000_000
-                  ),
-                }))
-              )
-              .catch(() => {});
+          if (!isProactiveChat) {
+            if (targetBotId && activeBotIdRef.current !== targetBotId) {
+              setUnreadByBot((prev) => ({
+                ...prev,
+                [targetBotId]: (prev[targetBotId] || 0) + 1,
+              }));
+            } else if (
+              targetBotId &&
+              activeBotIdRef.current === targetBotId &&
+              !busyByBotRef.current[targetBotId]
+            ) {
+              activateBot(conn, targetBotId)
+                .then((res) =>
+                  setTurnsByBot((prev) => ({
+                    ...prev,
+                    [targetBotId]: storedMessagesToTurns(
+                      res.messages,
+                      res.context_window || 1_000_000
+                    ),
+                  }))
+                )
+                .catch(() => {});
+            }
           }
 
           listBots(conn)
@@ -486,14 +504,51 @@ export function ChatWorkspace() {
         if (!botId) return;
 
         if (frame.event === "bot_turn_start") {
+          const isSystemFollowup = Boolean(d.is_system_followup);
+          const initStatus = String(d.live_status || (isSystemFollowup ? "后台任务回传..." : "思考中..."));
           setBusyByBot((prev) => ({ ...prev, [botId]: true }));
-          setLiveStatusByBot((prev) => ({ ...prev, [botId]: "思考中..." }));
+          setLiveStatusByBot((prev) => ({ ...prev, [botId]: initStatus }));
           needBreakAfterToolRef.current[botId] = false;
-          updateBotTurn(botId, turnId, (t) => ({
-            ...t,
-            id: turnId || t.id,
-            liveStatus: "思考中...",
-          }));
+          setTurnsByBot((prev) => {
+            const list = prev[botId] || [];
+            let targetIdx = turnId ? list.findIndex((item) => item.id === turnId) : -1;
+            if (targetIdx === -1) {
+              for (let i = list.length - 1; i >= 0; i -= 1) {
+                if (list[i].status === "streaming") {
+                  targetIdx = i;
+                  break;
+                }
+              }
+            }
+            if (targetIdx !== -1) {
+              const nextList = list.slice();
+              nextList[targetIdx] = {
+                ...nextList[targetIdx],
+                id: turnId || nextList[targetIdx].id,
+                liveStatus: initStatus,
+              };
+              return { ...prev, [botId]: nextList };
+            }
+            const now = Date.now();
+            return {
+              ...prev,
+              [botId]: [
+                ...list,
+                {
+                  id: turnId || `sys-${now}`,
+                  userText: isSystemFollowup ? "" : String(d.user_message || ""),
+                  userTimestamp: now,
+                  assistantText: "",
+                  assistantTimestamp: now,
+                  isPush: isSystemFollowup,
+                  liveStatus: initStatus,
+                  approvals: [],
+                  artifactIds: [],
+                  status: "streaming",
+                },
+              ],
+            };
+          });
         } else if (frame.event === "bot_thinking_delta") {
           setLiveStatusByBot((prev) => ({ ...prev, [botId]: "思考中..." }));
           updateBotTurn(botId, turnId, (t) => ({ ...t, liveStatus: "思考中..." }));
@@ -539,12 +594,18 @@ export function ChatWorkspace() {
           });
         } else if (frame.event === "bot_subagent_event") {
           const workerStatus = formatWorkerLiveStatus(d);
-          setLiveStatusByBot((prev) => ({ ...prev, [botId]: workerStatus }));
-          updateBotTurn(botId, turnId, (t) => ({
-            ...t,
-            liveStatus: workerStatus,
-            workers: applyWorkerEvent(t.workers, d),
+          setDetachedWorkersByBot((prev) => ({
+            ...prev,
+            [botId]: applyWorkerEvent(prev[botId], d),
           }));
+          if (turnId) {
+            setLiveStatusByBot((prev) => ({ ...prev, [botId]: workerStatus }));
+            updateBotTurn(botId, turnId, (t) => ({
+              ...t,
+              liveStatus: workerStatus,
+              workers: applyWorkerEvent(t.workers, d),
+            }));
+          }
         } else if (frame.event === "bot_steered") {
           needBreakAfterToolRef.current[botId] = true;
         } else if (frame.event === "bot_approval_required") {
@@ -855,17 +916,59 @@ export function ChatWorkspace() {
     pinnedRef.current = true;
 
     if (wasBusy) {
-      // Mid-turn steering: immediately render user interjection without aborting the active turn
+      // Mid-turn steering: keep strict chronological order!
+      // If the active streaming turn already emitted assistant text, seal that partial reply above
+      // the new user message so subsequent deltas stream cleanly below the user's new message.
       const steerItem = {
         text: rawText,
         quote: quote || undefined,
         attachments: userAttachments.length > 0 ? userAttachments : undefined,
         timestamp: nowMs,
       };
-      updateBotTurn(targetBotId, "", (t) => ({
-        ...t,
-        steeredMessages: [...(t.steeredMessages || []), steerItem],
-      }));
+      let splitTurnActive = false;
+      setTurnsByBot((prev) => {
+        const list = prev[targetBotId] || [];
+        let streamIdx = -1;
+        for (let i = list.length - 1; i >= 0; i -= 1) {
+          if (list[i].status === "streaming") {
+            streamIdx = i;
+            break;
+          }
+        }
+        if (streamIdx === -1) return prev;
+        const activeTurn = list[streamIdx];
+        if (activeTurn.assistantText.trim()) {
+          splitTurnActive = true;
+          const nextList = list.slice();
+          nextList[streamIdx] = {
+            ...activeTurn,
+            id: `${activeTurn.id}-pre-${nowMs}`,
+            assistantTimestamp: nowMs,
+            status: "completed",
+            liveStatus: "",
+          };
+          nextList.push({
+            id: activeTurn.id,
+            userText: rawText,
+            userQuote: quote || undefined,
+            userAttachments: userAttachments.length > 0 ? userAttachments : undefined,
+            userTimestamp: nowMs,
+            assistantText: "",
+            assistantTimestamp: nowMs,
+            liveStatus: activeTurn.liveStatus || "思考中...",
+            approvals: [],
+            artifactIds: [],
+            status: "streaming",
+          });
+          return { ...prev, [targetBotId]: nextList };
+        }
+        const nextList = list.slice();
+        nextList[streamIdx] = {
+          ...activeTurn,
+          steeredMessages: [...(activeTurn.steeredMessages || []), steerItem],
+        };
+        return { ...prev, [targetBotId]: nextList };
+      });
       requestAnimationFrame(() => scrollToBottom(true));
 
       try {
@@ -878,7 +981,23 @@ export function ChatWorkspace() {
           setBusyByBot((prev) => ({ ...prev, [targetBotId]: true }));
           setLiveStatusByBot((prev) => ({ ...prev, [targetBotId]: "思考中..." }));
           setTurnsByBot((prev) => {
-            const list = (prev[targetBotId] || []).map((t) =>
+            const list = prev[targetBotId] || [];
+            if (splitTurnActive) {
+              const idx = list.findIndex(
+                (t) => t.userTimestamp === nowMs && t.userText === rawText
+              );
+              if (idx !== -1) {
+                const nextList = list.slice();
+                nextList[idx] = {
+                  ...nextList[idx],
+                  id: res.turn_id,
+                  liveStatus: "思考中...",
+                  status: "streaming",
+                };
+                return { ...prev, [targetBotId]: nextList };
+              }
+            }
+            const cleaned = list.map((t) =>
               t.steeredMessages?.includes(steerItem)
                 ? {
                     ...t,
@@ -889,7 +1008,7 @@ export function ChatWorkspace() {
             return {
               ...prev,
               [targetBotId]: [
-                ...list,
+                ...cleaned,
                 {
                   id: res.turn_id,
                   userText: rawText,
@@ -1163,6 +1282,38 @@ export function ChatWorkspace() {
     setStatus(st);
   };
 
+  const handleAllowFakeIpChange = async (enabled: boolean) => {
+    if (!conn) return;
+    await setNetworkSettings(conn, enabled);
+    const st = await fetchStatus(conn, activeBotId || undefined);
+    setStatus(st);
+  };
+
+  const handleLocateWeather = async () => {
+    if (!conn) return;
+    const coords = await requestDeviceLocation();
+    await updateWeatherCities(conn, {
+      action: "set_location",
+      latitude: coords.latitude,
+      longitude: coords.longitude,
+    });
+    const h = await fetchHome(conn);
+    setHomeData(h);
+  };
+
+  const handleRefreshWeather = async () => {
+    if (!conn) return;
+    await fetchWeather(conn, true);
+    const h = await fetchHome(conn);
+    setHomeData(h);
+  };
+
+  const handleWeatherUpdated = async () => {
+    if (!conn) return;
+    const h = await fetchHome(conn);
+    setHomeData(h);
+  };
+
   const handleSelectModel = async (profile: string, model?: string, thinking?: string) => {
     if (!conn) return;
     await selectModel(conn, { profile, model, thinking_level: thinking });
@@ -1216,6 +1367,7 @@ export function ChatWorkspace() {
     const bRes = await listBots(conn);
     setBots(bRes.bots);
     setTurnsByBot((prev) => ({ ...prev, [botId]: [] }));
+    setDetachedWorkersByBot((prev) => ({ ...prev, [botId]: [] }));
     setPendingAttachmentsByBot((prev) => {
       for (const att of prev[botId] || []) {
         if (att.previewUrl) {
@@ -1244,6 +1396,11 @@ export function ChatWorkspace() {
     const bRes = await listBots(conn);
     setBots(bRes.bots);
     setTurnsByBot((prev) => {
+      const next = { ...prev };
+      delete next[botId];
+      return next;
+    });
+    setDetachedWorkersByBot((prev) => {
       const next = { ...prev };
       delete next[botId];
       return next;
@@ -1451,6 +1608,12 @@ export function ChatWorkspace() {
             onMarkAllRead={handleMarkAllRead}
             onOpenPushBot={handleOpenPushBot}
             onAskChiefWithPrompt={(p) => void handleAskChiefWithPrompt(p)}
+            onLocateWeather={handleLocateWeather}
+            onRefreshWeather={handleRefreshWeather}
+            onOpenWeatherSettings={() => {
+              setSettingsTab("profile");
+              setSettingsOpen(true);
+            }}
           />
         ) : (
           <>
@@ -1696,10 +1859,12 @@ export function ChatWorkspace() {
         busy={Object.values(busyByBot).some(Boolean)}
         onClose={() => setSettingsOpen(false)}
         onModeChange={handleModeChange}
+        onAllowFakeIpChange={handleAllowFakeIpChange}
         onSelectModel={handleSelectModel}
         onRefreshModels={handleRefreshModels}
         onUpdateUserProfile={handleUpdateUserProfile}
         onUploadUserAvatar={handleUploadUserAvatar}
+        onWeatherUpdated={handleWeatherUpdated}
       />
 
       {/* Bot Create / Edit Modal */}

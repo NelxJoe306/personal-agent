@@ -4,7 +4,7 @@ import asyncio
 import json
 import logging
 import secrets
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -79,12 +79,18 @@ def _render_fallback_briefing(
     pending_tasks: Sequence[dict[str, str]],
     pending_approvals: Sequence[dict[str, str]],
     sync_errors: dict[str, str],
+    weather_summaries: Sequence[str] = (),
 ) -> str:
     lines: list[str] = []
     if mode == "daily_brief":
         lines.append(f"**{local_date} 每日首开简报**")
     else:
         lines.append("**增量更新推送**")
+
+    if weather_summaries:
+        lines.append("\n### 今日天气")
+        for w in weather_summaries[:2]:
+            lines.append(f"- {w}")
 
     if emails:
         lines.append(f"\n### 邮件（{len(emails)} 封）")
@@ -126,10 +132,12 @@ def _build_briefing_prompt(
     feed_items: Sequence[FeedItemRecord],
     pending_tasks: Sequence[dict[str, str]],
     pending_approvals: Sequence[dict[str, str]],
+    weather_summaries: Sequence[str] = (),
 ) -> str:
     payload = {
         "mode": mode,
         "local_date": local_date,
+        "weather": list(weather_summaries[:2]),
         "emails": [
             {
                 "from": (m.from_addr or "")[:100],
@@ -232,7 +240,9 @@ class WakeupCoordinator:
         notifiers: Sequence[Notifier] = (),
         transport: httpx.AsyncBaseTransport | None = None,
         dns_resolver: DnsResolver | None = None,
-        allow_fake_ip: bool | None = None,
+        allow_fake_ip: bool | Callable[[], bool | None] | None = None,
+        get_weather_snapshots: Callable[[], Awaitable[list[Any]]] | None = None,
+        on_proactive_message: Callable[[str, str, str, NotificationRecord], Awaitable[bool]] | None = None,
     ) -> None:
         self.daemon_store = daemon_store
         self.mail_store = mail_store
@@ -246,6 +256,8 @@ class WakeupCoordinator:
         self._transport = transport
         self._dns_resolver = dns_resolver
         self._allow_fake_ip = allow_fake_ip
+        self._get_weather_snapshots = get_weather_snapshots
+        self._on_proactive_message = on_proactive_message
         self._lock = asyncio.Lock()
 
     def status_snapshot(self) -> dict[str, Any]:
@@ -268,6 +280,7 @@ class WakeupCoordinator:
         pending_tasks: Sequence[dict[str, str]],
         pending_approvals: Sequence[dict[str, str]],
         sync_errors: dict[str, str],
+        weather_summaries: Sequence[str] = (),
     ) -> tuple[str, bool]:
         provider, model = self._get_provider_and_model()
         fallback = _render_fallback_briefing(
@@ -278,6 +291,7 @@ class WakeupCoordinator:
             pending_tasks=pending_tasks,
             pending_approvals=pending_approvals,
             sync_errors=sync_errors,
+            weather_summaries=weather_summaries,
         )
         if provider is None or model is None:
             return fallback, False
@@ -299,6 +313,7 @@ class WakeupCoordinator:
                 feed_items=feed_items,
                 pending_tasks=pending_tasks,
                 pending_approvals=pending_approvals,
+                weather_summaries=weather_summaries,
             )
             result = await asyncio.wait_for(agent.prompt(prompt), timeout=BRIEFING_LLM_TIMEOUT_SECONDS)
             text = _extract_reply(result)
@@ -382,13 +397,14 @@ class WakeupCoordinator:
                     sync_errors[f"mail:{acc_id}"] = f"{type(exc).__name__}: {exc}"
 
             # 2. Sync enabled Tier-1 RSS/Atom/GitHub feeds
+            effective_fake_ip = self._allow_fake_ip() if callable(self._allow_fake_ip) else self._allow_fake_ip
             feed_summary = await sync_all_feeds(
                 cfg,
                 self.feeds_store,
                 now=now_utc,
                 transport=self._transport,
                 dns_resolver=self._dns_resolver,
-                allow_fake_ip=self._allow_fake_ip,
+                allow_fake_ip=effective_fake_ip,
             )
             for src_id, err in feed_summary.errors.items():
                 sync_errors[f"feed:{src_id}"] = err
@@ -440,7 +456,23 @@ class WakeupCoordinator:
                 for ap in approvals:
                     pending_approvals.append({"id": ap.id, "kind": ap.kind, "title": ap.title[:140]})
 
-            has_content = bool(emails_for_brief or feeds_for_brief or pending_tasks or pending_approvals)
+            weather_summaries: list[str] = []
+            if (mode == "daily_brief" or force) and self._get_weather_snapshots is not None:
+                try:
+                    snaps = await asyncio.wait_for(self._get_weather_snapshots(), timeout=4.0)
+                    for s in snaps[:2]:
+                        if hasattr(s, "short_summary") and not getattr(s, "error", ""):
+                            weather_summaries.append(str(s.short_summary()))
+                except Exception:
+                    logger.debug("Weather lookup skipped during wakeup", exc_info=True)
+
+            has_content = bool(
+                emails_for_brief
+                or feeds_for_brief
+                or pending_tasks
+                or pending_approvals
+                or (mode == "daily_brief" and weather_summaries)
+            )
             if not has_content:
                 if mode == "daily_brief":
                     await asyncio.to_thread(
@@ -463,16 +495,32 @@ class WakeupCoordinator:
                     cooldown_minutes=cfg.cooldown_minutes,
                 )
 
-            # 4. Single-call LLM briefing (with deterministic fallback)
-            body, llm_called = await self._summarize_briefing(
-                mode=mode,
-                local_date=local_today,
-                emails=emails_for_brief,
-                feed_items=feeds_for_brief,
-                pending_tasks=pending_tasks,
-                pending_approvals=pending_approvals,
-                sync_errors=sync_errors,
-            )
+            # 4. Single-call LLM briefing (or deterministic digest when Piro-bot proactive chat will present it)
+            use_proactive_chat = self._on_proactive_message is not None
+            if use_proactive_chat:
+                # Let Piro-bot itself compose the natural proactive greeting/digest in 1 turn instead of double LLM calls
+                body = _render_fallback_briefing(
+                    mode=mode,
+                    local_date=local_today,
+                    emails=emails_for_brief,
+                    feed_items=feeds_for_brief,
+                    pending_tasks=pending_tasks,
+                    pending_approvals=pending_approvals,
+                    sync_errors=sync_errors,
+                    weather_summaries=weather_summaries,
+                )
+                llm_called = True
+            else:
+                body, llm_called = await self._summarize_briefing(
+                    mode=mode,
+                    local_date=local_today,
+                    emails=emails_for_brief,
+                    feed_items=feeds_for_brief,
+                    pending_tasks=pending_tasks,
+                    pending_approvals=pending_approvals,
+                    sync_errors=sync_errors,
+                    weather_summaries=weather_summaries,
+                )
             title = (
                 f"每日简报 ({local_today})"
                 if mode == "daily_brief"
@@ -496,7 +544,19 @@ class WakeupCoordinator:
             )
 
             if created:
+                proactive_handled = False
+                if use_proactive_chat and self._on_proactive_message is not None:
+                    try:
+                        source_kind = "daily_greeting" if mode == "daily_brief" else "wakeup_delta"
+                        proactive_handled = bool(
+                            await self._on_proactive_message(title, body, source_kind, notif)
+                        )
+                    except Exception:
+                        logger.warning("Proactive wakeup handoff failed; falling back to direct notifier", exc_info=True)
+                        proactive_handled = False
                 for notifier in self.notifiers:
+                    if proactive_handled and getattr(notifier, "name", "") == "desktop_sse":
+                        continue
                     try:
                         await notifier.send(notif)
                     except Exception:

@@ -4,6 +4,9 @@ import React, { useEffect, useRef, useState } from "react";
 import {
   Camera,
   Check,
+  CloudSun,
+  Loader2,
+  MapPin,
   Plug,
   Plus,
   RefreshCw,
@@ -16,14 +19,19 @@ import {
 import {
   deleteModelProfile,
   fetchModelCatalog,
+  fetchWeather,
+  updateWeatherCities,
   upsertModelProfile,
 } from "@/lib/api";
 import { fileToBase64 } from "@/lib/files";
+import { requestDeviceLocation } from "@/lib/location";
 import type {
   ConnectionInfo,
   ModelsResponse,
   ServerStatus,
   UserProfile,
+  WeatherCityConfig,
+  WeatherSnapshot,
 } from "@/lib/types";
 import { BOT_AVATAR_COLORS, UserAvatar } from "./BotAvatar";
 import { FeedsSettingsTab } from "./FeedsSettingsTab";
@@ -39,10 +47,12 @@ interface SettingsModalProps {
   busy: boolean;
   onClose: () => void;
   onModeChange: (mode: "default" | "strict" | "plan" | "turbo") => Promise<void>;
+  onAllowFakeIpChange: (enabled: boolean) => Promise<void>;
   onSelectModel: (profile: string, model?: string, thinking?: string) => Promise<void>;
   onRefreshModels: () => Promise<void>;
   onUpdateUserProfile: (updates: Partial<UserProfile>) => Promise<void>;
   onUploadUserAvatar: (base64: string) => Promise<void>;
+  onWeatherUpdated?: () => Promise<void>;
 }
 
 export function SettingsModal({
@@ -55,10 +65,12 @@ export function SettingsModal({
   busy,
   onClose,
   onModeChange,
+  onAllowFakeIpChange,
   onSelectModel,
   onRefreshModels,
   onUpdateUserProfile,
   onUploadUserAvatar,
+  onWeatherUpdated,
 }: SettingsModalProps) {
   const [tab, setTab] = useState<"models" | "mcp" | "feeds" | "profile">(initialTab);
   const [error, setError] = useState("");
@@ -87,6 +99,12 @@ export function SettingsModal({
   const [uploadingAvatar, setUploadingAvatar] = useState(false);
   const avatarInputRef = useRef<HTMLInputElement | null>(null);
 
+  // Dual-city weather settings (in Profile tab)
+  const [weatherCities, setWeatherCities] = useState<WeatherCityConfig[]>([]);
+  const [weatherSnaps, setWeatherSnaps] = useState<WeatherSnapshot[]>([]);
+  const [cityInput, setCityInput] = useState("");
+  const [weatherBusy, setWeatherBusy] = useState(false);
+
   useEffect(() => {
     if (open) {
       setTab(initialTab);
@@ -94,8 +112,14 @@ export function SettingsModal({
       setInfo("");
       setUserNameInput(userProfile.name);
       setCustomModelInput(models?.active_model || "");
+      void fetchWeather(conn)
+        .then((res) => {
+          setWeatherCities(res.cities || []);
+          setWeatherSnaps(res.snapshots || []);
+        })
+        .catch(() => {});
     }
-  }, [open, initialTab, userProfile.name, models?.active_model]);
+  }, [open, initialTab, userProfile.name, models?.active_model, conn]);
 
   if (!open) return null;
 
@@ -239,6 +263,68 @@ export function SettingsModal({
     }
   };
 
+  const handleAddWeatherCity = async () => {
+    const clean = cityInput.trim();
+    if (!clean || weatherBusy) return;
+    setWeatherBusy(true);
+    setError("");
+    setInfo("");
+    try {
+      const res = await updateWeatherCities(conn, { action: "add", city: clean });
+      setWeatherCities(res.cities || []);
+      setWeatherSnaps(res.snapshots || []);
+      setCityInput("");
+      setInfo(`已更新天气城市（当前 ${res.cities.length}/2 个）。`);
+      await onWeatherUpdated?.();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "添加天气城市失败");
+    } finally {
+      setWeatherBusy(false);
+    }
+  };
+
+  const handleLocateWeatherCity = async () => {
+    if (weatherBusy) return;
+    setWeatherBusy(true);
+    setError("");
+    setInfo("");
+    try {
+      const coords = await requestDeviceLocation();
+      const res = await updateWeatherCities(conn, {
+        action: "set_location",
+        latitude: coords.latitude,
+        longitude: coords.longitude,
+      });
+      setWeatherCities(res.cities || []);
+      setWeatherSnaps(res.snapshots || []);
+      const locName = res.cities[0]?.name || "当前位置";
+      setInfo(`已通过系统定位设置「${locName}」天气。`);
+      await onWeatherUpdated?.();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "获取系统位置失败");
+    } finally {
+      setWeatherBusy(false);
+    }
+  };
+
+  const handleRemoveWeatherCity = async (index: number) => {
+    if (weatherBusy) return;
+    setWeatherBusy(true);
+    setError("");
+    setInfo("");
+    try {
+      const res = await updateWeatherCities(conn, { action: "remove", index });
+      setWeatherCities(res.cities || []);
+      setWeatherSnaps(res.snapshots || []);
+      setInfo("已移除该天气城市。");
+      await onWeatherUpdated?.();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "移除城市失败");
+    } finally {
+      setWeatherBusy(false);
+    }
+  };
+
   const filteredCatalog = catalogFilter.trim()
     ? catalog.filter((m) => m.toLowerCase().includes(catalogFilter.trim().toLowerCase()))
     : catalog;
@@ -372,6 +458,35 @@ export function SettingsModal({
                     </button>
                   ))}
                 </div>
+              </div>
+
+              {/* Proxy Fake-IP Compatibility */}
+              <div className="flex items-center justify-between gap-3 rounded-xl border border-[#22303c] bg-[#0e1621]/80 px-3.5 py-2.5">
+                <div className="min-w-0">
+                  <div className="font-semibold text-white">允许代理 Fake-IP (198.18.0.0/15)</div>
+                  <div className="mt-0.5 text-[11px] text-[#8ea1b5]">
+                    使用 Clash / Mihomo TUN 假 IP 模式时开启，使 web_fetch 与订阅源抓取不再被 SSRF 拦截（仍严禁访问 127.0.0.1 及内网）。
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  disabled={switching}
+                  onClick={() => {
+                    const nextVal = !Boolean(status?.allow_fake_ip);
+                    void runSwitch(
+                      () => onAllowFakeIpChange(nextVal),
+                      nextVal ? "已开启代理 Fake-IP 放行" : "已关闭代理 Fake-IP 放行",
+                      "更新网络设置失败"
+                    );
+                  }}
+                  className={`shrink-0 rounded-lg px-3 py-1.5 text-[11px] font-semibold transition ${
+                    status?.allow_fake_ip
+                      ? "bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-500/40 hover:bg-emerald-500/30"
+                      : "bg-[#17212b] text-slate-300 ring-1 ring-[#22303c] hover:bg-[#22303c]"
+                  }`}
+                >
+                  {status?.allow_fake_ip ? "已开启" : "已关闭"}
+                </button>
               </div>
 
               {/* Profiles List */}
@@ -757,6 +872,107 @@ export function SettingsModal({
                       style={{ backgroundColor: c }}
                     />
                   ))}
+                </div>
+              </div>
+
+              {/* Dual-City Weather Management */}
+              <div className="rounded-2xl border border-[#22303c] bg-[#0e1621]/80 p-4">
+                <div className="mb-2 flex items-center justify-between gap-2">
+                  <div>
+                    <div className="flex items-center gap-1.5 font-semibold text-white">
+                      <CloudSun className="h-4 w-4 text-amber-300" />
+                      首页天气与每日问候（最多 2 个城市）
+                    </div>
+                    <div className="mt-0.5 text-[11px] text-[#8ea1b5]">
+                      支持系统位置权限定位 + 再加 1 个关注城市；也可以直接在聊天里对 Piro-bot 说「把天气城市改成北京和上海」。
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={weatherBusy}
+                    onClick={() => void handleLocateWeatherCity()}
+                    className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-[#2b5278] px-2.5 py-1.5 text-[11px] font-medium text-white hover:bg-[#386996] disabled:opacity-40"
+                  >
+                    {weatherBusy ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <MapPin className="h-3.5 w-3.5" />
+                    )}
+                    获取当前位置
+                  </button>
+                </div>
+
+                {weatherCities.length > 0 ? (
+                  <div className="mb-3 space-y-1.5">
+                    {weatherCities.map((city, idx) => {
+                      const snap = weatherSnaps[idx];
+                      return (
+                        <div
+                          key={`${city.name}-${idx}`}
+                          className="flex items-center justify-between gap-2 rounded-xl border border-[#22303c] bg-[#17212b] px-3 py-2"
+                        >
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center gap-1.5">
+                              <span className="font-semibold text-white">{city.name}</span>
+                              {city.is_current_location && (
+                                <span className="rounded bg-[#2b5278]/50 px-1.5 py-0.5 text-[10px] text-[#9ec4e6]">
+                                  当前定位
+                                </span>
+                              )}
+                              {snap && !snap.error && snap.temperature_c !== null && (
+                                <span className="text-[11px] text-amber-200">
+                                  {snap.condition} {Math.round(snap.temperature_c)}°C
+                                </span>
+                              )}
+                            </div>
+                            <div className="mt-0.5 text-[10.5px] text-[#6c7f92]">
+                              {snap?.advice || `${city.latitude.toFixed(2)}, ${city.longitude.toFixed(2)}`}
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            disabled={weatherBusy}
+                            onClick={() => void handleRemoveWeatherCity(idx)}
+                            className="rounded-lg p-1.5 text-[#6c7f92] hover:bg-rose-500/15 hover:text-rose-300"
+                            title="移除城市"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <div className="mb-3 rounded-xl border border-dashed border-[#22303c] px-3 py-3 text-center text-[11px] text-[#6c7f92]">
+                    尚未设置天气城市，点击右上角「获取当前位置」或在下方输入城市名添加。
+                  </div>
+                )}
+
+                <div className="flex gap-2">
+                  <input
+                    value={cityInput}
+                    onChange={(e) => setCityInput(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        void handleAddWeatherCity();
+                      }
+                    }}
+                    placeholder={
+                      weatherCities.length >= 2
+                        ? "已满 2 城，输入新城市将替换第 2 个城市"
+                        : "输入城市名，如 北京 / 上海 / 深圳 / Tokyo"
+                    }
+                    className="flex-1 rounded-lg border border-[#22303c] bg-[#17212b] px-3 py-1.5 text-xs text-white outline-none focus:border-[#5288c1]"
+                  />
+                  <button
+                    type="button"
+                    disabled={weatherBusy || !cityInput.trim()}
+                    onClick={() => void handleAddWeatherCity()}
+                    className="rounded-lg bg-[#2b5278] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#386996] disabled:opacity-40"
+                  >
+                    {weatherCities.length >= 2 ? "替换第2城" : "添加城市"}
+                  </button>
                 </div>
               </div>
             </div>

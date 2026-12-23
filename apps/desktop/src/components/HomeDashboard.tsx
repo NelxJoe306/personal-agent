@@ -4,14 +4,23 @@ import React, { useMemo, useState } from "react";
 import {
   Bell,
   CheckCheck,
+  Cloud,
+  CloudFog,
+  CloudLightning,
+  CloudRain,
+  CloudSnow,
   CloudSun,
   Globe,
+  Loader2,
   Mail,
+  MapPin,
+  Plus,
   RefreshCw,
   ShieldAlert,
   Sparkles,
+  Sun,
 } from "lucide-react";
-import type { HomeDashboardData, HomeEmailSummary } from "@/lib/types";
+import type { HomeDashboardData, HomeEmailSummary, WeatherSnapshot } from "@/lib/types";
 
 interface HomeDashboardProps {
   data: HomeDashboardData | null;
@@ -20,6 +29,40 @@ interface HomeDashboardProps {
   onMarkAllRead: () => Promise<void>;
   onOpenPushBot: () => void;
   onAskChiefWithPrompt: (prompt: string) => void;
+  onLocateWeather?: () => Promise<void>;
+  onRefreshWeather?: () => Promise<void>;
+  onOpenWeatherSettings?: () => void;
+}
+
+function WeatherIcon({ icon, className = "h-3.5 w-3.5" }: { icon: string; className?: string }) {
+  switch (icon) {
+    case "sun":
+      return <Sun className={`${className} text-amber-300`} />;
+    case "rain":
+      return <CloudRain className={`${className} text-sky-300`} />;
+    case "snow":
+      return <CloudSnow className={`${className} text-cyan-200`} />;
+    case "storm":
+      return <CloudLightning className={`${className} text-amber-400`} />;
+    case "fog":
+      return <CloudFog className={`${className} text-slate-300`} />;
+    case "cloud":
+      return <Cloud className={`${className} text-slate-300`} />;
+    default:
+      return <CloudSun className={`${className} text-amber-300/90`} />;
+  }
+}
+
+function formatWeatherPillText(w: WeatherSnapshot): string {
+  if (w.error || w.temperature_c === null) {
+    return `${w.city} · 暂无数据`;
+  }
+  const cur = `${Math.round(w.temperature_c)}°C`;
+  const range =
+    w.temp_min_c !== null && w.temp_max_c !== null
+      ? ` ${Math.round(w.temp_min_c)}°~${Math.round(w.temp_max_c)}°`
+      : "";
+  return `${w.city} ${w.condition} ${cur}${range}`;
 }
 
 function getTimeGreeting(hour: number): string {
@@ -57,8 +100,14 @@ export function HomeDashboard({
   onMarkAllRead,
   onOpenPushBot,
   onAskChiefWithPrompt,
+  onLocateWeather,
+  onRefreshWeather,
+  onOpenWeatherSettings,
 }: HomeDashboardProps) {
   const [syncing, setSyncing] = useState(false);
+  const [locating, setLocating] = useState(false);
+  const [refreshingWeather, setRefreshingWeather] = useState(false);
+  const [weatherErr, setWeatherErr] = useState("");
 
   const { greeting, dateLabel } = useMemo(() => {
     const now = new Date();
@@ -73,6 +122,35 @@ export function HomeDashboard({
 
   const userName = data?.user_profile?.name || "你";
   const unreadNotifs = (data?.notifications || []).filter((n) => !n.read_at);
+  const weatherList = (data?.weather || []).slice(0, 2);
+  const primaryAdvice =
+    weatherList.find((w) => !w.error && w.advice && w.advice !== "体感舒适")?.advice || "";
+
+  const handleLocate = async () => {
+    if (!onLocateWeather || locating) return;
+    setLocating(true);
+    setWeatherErr("");
+    try {
+      await onLocateWeather();
+    } catch (err) {
+      setWeatherErr(err instanceof Error ? err.message : "定位失败，请手动添加城市");
+    } finally {
+      setLocating(false);
+    }
+  };
+
+  const handleRefreshWeather = async () => {
+    if (!onRefreshWeather || refreshingWeather) return;
+    setRefreshingWeather(true);
+    setWeatherErr("");
+    try {
+      await onRefreshWeather();
+    } catch {
+      // ignore transient error
+    } finally {
+      setRefreshingWeather(false);
+    }
+  };
 
   const handleSync = async () => {
     if (syncing) return;
@@ -93,18 +171,89 @@ export function HomeDashboard({
   return (
     <div className="pa-chat-canvas flex min-h-0 flex-1 flex-col overflow-y-auto px-6 py-10">
       <div className="mx-auto flex w-full max-w-3xl flex-1 flex-col justify-center">
-        {/* Top Greeting & Reserved Weather/Status Strip */}
+        {/* Top Greeting & Live Dual-City Weather Strip */}
         <div className="mb-10 text-center">
           <h1 className="text-2xl font-semibold tracking-tight text-white sm:text-3xl">
             {greeting}，{userName === "你" ? "欢迎回来" : userName}
           </h1>
-          <div className="mt-3 inline-flex flex-wrap items-center justify-center gap-2.5 text-xs text-[#8ea1b5]">
+          <div className="mt-3 inline-flex flex-wrap items-center justify-center gap-2 text-xs text-[#8ea1b5]">
             <span>{dateLabel}</span>
             <span className="text-[#334658]">·</span>
-            <span className="inline-flex items-center gap-1 rounded-full border border-[#22303c] bg-[#17212b]/80 px-2.5 py-0.5 text-[11px] text-[#9ec4e6]">
-              <CloudSun className="h-3.5 w-3.5 text-amber-300/90" />
-              天气与问候即将接入
-            </span>
+            {weatherList.length > 0 ? (
+              <>
+                {weatherList.map((w) => (
+                  <button
+                    key={`${w.city}-${w.latitude}-${w.longitude}`}
+                    type="button"
+                    onClick={onOpenWeatherSettings}
+                    title={[
+                      w.advice,
+                      w.apparent_c !== null ? `体感 ${Math.round(w.apparent_c)}°C` : "",
+                      w.humidity !== null ? `湿度 ${w.humidity}%` : "",
+                      w.precip_prob !== null ? `降水概率 ${w.precip_prob}%` : "",
+                      "点击管理天气城市（最多 2 个）",
+                    ]
+                      .filter(Boolean)
+                      .join(" · ")}
+                    className="inline-flex items-center gap-1.5 rounded-full border border-[#22303c] bg-[#17212b]/85 px-2.5 py-0.5 text-[11px] text-[#cbe2f8] transition hover:border-[#5288c1]/60 hover:text-white"
+                  >
+                    {w.is_current_location && (
+                      <MapPin className="h-3 w-3 shrink-0 text-[#6ab2f2]" />
+                    )}
+                    <WeatherIcon icon={w.icon} className="h-3.5 w-3.5 shrink-0" />
+                    <span>{formatWeatherPillText(w)}</span>
+                  </button>
+                ))}
+                {weatherList.length < 2 && onOpenWeatherSettings && (
+                  <button
+                    type="button"
+                    onClick={onOpenWeatherSettings}
+                    title="添加第 2 个关注城市"
+                    className="inline-flex items-center gap-0.5 rounded-full border border-dashed border-[#2b3c4d] bg-[#17212b]/50 px-2 py-0.5 text-[11px] text-[#8ea1b5] transition hover:border-[#5288c1]/60 hover:text-white"
+                  >
+                    <Plus className="h-3 w-3" />
+                    第2城
+                  </button>
+                )}
+                {onRefreshWeather && (
+                  <button
+                    type="button"
+                    onClick={() => void handleRefreshWeather()}
+                    disabled={refreshingWeather}
+                    title="刷新天气"
+                    className="rounded-full p-1 text-[#6c7f92] transition hover:bg-white/[0.06] hover:text-white disabled:opacity-40"
+                  >
+                    <RefreshCw className={`h-3 w-3 ${refreshingWeather ? "animate-spin" : ""}`} />
+                  </button>
+                )}
+              </>
+            ) : (
+              <div className="inline-flex items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={locating}
+                  onClick={() => void handleLocate()}
+                  className="inline-flex items-center gap-1 rounded-full border border-[#22303c] bg-[#17212b]/80 px-2.5 py-0.5 text-[11px] text-[#9ec4e6] transition hover:border-[#5288c1]/60 hover:text-white disabled:opacity-50"
+                >
+                  {locating ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin text-[#6ab2f2]" />
+                  ) : (
+                    <MapPin className="h-3.5 w-3.5 text-[#6ab2f2]" />
+                  )}
+                  {locating ? "定位中..." : "定位获取天气"}
+                </button>
+                {onOpenWeatherSettings && (
+                  <button
+                    type="button"
+                    onClick={onOpenWeatherSettings}
+                    className="inline-flex items-center gap-1 rounded-full border border-[#22303c] bg-[#17212b]/60 px-2.5 py-0.5 text-[11px] text-[#8ea1b5] transition hover:border-[#5288c1]/60 hover:text-white"
+                  >
+                    <CloudSun className="h-3 w-3 text-amber-300/80" />
+                    手动选城市
+                  </button>
+                )}
+              </div>
+            )}
             {data?.browser && (
               <span
                 className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] ${
@@ -119,6 +268,23 @@ export function HomeDashboard({
               </span>
             )}
           </div>
+          {primaryAdvice && (
+            <p className="mt-2 text-xs text-[#9ec4e6]/90">{primaryAdvice}</p>
+          )}
+          {weatherErr && (
+            <p className="mt-2 text-xs text-amber-300/90">
+              {weatherErr}
+              {onOpenWeatherSettings && (
+                <button
+                  type="button"
+                  onClick={onOpenWeatherSettings}
+                  className="ml-2 underline hover:text-white"
+                >
+                  手动添加城市
+                </button>
+              )}
+            </p>
+          )}
         </div>
 
         {/* Two Restrained Quick-Check Cards: Mailbox + Push Notifications */}

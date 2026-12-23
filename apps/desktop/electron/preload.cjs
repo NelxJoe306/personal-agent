@@ -14,6 +14,8 @@ const { contextBridge, ipcRenderer } = require("electron");
 contextBridge.exposeInMainWorld("paDesktop", {
   getConnection: () => ipcRenderer.invoke("pa:get-connection"),
 
+  getSystemLocation: () => ipcRenderer.invoke("pa:get-system-location"),
+
   notify: (title, body, sessionId) => {
     ipcRenderer.send("pa:notify", {
       title: typeof title === "string" ? title : "",

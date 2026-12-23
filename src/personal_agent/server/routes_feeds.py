@@ -164,6 +164,7 @@ def build_feeds_and_lifecycle_routes(
                     "weekday": body.get("weekday", 0),
                     "enabled": bool(body.get("enabled", True)),
                     "catch_up_on_wakeup": bool(body.get("catch_up_on_wakeup", True)),
+                    "delivery_mode": str(body.get("delivery_mode", "proactive_chat")).strip().lower() or "proactive_chat",
                     "content": raw_content,
                 }
             )
@@ -305,6 +306,7 @@ def build_feeds_and_lifecycle_routes(
             feeds_store,
             transport=runtime._web_transport,
             dns_resolver=runtime._web_dns_resolver,
+            allow_fake_ip=True if getattr(runtime.config, "allow_fake_ip", False) else None,
         )
         snap = await asyncio.to_thread(
             _build_feeds_snapshot, runtime, feeds_store, wakeup, briefing_scheduler

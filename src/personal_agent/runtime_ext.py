@@ -55,11 +55,12 @@ class RuntimeTimeouts:
         *,
         max_model_requests: int | None = None,
         max_tool_calls: int | None = None,
+        disable_tool_timeout: bool = False,
     ) -> RunLimits:
         return RunLimits(
             max_model_requests=max_model_requests,
             max_tool_calls=max_tool_calls,
-            tool_timeout=self.tool_execution_timeout,
+            tool_timeout=None if disable_tool_timeout else self.tool_execution_timeout,
             run_timeout=self.run_timeout,
             cleanup_timeout=self.shutdown_grace_timeout,
         )
@@ -182,6 +183,64 @@ def annotate_tool_stall_advisory(
         "summarize what succeeded or was saved so far along with the blocker, "
         "and let the user decide the next step."
     )
+    last_msg = messages[-1]
+    assert isinstance(last_msg, ToolResultMessage)
+    updated_last = replace(last_msg, content=[*last_msg.content, TextContent(text=advisory)])
+    return [*messages[:-1], updated_last]
+
+
+def annotate_step_budget_advisory(
+    messages: list[Message],
+    *,
+    requests_used: int,
+    max_model_requests: int,
+    tool_calls_used: int = 0,
+    max_tool_calls: int | None = None,
+    warn_remaining_requests: int = 4,
+    warn_remaining_tool_calls: int = 6,
+) -> list[Message]:
+    """Attach a KV-cache-safe soft-landing notice on the latest ToolResultMessage when a Worker nears its step budget.
+
+    Never mutates earlier messages so server-side KV prefix cache stays intact.
+    `requests_used` is the number of completed model requests so far in this run (0 before request #1).
+    """
+    if not messages or not isinstance(messages[-1], ToolResultMessage):
+        return messages
+    if max_model_requests <= 0:
+        return messages
+
+    remaining_requests = max(0, max_model_requests - max(0, requests_used))
+    remaining_tools = (
+        max(0, max_tool_calls - max(0, tool_calls_used))
+        if max_tool_calls is not None and max_tool_calls > 0
+        else None
+    )
+
+    low_requests = remaining_requests <= max(1, warn_remaining_requests)
+    low_tools = remaining_tools is not None and remaining_tools <= max(1, warn_remaining_tool_calls)
+    if not low_requests and not low_tools:
+        return messages
+
+    tools_part = (
+        f", tool_calls: {tool_calls_used}/{max_tool_calls} ({remaining_tools} left)"
+        if remaining_tools is not None and max_tool_calls is not None
+        else ""
+    )
+    if remaining_requests <= 1 or (remaining_tools is not None and remaining_tools <= 0):
+        advisory = (
+            f"[Runtime Step Budget Notice — FINAL STEP] Budget exhausted "
+            f"(requests: {requests_used}/{max_model_requests}, this is your LAST reply{tools_part}). "
+            "Do NOT call any more tools. Immediately output your complete final summary using all verified findings "
+            "gathered so far, and briefly list any sources you did not reach."
+        )
+    else:
+        advisory = (
+            f"[Runtime Step Budget Notice] Low remaining step budget "
+            f"(requests: {requests_used}/{max_model_requests}, {remaining_requests} left{tools_part}). "
+            "Stop opening new sites/tabs or retrying slow/failed pages; wrap up at most one essential step "
+            "and synthesize all verified findings gathered so far before the budget runs out."
+        )
+
     last_msg = messages[-1]
     assert isinstance(last_msg, ToolResultMessage)
     updated_last = replace(last_msg, content=[*last_msg.content, TextContent(text=advisory)])

@@ -16,6 +16,7 @@ import type {
   StoredMessage,
   UserProfile,
   WakeupResponse,
+  WeatherResponse,
 } from "./types";
 
 export class ApiError extends Error {
@@ -228,6 +229,16 @@ export async function setPermissionMode(
   });
 }
 
+export async function setNetworkSettings(
+  conn: ConnectionInfo,
+  allowFakeIp: boolean
+): Promise<{ allow_fake_ip: boolean }> {
+  return requestJson(conn, "/api/network", {
+    method: "POST",
+    body: JSON.stringify({ allow_fake_ip: allowFakeIp, persist: true }),
+  });
+}
+
 // --- MCP Connectors & Isolated Secrets ---
 
 export async function fetchMcpSnapshot(conn: ConnectionInfo): Promise<McpSnapshotResponse> {
@@ -430,6 +441,28 @@ export async function abortChat(conn: ConnectionInfo, botId?: string): Promise<v
 
 // --- Wakeup Lifecycle & Tier-1 Feeds ---
 
+export async function fetchWeather(
+  conn: ConnectionInfo,
+  refresh = false
+): Promise<WeatherResponse> {
+  const qs = refresh ? "?refresh=1" : "";
+  return requestJson<WeatherResponse>(conn, `/api/weather${qs}`);
+}
+
+export async function updateWeatherCities(
+  conn: ConnectionInfo,
+  payload:
+    | { action: "add"; city: string }
+    | { action: "set_location"; latitude: number; longitude: number; name?: string }
+    | { action: "remove"; index?: number; name?: string }
+    | { action: "replace"; cities: Array<string | { name: string; latitude: number; longitude: number; is_current_location?: boolean }> }
+): Promise<WeatherResponse> {
+  return requestJson<WeatherResponse>(conn, "/api/weather/cities", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
 export async function triggerLifecycleWakeup(
   conn: ConnectionInfo,
   reason: "app_start" | "resume" | "unlock" | "online" | "manual" = "manual",
@@ -501,6 +534,7 @@ export async function upsertBriefingJob(
     weekday?: number;
     enabled?: boolean;
     catch_up_on_wakeup?: boolean;
+    delivery_mode?: "proactive_chat" | "direct";
     content: string;
   }
 ): Promise<FeedsSnapshotResponse> {
