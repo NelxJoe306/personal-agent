@@ -5,8 +5,10 @@ import hashlib
 import json
 import logging
 import mimetypes
+import os
 import re
 import stat
+import tempfile
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -227,12 +229,25 @@ class MemoryPreferencesStore:
         self._cache_text = result
         return result
 
+    def _write_atomic(self, content: str) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=".memory-", dir=self.path.parent)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+                handle.write(content)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_name, self.path)
+        finally:
+            if os.path.exists(tmp_name):
+                os.unlink(tmp_name)
+        self._cache_stat = None
+
     def add_preference(self, text: str) -> str:
         clean = " ".join(text.strip().split())
         if not clean:
             raise ValueError("Preference text cannot be empty")
         bullet = clean if clean.startswith("- ") else f"- {clean}"
-        self.path.parent.mkdir(parents=True, exist_ok=True)
         existing_lines = (
             self.path.read_text(encoding="utf-8", errors="replace").splitlines()
             if self.path.is_file()
@@ -243,8 +258,7 @@ class MemoryPreferencesStore:
                 existing_lines = ["# User Preferences (MEMORY.md)", "", bullet]
             else:
                 existing_lines.append(bullet)
-            self.path.write_text("\n".join(existing_lines).rstrip() + "\n", encoding="utf-8")
-            self._cache_stat = None
+            self._write_atomic("\n".join(existing_lines).rstrip() + "\n")
         return bullet
 
     def list_preferences(self) -> list[str]:
@@ -276,8 +290,7 @@ class MemoryPreferencesStore:
         if target_idx is None:
             return None
         removed = lines.pop(target_idx).strip()
-        self.path.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
-        self._cache_stat = None
+        self._write_atomic("\n".join(lines).rstrip() + "\n")
         return removed
 
 

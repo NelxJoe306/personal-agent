@@ -121,7 +121,7 @@ def test_checkpoint_needs_router_decision_triage() -> None:
         )
         is True
     )
-    # Error burst -> wakes Router
+    # Error burst using real runtime `recent_actions` `[error]` format -> wakes Router
     assert (
         checkpoint_needs_router_decision(
             {
@@ -129,7 +129,11 @@ def test_checkpoint_needs_router_decision_triage() -> None:
                 "checkpoint_number": 1,
                 "idle_s": 2.0,
                 "streaming_active": False,
-                "recent_actions": ["web_fetch error", "browser_run error", "bash error"],
+                "recent_actions": [
+                    "web_fetch(https://example.com) [error]",
+                    "browser_run(script) [error]",
+                    "bash(pytest) [error]",
+                ],
             }
         )
         is True
@@ -203,8 +207,17 @@ async def test_briefing_retry_circuit_breaker_and_backoff(tmp_path: Path) -> Non
         # Circuit open for rest of 2026-12-23 even 5 hours later!
         assert await scheduler.check_due_jobs(reason="schedule", now=t2 + timedelta(hours=5)) == []
 
-        # Next day slot (2026-12-24) resets and runs again
+        # Next day slot (2026-12-24) resets and runs even if previous day's failure was <30m ago
+        # (simulate previous slot failing at 23:55 and next slot starting at 00:05 when time_of_day is due)
         next_day = datetime(2026, 12, 24, 8, 0, tzinfo=tz8)
+        scheduler._save_job_state(
+            "ai-daily",
+            {
+                **scheduler.get_job_state("ai-daily"),
+                "last_failed_at": (next_day - timedelta(minutes=10)).astimezone(timezone.utc).isoformat(timespec="seconds"),
+            },
+            now=next_day - timedelta(minutes=10),
+        )
         assert await scheduler.check_due_jobs(reason="schedule", now=next_day) == ["ai-daily"]
         await scheduler._running_tasks["ai-daily"]
         assert scheduler.get_job_state("ai-daily")["failed_slot"] == "2026-12-24"

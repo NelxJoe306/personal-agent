@@ -534,7 +534,7 @@ class BriefingScheduler:
                 continue
             # Exponential backoff cooldown (30m -> 60m -> circuit open) on consecutive failures in the same slot
             failed_dt = _parse_utc(st["last_failed_at"])
-            if failed_dt is not None:
+            if same_failed_slot and failed_dt is not None:
                 backoff_minutes = BRIEFING_FAILED_RETRY_COOLDOWN_MINUTES * (2 ** max(0, attempts - 1))
                 if (now_utc - failed_dt) < timedelta(minutes=backoff_minutes):
                     continue

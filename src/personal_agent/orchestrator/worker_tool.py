@@ -108,7 +108,9 @@ def checkpoint_needs_router_decision(payload: dict[str, Any]) -> bool:
     recent = [str(x).strip() for x in (payload.get("recent_actions") or []) if str(x).strip()]
     if recent:
         tail6 = recent[-6:]
-        err_count = sum(1 for item in tail6 if item.endswith(" error") or "(error)" in item)
+        err_count = sum(
+            1 for item in tail6 if "[error]" in item or item.endswith(" error") or "(error)" in item
+        )
         if err_count >= 3:
             return True
         if len(recent) >= 3 and len(set(recent[-3:])) == 1:
