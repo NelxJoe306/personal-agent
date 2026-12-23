@@ -193,7 +193,7 @@ def annotate_step_budget_advisory(
     messages: list[Message],
     *,
     requests_used: int,
-    max_model_requests: int,
+    max_model_requests: int | None,
     tool_calls_used: int = 0,
     max_tool_calls: int | None = None,
     warn_remaining_requests: int = 4,
@@ -206,39 +206,51 @@ def annotate_step_budget_advisory(
     """
     if not messages or not isinstance(messages[-1], ToolResultMessage):
         return messages
-    if max_model_requests <= 0:
-        return messages
 
-    remaining_requests = max(0, max_model_requests - max(0, requests_used))
+    remaining_requests = (
+        max(0, max_model_requests - max(0, requests_used))
+        if max_model_requests is not None and max_model_requests > 0
+        else None
+    )
     remaining_tools = (
         max(0, max_tool_calls - max(0, tool_calls_used))
         if max_tool_calls is not None and max_tool_calls > 0
         else None
     )
+    if remaining_requests is None and remaining_tools is None:
+        return messages
 
-    low_requests = remaining_requests <= max(1, warn_remaining_requests)
+    low_requests = remaining_requests is not None and remaining_requests <= max(1, warn_remaining_requests)
     low_tools = remaining_tools is not None and remaining_tools <= max(1, warn_remaining_tool_calls)
     if not low_requests and not low_tools:
         return messages
 
+    req_part = (
+        f"requests: {requests_used}/{max_model_requests}"
+        if max_model_requests is not None and max_model_requests > 0
+        else f"requests: {requests_used}"
+    )
     tools_part = (
         f", tool_calls: {tool_calls_used}/{max_tool_calls} ({remaining_tools} left)"
         if remaining_tools is not None and max_tool_calls is not None
         else ""
     )
-    if remaining_requests <= 1 or (remaining_tools is not None and remaining_tools <= 0):
+    if (remaining_requests is not None and remaining_requests <= 1) or (
+        remaining_tools is not None and remaining_tools <= 0
+    ):
         advisory = (
             f"[Runtime Step Budget Notice — FINAL STEP] Budget exhausted "
-            f"(requests: {requests_used}/{max_model_requests}, this is your LAST reply{tools_part}). "
+            f"({req_part}, this is your LAST reply{tools_part}). "
             "Do NOT call any more tools. Immediately output your complete final summary using all verified findings "
             "gathered so far, and briefly list any sources you did not reach."
         )
     else:
+        rem_label = f", {remaining_requests} left" if remaining_requests is not None else ""
         advisory = (
             f"[Runtime Step Budget Notice] Low remaining step budget "
-            f"(requests: {requests_used}/{max_model_requests}, {remaining_requests} left{tools_part}). "
-            "Stop opening new sites/tabs or retrying slow/failed pages; wrap up at most one essential step "
-            "and synthesize all verified findings gathered so far before the budget runs out."
+            f"({req_part}{rem_label}{tools_part}). "
+            "Stop opening new sites/tabs or retrying slow/failed pages; if the task asks to save output to a file, "
+            "immediately `write` all gathered findings to disk NOW before your final step, then output your concise summary."
         )
 
     last_msg = messages[-1]
