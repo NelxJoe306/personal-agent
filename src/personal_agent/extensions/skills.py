@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import inspect
 import json
-from collections.abc import Sequence
+import logging
+from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +20,10 @@ from pi_python.plugins import (
 )
 
 from ..runtime_ext import ExtensionHealth
+
+logger = logging.getLogger(__name__)
+
+SkillBootstrapResolver = Callable[[Skill], Awaitable[str | None] | str | None]
 
 
 class SkillCommandError(ValueError):
@@ -75,6 +81,7 @@ class SkillsPromptsExtension:
         extra_skill_paths: Sequence[Path | str] = (),
         trusted_workspaces_path: Path | None = None,
         trust_workspace: bool = False,
+        skill_bootstrap_resolver: SkillBootstrapResolver | None = None,
     ) -> None:
         self.global_skills_dir = global_skills_dir
         self.global_prompts_dir = global_prompts_dir
@@ -82,6 +89,7 @@ class SkillsPromptsExtension:
         self.extra_skill_paths: tuple[Path, ...] = self._normalize_extra_paths(extra_skill_paths)
         self.trusted_workspaces_path = trusted_workspaces_path
         self._explicit_trust = trust_workspace
+        self.skill_bootstrap_resolver = skill_bootstrap_resolver
         self.skills: list[Skill] = []
         self.prompts: list[PromptTemplate] = []
         self.diagnostics: list[str] = []
@@ -282,7 +290,23 @@ class SkillsPromptsExtension:
             if root is None or not _is_safe_contained_file(skill.path, root):
                 raise PermissionError(f"Skill '{skill.name}' is outside its allowed directory.")
             if path is None:
-                return skill_block(skill)
+                base_output = skill_block(skill)
+                resolver = ext.skill_bootstrap_resolver
+                if resolver is not None:
+                    try:
+                        resolved = resolver(skill)
+                        if inspect.isawaitable(resolved):
+                            resolved = await resolved
+                        if isinstance(resolved, str) and resolved.strip():
+                            return (
+                                f"{base_output}\n\n"
+                                f'<expanded_skill_guide skill="{skill.name}" source="live-cli">\n'
+                                f"{resolved.strip()}\n"
+                                f"</expanded_skill_guide>"
+                            )
+                    except Exception:
+                        logger.debug("Skill bootstrap resolver failed for '%s'", skill.name, exc_info=True)
+                return base_output
             if skill.path.name != "SKILL.md":
                 raise ValueError(f"Skill '{skill.name}' has no SKILL.md directory for bundled references.")
             relative = Path(path)

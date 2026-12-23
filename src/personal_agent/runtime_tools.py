@@ -41,6 +41,7 @@ BUILTIN_TOOL_NAMES: frozenset[str] = frozenset(
         "fetch_messages",
         "read_attached_file",
         "save_checkpoint",
+        "manage_memory",
         "read_skill",
         "update_plan",
         "run_subagents",

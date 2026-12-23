@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import logging
 import mimetypes
 import re
@@ -9,7 +10,7 @@ import stat
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from pi_python import (
     AssistantMessage,
@@ -54,6 +55,15 @@ DEFAULT_OUTPUT_RESERVE = 4_000
 DEFAULT_SAFETY_MARGIN = 1_000
 MAX_MEMORY_MD_CHARS = 4_000
 MAX_RECALL_HITS = 5
+
+_SYSTEM_INJECTED_PREFIXES: tuple[str, ...] = (
+    "[System: Background Worker Update]",
+    "[System: Proactive Message]",
+)
+_UNTRUSTED_XML_BLOCK_RE = re.compile(
+    r"<untrusted_[A-Za-z0-9_]+>.*?</untrusted_[A-Za-z0-9_]+>",
+    re.DOTALL | re.IGNORECASE,
+)
 
 
 def estimate_text_tokens(text: str) -> int:
@@ -236,6 +246,39 @@ class MemoryPreferencesStore:
             self.path.write_text("\n".join(existing_lines).rstrip() + "\n", encoding="utf-8")
             self._cache_stat = None
         return bullet
+
+    def list_preferences(self) -> list[str]:
+        if not self.path.is_file():
+            return []
+        lines = self.path.read_text(encoding="utf-8", errors="replace").splitlines()
+        return [ln.strip() for ln in lines if ln.strip().startswith("- ")]
+
+    def remove_preference(self, match: str) -> str | None:
+        """Remove a matching preference bullet from MEMORY.md by exact line or case-insensitive substring."""
+        clean = " ".join(match.strip().split())
+        if not clean or not self.path.is_file():
+            return None
+        needle = clean.removeprefix("- ").strip().lower()
+        lines = self.path.read_text(encoding="utf-8", errors="replace").splitlines()
+        exact_idx: int | None = None
+        substr_indices: list[int] = []
+        for idx, ln in enumerate(lines):
+            stripped = ln.strip()
+            if not stripped.startswith("- "):
+                continue
+            body_low = stripped.removeprefix("- ").strip().lower()
+            if body_low == needle or stripped.lower() == clean.lower():
+                exact_idx = idx
+                break
+            if needle and needle in body_low:
+                substr_indices.append(idx)
+        target_idx = exact_idx if exact_idx is not None else (substr_indices[0] if len(substr_indices) == 1 else None)
+        if target_idx is None:
+            return None
+        removed = lines.pop(target_idx).strip()
+        self.path.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
+        self._cache_stat = None
+        return removed
 
 
 @dataclass(frozen=True, slots=True)
@@ -558,8 +601,13 @@ class ContextHarness:
             text = rec.full_text()
             if not text or text.startswith("[REDACTED:"):
                 continue
+            if text.lstrip().startswith(_SYSTEM_INJECTED_PREFIXES):
+                continue
+            cleaned_text = _UNTRUSTED_XML_BLOCK_RE.sub("", text).strip()
+            if not cleaned_text:
+                continue
             sources = tuple(sorted(self.store.file_sources([rec.id], include_revoked=True)))
-            for topic, fact_text in extract_candidate_facts(text):
+            for topic, fact_text in extract_candidate_facts(cleaned_text):
                 candidate_facts.append((topic, fact_text, rec.id, sources))
         receipt = self.store.commit_memory_job_facts(
             job_id=job.id,
@@ -1038,9 +1086,121 @@ class ContextHarness:
             harness.active_task_id = cp.task_id
             return f"Saved checkpoint {cp.task_id} v{cp.version}: {cp.goal}"
 
+        @tool
+        async def manage_memory(
+            action: Literal[
+                "list",
+                "add_preference",
+                "remove_preference",
+                "add_fact",
+                "delete_fact",
+            ] = "list",
+            text: str = "",
+            topic: str = "general",
+            fact_id: str = "",
+        ) -> str:
+            """Inspect or update durable user preferences (MEMORY.md) and workspace semantic facts.
+
+            Args:
+                action: 'list' to view saved preferences and active facts; 'add_preference' / 'remove_preference'
+                    to manage permanent user preferences in MEMORY.md; 'add_fact' / 'delete_fact' to manage
+                    long-term workspace semantic facts in SQLite.
+                text: Preference or fact text (for add_preference, remove_preference, add_fact). Never store secrets/tokens.
+                topic: Short topic slug for add_fact (e.g. 'general', 'profile', 'project', 'workflow', 'deploy').
+                fact_id: Semantic fact ID (`fact_...`) to revoke when action='delete_fact'.
+            """
+            act = action.strip().lower()
+            if act == "list":
+                if permission_gate is not None:
+                    await permission_gate.authorize("manage_memory", "read-only", {"action": "list"})
+                prefs = await asyncio.to_thread(harness.memory.list_preferences)
+                facts = await asyncio.to_thread(harness.store.list_semantic_facts, active_only=True, limit=50)
+                return json.dumps(
+                    {
+                        "preferences": prefs,
+                        "semantic_facts": [
+                            {
+                                "id": f.id,
+                                "topic": f.topic,
+                                "fact_text": f.fact_text,
+                                "created_at": f.created_at,
+                            }
+                            for f in facts
+                        ],
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+
+            if permission_gate is not None:
+                await permission_gate.authorize(
+                    "manage_memory",
+                    "memory-write",
+                    {"action": act, "topic": topic, "fact_id": fact_id, "text": text[:160]},
+                )
+
+            if act == "add_preference":
+                clean = " ".join(text.strip().split())
+                if not clean:
+                    raise ValueError("text is required for action='add_preference'")
+                if len(clean) > 300:
+                    raise ValueError("Preference text must be <= 300 characters; keep durable preferences concise.")
+                bullet = await asyncio.to_thread(harness.memory.add_preference, clean)
+                return json.dumps({"status": "saved", "preference": bullet}, ensure_ascii=False)
+
+            if act == "remove_preference":
+                clean = text.strip()
+                if not clean:
+                    raise ValueError("text is required for action='remove_preference'")
+                removed = await asyncio.to_thread(harness.memory.remove_preference, clean)
+                if removed is None:
+                    return json.dumps(
+                        {"status": "not_found", "message": f"No unique preference matched: {clean}"},
+                        ensure_ascii=False,
+                    )
+                return json.dumps({"status": "removed", "preference": removed}, ensure_ascii=False)
+
+            if act == "add_fact":
+                clean = " ".join(text.strip().split())
+                if not clean:
+                    raise ValueError("text is required for action='add_fact'")
+                rec, created = await asyncio.to_thread(
+                    harness.store.add_semantic_fact,
+                    topic=topic or "general",
+                    fact_text=clean,
+                    source_msg_id="manual",
+                )
+                harness._fact_terms_cache.clear()
+                await asyncio.to_thread(harness.sync_all_topics)
+                return json.dumps(
+                    {
+                        "status": "added" if created else "already_exists",
+                        "fact": {"id": rec.id, "topic": rec.topic, "fact_text": rec.fact_text},
+                    },
+                    ensure_ascii=False,
+                )
+
+            if act == "delete_fact":
+                clean_id = fact_id.strip()
+                if not clean_id:
+                    raise ValueError("fact_id is required for action='delete_fact'")
+                deleted = await asyncio.to_thread(harness.store.delete_semantic_fact, clean_id)
+                if deleted:
+                    harness._fact_terms_cache.clear()
+                    await asyncio.to_thread(harness.sync_all_topics)
+                return json.dumps(
+                    {"status": "deleted" if deleted else "not_found", "fact_id": clean_id},
+                    ensure_ascii=False,
+                )
+
+            raise ValueError(
+                "Unsupported action. Expected one of: list, add_preference, remove_preference, add_fact, delete_fact."
+            )
+
         setattr(search_ledger, "permission_tier", "read-only")
         setattr(fetch_messages, "permission_tier", "read-only")
         setattr(read_attached_file, "permission_tier", "read-only")
         setattr(save_checkpoint, "permission_tier", "memory-write")
+        setattr(manage_memory, "permission_tier", "memory-write")
 
-        return [search_ledger, fetch_messages, read_attached_file, save_checkpoint]
+        return [search_ledger, fetch_messages, read_attached_file, save_checkpoint, manage_memory]

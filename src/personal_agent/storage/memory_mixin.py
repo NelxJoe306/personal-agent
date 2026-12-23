@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from collections.abc import Sequence
 from typing import Any, Literal
@@ -12,6 +13,19 @@ from .models import (
     SemanticFactRecord,
     _utc_now,
 )
+
+_FACT_BULLET_PREFIX_RE = re.compile(r"^\s*(?:[-*•]+|\d+[.)、])\s*")
+_TOPIC_SAFE_RE = re.compile(r"[^a-z0-9_-]+")
+
+
+def _normalize_fact_key(text: str) -> str:
+    stripped = _FACT_BULLET_PREFIX_RE.sub("", text.strip())
+    return " ".join(stripped.lower().split())
+
+
+def _normalize_topic(topic: str) -> str:
+    clean = _TOPIC_SAFE_RE.sub("-", topic.strip().lower()).strip("-")
+    return clean[:40] or "general"
 
 
 class _SemanticMemoryMixin:
@@ -115,6 +129,16 @@ class _SemanticMemoryMixin:
                         committed_at=str(existing_rcpt["committed_at"]),
                     )
 
+                existing_rows = conn.execute(
+                    "SELECT fact_text FROM semantic_facts WHERE workspace = ? AND status = 'active';",
+                    (ws,),
+                ).fetchall()
+                existing_norm_keys = {
+                    _normalize_fact_key(str(r["fact_text"]))
+                    for r in existing_rows
+                    if str(r["fact_text"]).strip()
+                }
+
                 for topic, fact_text, source_msg_id, source_bindings in facts:
                     clean_fact = fact_text.strip()
                     if not clean_fact or not source_msg_id:
@@ -122,11 +146,8 @@ class _SemanticMemoryMixin:
                     b_tuple = tuple(dict.fromkeys(b for b in source_bindings if b))
                     if self._has_revoked_source(conn, b_tuple):
                         continue
-                    dup = conn.execute(
-                        "SELECT 1 FROM semantic_facts WHERE workspace = ? AND topic = ? AND fact_text = ? AND status = 'active' LIMIT 1;",
-                        (ws, topic, clean_fact),
-                    ).fetchone()
-                    if dup is not None:
+                    norm_key = _normalize_fact_key(clean_fact)
+                    if not norm_key or norm_key in existing_norm_keys:
                         continue
                     fid = f"fact_{uuid4().hex[:12]}"
                     conn.execute(
@@ -137,8 +158,9 @@ class _SemanticMemoryMixin:
                         )
                         VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?);
                         """,
-                        (fid, topic, clean_fact, ws, source_msg_id, json.dumps(list(b_tuple)), now, now),
+                        (fid, _normalize_topic(topic), clean_fact, ws, source_msg_id, json.dumps(list(b_tuple)), now, now),
                     )
+                    existing_norm_keys.add(norm_key)
                     committed += 1
 
                 conn.execute(
@@ -255,6 +277,105 @@ class _SemanticMemoryMixin:
                 )
                 for r in rows
             ]
+
+    def add_semantic_fact(
+        self,
+        *,
+        topic: str = "general",
+        fact_text: str,
+        source_msg_id: str = "manual",
+        source_binding_ids: Sequence[str] = (),
+    ) -> tuple[SemanticFactRecord, bool]:
+        """Insert a durable semantic fact (deduplicated by normalized text within the active workspace)."""
+        clean_fact = " ".join(fact_text.strip().split())
+        if not clean_fact:
+            raise ValueError("fact_text cannot be empty")
+        if len(clean_fact) > 500:
+            clean_fact = clean_fact[:500].rstrip()
+        norm_topic = _normalize_topic(topic)
+        norm_key = _normalize_fact_key(clean_fact)
+        now = _utc_now()
+        ws = self.workspace or ""
+        b_tuple = tuple(dict.fromkeys(b for b in source_binding_ids if b))
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE;")
+            try:
+                rows = conn.execute(
+                    "SELECT * FROM semantic_facts WHERE workspace = ? AND status = 'active';",
+                    (ws,),
+                ).fetchall()
+                for r in rows:
+                    if _normalize_fact_key(str(r["fact_text"])) == norm_key:
+                        conn.execute(
+                            "UPDATE semantic_facts SET updated_at = ? WHERE id = ?;",
+                            (now, r["id"]),
+                        )
+                        conn.execute("COMMIT;")
+                        return (
+                            SemanticFactRecord(
+                                id=str(r["id"]),
+                                topic=str(r["topic"]),
+                                fact_text=str(r["fact_text"]),
+                                workspace=str(r["workspace"]),
+                                source_msg_id=str(r["source_msg_id"]),
+                                source_binding_ids=tuple(json.loads(str(r["source_binding_ids_json"]))),
+                                status="active",
+                                created_at=str(r["created_at"]),
+                            ),
+                            False,
+                        )
+                fid = f"fact_{uuid4().hex[:12]}"
+                conn.execute(
+                    """
+                    INSERT INTO semantic_facts(
+                        id, topic, fact_text, workspace, source_msg_id, source_binding_ids_json,
+                        status, created_at, updated_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?);
+                    """,
+                    (fid, norm_topic, clean_fact, ws, source_msg_id or "manual", json.dumps(list(b_tuple)), now, now),
+                )
+                conn.execute("COMMIT;")
+            except Exception:
+                conn.execute("ROLLBACK;")
+                raise
+        return (
+            SemanticFactRecord(
+                id=fid,
+                topic=norm_topic,
+                fact_text=clean_fact,
+                workspace=ws,
+                source_msg_id=source_msg_id or "manual",
+                source_binding_ids=b_tuple,
+                status="active",
+                created_at=now,
+            ),
+            True,
+        )
+
+    def delete_semantic_fact(self, fact_id: str) -> bool:
+        """Soft-revoke an active semantic fact by ID within the current workspace."""
+        clean_id = fact_id.strip()
+        if not clean_id:
+            return False
+        now = _utc_now()
+        clauses = ["id = ?", "status = 'active'"]
+        params: list[Any] = [clean_id]
+        if self.workspace is not None:
+            clauses.append("workspace = ?")
+            params.append(self.workspace)
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE;")
+            try:
+                cur = conn.execute(
+                    f"UPDATE semantic_facts SET status = 'revoked', updated_at = ? WHERE {' AND '.join(clauses)};",
+                    (now, *params),
+                )
+                conn.execute("COMMIT;")
+                return cur.rowcount > 0
+            except Exception:
+                conn.execute("ROLLBACK;")
+                raise
 
     def get_memory_receipt(self, job_id: str) -> MemoryReceiptRecord | None:
         with self._connect() as conn:

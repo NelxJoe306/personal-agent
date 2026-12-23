@@ -33,6 +33,7 @@ STATE_LAST_CHECK_AT = "wakeup_last_check_at"
 STATE_LAST_BRIEF_AT = "wakeup_last_brief_at"
 
 BRIEFING_LLM_TIMEOUT_SECONDS = 45.0
+DAILY_BRIEF_EARLIEST_HOUR = 6
 
 
 def _utc_now(now: datetime | None = None) -> datetime:
@@ -243,6 +244,7 @@ class WakeupCoordinator:
         allow_fake_ip: bool | Callable[[], bool | None] | None = None,
         get_weather_snapshots: Callable[[], Awaitable[list[Any]]] | None = None,
         on_proactive_message: Callable[[str, str, str, NotificationRecord], Awaitable[bool]] | None = None,
+        daily_brief_earliest_hour: int = DAILY_BRIEF_EARLIEST_HOUR,
     ) -> None:
         self.daemon_store = daemon_store
         self.mail_store = mail_store
@@ -258,6 +260,7 @@ class WakeupCoordinator:
         self._allow_fake_ip = allow_fake_ip
         self._get_weather_snapshots = get_weather_snapshots
         self._on_proactive_message = on_proactive_message
+        self.daily_brief_earliest_hour = max(0, min(23, int(daily_brief_earliest_hour)))
         self._lock = asyncio.Lock()
 
     def status_snapshot(self) -> dict[str, Any]:
@@ -354,7 +357,12 @@ class WakeupCoordinator:
             last_check_at = await asyncio.to_thread(self.daemon_store.get_state, STATE_LAST_CHECK_AT, "")
             last_brief_at = await asyncio.to_thread(self.daemon_store.get_state, STATE_LAST_BRIEF_AT, "")
 
-            is_daily_first = cfg.daily_brief_enabled and (last_daily_date != local_today)
+            in_overnight_quiet = (
+                not force
+                and now_local.hour < self.daily_brief_earliest_hour
+                and (bool(last_daily_date) or clean_reason != "app_start")
+            )
+            is_daily_first = cfg.daily_brief_enabled and (last_daily_date != local_today) and not in_overnight_quiet
             mode = "daily_brief" if is_daily_first else "delta"
 
             # Cooldown gate for non-daily delta wakes: 0 network calls, 0 LLM calls.

@@ -119,6 +119,17 @@ class SQLiteSessionStore(_FileAndAuditMixin, _SemanticMemoryMixin):
         self._conn_local.conn = conn
         return conn
 
+    def checkpoint_wal(self, mode: str = "TRUNCATE") -> tuple[int, int, int]:
+        """Run a SQLite WAL checkpoint (`PASSIVE`, `FULL`, `RESTART`, or `TRUNCATE`)."""
+        clean_mode = mode.strip().upper()
+        if clean_mode not in {"PASSIVE", "FULL", "RESTART", "TRUNCATE"}:
+            raise ValueError(f"Unsupported WAL checkpoint mode: {mode!r}")
+        with self._connect() as conn:
+            row = conn.execute(f"PRAGMA wal_checkpoint({clean_mode});").fetchone()
+            if row is None:
+                return (0, 0, 0)
+            return (int(row[0]), int(row[1]), int(row[2]))
+
     def _discard_thread_connection(self, conn: sqlite3.Connection) -> None:
         if getattr(self._conn_local, "conn", None) is conn:
             self._conn_local.conn = None

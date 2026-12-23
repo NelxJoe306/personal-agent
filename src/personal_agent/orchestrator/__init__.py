@@ -42,11 +42,14 @@ from .worker_tool import (
     DEFAULT_WORKER_GRACE_WAIT_SECONDS,
     WORKER_COMPACTION_THRESHOLD_TOKENS,
     WORKER_FORBIDDEN_TOOLS,
+    WORKER_SCRATCH_DIRNAME,
     WorkerCompactionState,
     WorkerManager,
     WorkerUpdateCallback,
+    checkpoint_needs_router_decision,
     create_general_worker_tool,
     create_worker_tools,
+    prune_worker_scratch,
 )
 from .worktree import WorktreeHandle, WorktreeManager
 
@@ -88,6 +91,7 @@ __all__ = [
     "VerificationVerdict",
     "WORKER_COMPACTION_THRESHOLD_TOKENS",
     "WORKER_FORBIDDEN_TOOLS",
+    "WORKER_SCRATCH_DIRNAME",
     "WorkerCompactionState",
     "WorkerManager",
     "WorkerUpdateCallback",
@@ -97,8 +101,10 @@ __all__ = [
     "assert_run_transition",
     "assert_task_transition",
     "build_coding_worker_prompt",
+    "checkpoint_needs_router_decision",
     "create_general_worker_tool",
     "create_lightweight_subagent_tool",
     "create_orchestrator_tools",
     "create_worker_tools",
+    "prune_worker_scratch",
 ]

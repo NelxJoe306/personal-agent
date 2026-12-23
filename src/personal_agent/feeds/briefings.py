@@ -29,6 +29,7 @@ BRIEFING_JOB_TIMEOUT_SECONDS: float | None = None
 BRIEFING_MAX_MODEL_REQUESTS = 40
 BRIEFING_MAX_TOOL_CALLS = 80
 BRIEFING_FAILED_RETRY_COOLDOWN_MINUTES = 30
+BRIEFING_MAX_RETRIES_PER_SLOT = 3
 BRIEFING_SCHEDULER_POLL_SECONDS = 30.0
 BRIEFING_NO_CATCHUP_WINDOW_MINUTES = 5
 BRIEFING_STATE_KEY_PREFIX = "briefing_run:"
@@ -151,6 +152,8 @@ class BriefingScheduler:
             "last_status": "running" if is_running else str(data.get("last_status", "")),
             "last_error": str(data.get("last_error", "")),
             "last_failed_at": str(data.get("last_failed_at", "")),
+            "failed_slot": str(data.get("failed_slot", "")),
+            "failed_attempts": int(data.get("failed_attempts", 0) or 0),
             "running": is_running,
         }
 
@@ -253,6 +256,12 @@ class BriefingScheduler:
                     "last_status": "failed",
                     "last_error": err,
                     "last_failed_at": _fmt_utc(now_utc),
+                    "failed_slot": slot if reason != "manual" else prev_state.get("failed_slot", ""),
+                    "failed_attempts": (
+                        (int(prev_state.get("failed_attempts", 0)) + 1 if prev_state.get("failed_slot") == slot else 1)
+                        if reason != "manual"
+                        else int(prev_state.get("failed_attempts", 0))
+                    ),
                 },
                 now=now_utc,
             )
@@ -410,6 +419,8 @@ class BriefingScheduler:
                     "last_status": "done",
                     "last_error": "",
                     "last_failed_at": "",
+                    "failed_slot": "",
+                    "failed_attempts": 0,
                 },
                 now=now_utc,
             )
@@ -432,6 +443,12 @@ class BriefingScheduler:
         except Exception as exc:
             err_text = f"{type(exc).__name__}: {exc}"
             logger.warning("Briefing job '%s' failed: %s", job.id, err_text, exc_info=True)
+            next_failed_slot = slot if reason != "manual" else prev_state.get("failed_slot", "")
+            next_failed_attempts = (
+                (int(prev_state.get("failed_attempts", 0)) + 1 if prev_state.get("failed_slot") == slot else 1)
+                if reason != "manual"
+                else int(prev_state.get("failed_attempts", 0))
+            )
             await asyncio.to_thread(
                 self._save_job_state,
                 job.id,
@@ -441,6 +458,8 @@ class BriefingScheduler:
                     "last_status": "failed",
                     "last_error": err_text[:400],
                     "last_failed_at": _fmt_utc(now_utc),
+                    "failed_slot": next_failed_slot,
+                    "failed_attempts": next_failed_attempts,
                 },
                 now=now_utc,
             )
@@ -508,12 +527,17 @@ class BriefingScheduler:
             st = await asyncio.to_thread(self.get_job_state, job.id)
             if st["running"] or st["last_slot"] == slot:
                 continue
-            # Avoid tight retry loops if a scheduled run failed recently
-            failed_dt = _parse_utc(st["last_failed_at"])
-            if failed_dt is not None and (now_utc - failed_dt) < timedelta(
-                minutes=BRIEFING_FAILED_RETRY_COOLDOWN_MINUTES
-            ):
+            # Circuit-breaker: stop auto-retrying after BRIEFING_MAX_RETRIES_PER_SLOT failures in the same slot
+            same_failed_slot = st.get("failed_slot") == slot
+            attempts = int(st.get("failed_attempts", 0) or 0) if same_failed_slot else 0
+            if same_failed_slot and attempts >= BRIEFING_MAX_RETRIES_PER_SLOT:
                 continue
+            # Exponential backoff cooldown (30m -> 60m -> circuit open) on consecutive failures in the same slot
+            failed_dt = _parse_utc(st["last_failed_at"])
+            if failed_dt is not None:
+                backoff_minutes = BRIEFING_FAILED_RETRY_COOLDOWN_MINUTES * (2 ** max(0, attempts - 1))
+                if (now_utc - failed_dt) < timedelta(minutes=backoff_minutes):
+                    continue
             started, _task = self.trigger_job(job, slot=slot, reason=reason, now=now)
             if started:
                 triggered.append(job.id)

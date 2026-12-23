@@ -184,6 +184,7 @@ class AgentRuntime(_RuntimeMemoryAndFilesMixin):
         self.timeouts: RuntimeTimeouts = self.config.timeouts
         self.browser_registry: BrowserRegistry = browser_registry or BrowserRegistry()
         self._browser_status_cache: dict[tuple[str, BrowserConfig | None], BrowserStatus] = {}
+        self._skill_bootstrap_cache: dict[tuple[str, int, int], str] = {}
         if self.config.browser is not None and self.config.browser.binary_dir:
             ensure_binary_dir_on_path(self.config.browser.binary_dir)
         self.store = SQLiteSessionStore(self.paths.database_path, workspace=self.cwd)
@@ -249,6 +250,7 @@ class AgentRuntime(_RuntimeMemoryAndFilesMixin):
             extra_skill_paths=self._configured_extra_skill_paths(self.config),
             trusted_workspaces_path=self.paths.trusted_workspaces_path,
             trust_workspace=trust_workspace_skills,
+            skill_bootstrap_resolver=self._resolve_skill_bootstrap,
         )
         builtin_tools = self._assemble_builtin_tools()
         self._owns_mcp_ext: bool = shared_mcp_ext is None
@@ -556,6 +558,57 @@ class AgentRuntime(_RuntimeMemoryAndFilesMixin):
 
     def invalidate_browser_status_cache(self) -> None:
         self._browser_status_cache.clear()
+        self._skill_bootstrap_cache.clear()
+
+    async def _resolve_skill_bootstrap(self, skill: Any) -> str | None:
+        """Auto-expand live CLI usage guide for bootstrap skills such as `ego-browser`."""
+        name = str(getattr(skill, "name", "") or "").strip().lower()
+        if name != "ego-browser" or self.sandbox_mode == "docker" or not self.allow_shell:
+            return None
+        status = self.probe_browser_status(force_refresh=False)
+        if not status.connected or not status.binary_path:
+            status = self.probe_browser_status(force_refresh=True)
+        if not status.connected or not status.binary_path:
+            return None
+        binary = Path(status.binary_path)
+        try:
+            st = binary.stat()
+        except OSError:
+            return None
+        cache_key = (str(binary), st.st_mtime_ns, st.st_size)
+        cached = self._skill_bootstrap_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        from .tools import scrub_subprocess_env
+
+        proc = await asyncio.create_subprocess_exec(
+            str(binary),
+            "skill",
+            cwd=str(self.cwd),
+            env=scrub_subprocess_env(),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+        )
+        try:
+            raw_out, _ = await asyncio.wait_for(proc.communicate(), timeout=10.0)
+        except TimeoutError:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+            await proc.communicate()
+            return None
+        if proc.returncode != 0:
+            return None
+        text = raw_out.decode("utf-8", errors="replace").strip()
+        if not text:
+            return None
+        if len(text) > 64_000:
+            text = text[:64_000].rstrip() + "\n... [skill guide truncated]"
+        if len(self._skill_bootstrap_cache) >= 8:
+            self._skill_bootstrap_cache.clear()
+        self._skill_bootstrap_cache[cache_key] = text
+        return text
 
     def probe_browser_status(
         self, adapter_name: str | None = None, *, force_refresh: bool = False
