@@ -115,7 +115,10 @@ const REMARK_PLUGINS = [remarkGfm];
 const MARKDOWN_COMPONENTS: React.ComponentProps<typeof ReactMarkdown>["components"] = {
   pre: ({ children }) => <CodeBlock>{children}</CodeBlock>,
   table: ({ children }) => (
-    <div className="my-2 overflow-x-auto rounded-lg border border-[#22303c]">
+    <div
+      className="my-2.5 overflow-x-auto rounded-xl border"
+      style={{ borderColor: "var(--border-subtle)" }}
+    >
       <table>{children}</table>
     </div>
   ),

@@ -1726,10 +1726,8 @@ export function ChatWorkspace() {
                         setSettingsTab("models");
                         setSettingsOpen(true);
                       }}
-                      className={`inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase transition ${
-                        modeBadge === "turbo"
-                          ? "bg-amber-500/20 text-amber-300 hover:bg-amber-500/30"
-                          : "bg-[#2b5278]/60 text-[#9ec4e6] hover:bg-[#2b5278]"
+                      className={`inline-flex items-center gap-0.5 rounded-md px-1.5 py-0.5 text-[10px] font-semibold uppercase transition ${
+                        modeBadge === "turbo" ? "pa-badge-turbo" : "pa-badge-mode"
                       }`}
                       title="点击管理模型与权限"
                     >
@@ -1919,7 +1917,7 @@ export function ChatWorkspace() {
               <button
                 type="button"
                 onClick={() => scrollToBottom(true)}
-                className="absolute bottom-24 right-6 z-20 flex h-9 w-9 items-center justify-center rounded-full border border-[#22303c] bg-[#17212b]/95 text-slate-200 shadow-lg hover:bg-[#22303c]"
+                className="pa-scroll-btn absolute bottom-28 right-6 z-20 flex h-9 w-9 items-center justify-center rounded-full transition"
                 title="回到底部"
               >
                 <ArrowDown className="h-4 w-4" />
