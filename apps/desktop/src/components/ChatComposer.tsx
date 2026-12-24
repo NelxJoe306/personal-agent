@@ -74,7 +74,7 @@ export function ChatComposer({
   const canSend = Boolean(input.trim()) || pendingAttachments.length > 0;
 
   return (
-    <footer className="shrink-0 border-t border-[#22303c] bg-[#17212b] px-4 py-2.5">
+    <footer className="shrink-0 px-4 pb-3.5 pt-1.5" style={{ backgroundColor: "transparent" }}>
       <div className="mx-auto max-w-3xl">
         {/* Quoted Selection Preview Chip */}
         {quotedDraft && (
@@ -227,23 +227,7 @@ export function ChatComposer({
           </div>
         )}
 
-        <div className="flex items-end gap-2">
-          <button
-            type="button"
-            onClick={onToggleAttachOpen}
-            className={`relative flex h-10 w-10 shrink-0 items-center justify-center rounded-full transition ${
-              attachOpen
-                ? "bg-[#2b5278] text-white"
-                : "text-[#8ea1b5] hover:bg-white/[0.06] hover:text-white"
-            }`}
-            title="附加文件或上传图片（支持拖拽 & Ctrl+V 贴图）"
-          >
-            <Paperclip className="h-5 w-5" />
-            {sessionFiles.length > 0 && !attachOpen && (
-              <span className="absolute right-1.5 top-1.5 h-2 w-2 rounded-full bg-[#5288c1]" />
-            )}
-          </button>
-
+        <div className="pa-composer-card rounded-2xl px-3.5 pb-2.5 pt-3">
           <textarea
             ref={textareaRef}
             rows={1}
@@ -268,28 +252,60 @@ export function ChatComposer({
                   ? `补充说明（可直接按 Enter 发送 ${pendingAttachments.length} 个附件）...`
                   : `发消息给 ${botName}... (Enter 发送，Shift+Enter 换行，划选文字可引用)`
             }
-            className="max-h-40 min-h-[40px] flex-1 resize-none rounded-2xl border border-[#22303c] bg-[#0e1621] px-4 py-2.5 text-[14px] leading-snug text-white placeholder-[#6c7f92] outline-none transition focus:border-[#5288c1]"
+            className="max-h-44 min-h-[34px] w-full resize-none bg-transparent text-[14.5px] leading-[1.6] outline-none"
+            style={{ color: "var(--text-primary)" }}
           />
 
-          {activeBotBusy && (
-            <button
-              type="button"
-              onClick={onAbort}
-              className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-rose-600/90 text-white transition hover:bg-rose-500"
-              title="停止当前 Bot 回复"
-            >
-              <Square className="h-4 w-4 fill-current" />
-            </button>
-          )}
-          <button
-            type="button"
-            onClick={onSend}
-            disabled={!canSend}
-            className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-[#2b5278] text-white transition hover:bg-[#386996] disabled:opacity-40"
-            title={activeBotBusy ? "中途插话发送（不中断当前回复）" : "发送"}
+          <div
+            className="mt-2 flex items-center justify-between gap-2 border-t pt-2"
+            style={{ borderColor: "var(--border-subtle)" }}
           >
-            <Send className="h-4 w-4" />
-          </button>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={onToggleAttachOpen}
+                className={`relative inline-flex h-8 items-center gap-1.5 rounded-xl px-2.5 text-xs transition ${
+                  attachOpen
+                    ? "bg-[#2563eb] text-white"
+                    : "hover:bg-black/5 dark:hover:bg-white/[0.07]"
+                }`}
+                style={attachOpen ? undefined : { color: "var(--text-secondary)" }}
+                title="附加文件或上传图片（支持拖拽 & Ctrl+V 贴图）"
+              >
+                <Paperclip className="h-4 w-4" />
+                <span>附件</span>
+                {sessionFiles.length > 0 && !attachOpen && (
+                  <span className="h-1.5 w-1.5 rounded-full bg-sky-400" />
+                )}
+              </button>
+              <span className="hidden text-[11px] sm:inline" style={{ color: "var(--text-muted)" }}>
+                Enter 发送 · Shift+Enter 换行
+              </span>
+            </div>
+
+            <div className="flex items-center gap-1.5">
+              {activeBotBusy && (
+                <button
+                  type="button"
+                  onClick={onAbort}
+                  className="inline-flex h-8 items-center gap-1 rounded-xl bg-rose-600/90 px-3 text-xs font-medium text-white transition hover:bg-rose-500"
+                  title="停止当前 Bot 回复"
+                >
+                  <Square className="h-3.5 w-3.5 fill-current" />
+                  <span>停止</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={onSend}
+                disabled={!canSend}
+                className="inline-flex h-8 w-8 items-center justify-center rounded-xl bg-[#2563eb] text-white shadow-sm transition hover:bg-[#1d4ed8] disabled:opacity-35"
+                title={activeBotBusy ? "中途插话发送（不中断当前回复）" : "发送"}
+              >
+                <Send className="h-4 w-4" />
+              </button>
+            </div>
+          </div>
         </div>
       </div>
     </footer>
