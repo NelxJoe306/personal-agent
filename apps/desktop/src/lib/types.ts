@@ -512,6 +512,7 @@ export interface SystemLocationResult {
 export interface DesktopBridge {
   getConnection: () => Promise<ConnectionInfo>;
   getSystemLocation?: () => Promise<SystemLocationResult>;
+  openEvalWorkbench?: () => Promise<{ ok: boolean; url?: string; error?: string }>;
   notify: (title: string, body: string, sessionId?: string) => void;
   onFocusSession?: (cb: (sessionId: string) => void) => () => void;
 }

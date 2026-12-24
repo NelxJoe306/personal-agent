@@ -594,6 +594,79 @@ ipcMain.handle("pa:get-system-location", async (event) => {
   });
 });
 
+let evalProc = null;
+
+async function isEvalServerAlive(url) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 600);
+  try {
+    const resp = await fetch(url, { method: "GET", signal: controller.signal });
+    return resp.ok;
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function stopEvalWorkbench() {
+  if (evalProc && !evalProc.killed) {
+    try {
+      evalProc.kill();
+    } catch {
+      // ignore
+    }
+  }
+  evalProc = null;
+}
+
+ipcMain.handle("pa:open-eval-workbench", async (event) => {
+  if (!isTrustedIpcEvent(event)) {
+    return { ok: false, error: "Untrusted IPC sender." };
+  }
+  const evalUrl = "http://127.0.0.1:8787";
+  if (await isEvalServerAlive(evalUrl)) {
+    await shell.openExternal(evalUrl);
+    return { ok: true, url: evalUrl };
+  }
+
+  const evalDir = (process.env.PERSONAL_AGENT_EVAL_DIR || "").trim()
+    || path.resolve(REPO_ROOT, "..", "personal-agent-eval");
+  const serverScript = path.join(evalDir, "server.py");
+  if (!fs.existsSync(serverScript)) {
+    return { ok: false, error: `未找到独立 Eval 服务脚本：${serverScript}` };
+  }
+
+  const venvPy = process.platform === "win32"
+    ? path.join(REPO_ROOT, ".venv", "Scripts", "python.exe")
+    : path.join(REPO_ROOT, ".venv", "bin", "python");
+  const pythonBin = fs.existsSync(venvPy) ? venvPy : (process.platform === "win32" ? "python" : "python3");
+
+  try {
+    evalProc = spawn(pythonBin, [serverScript, "8787"], {
+      cwd: evalDir,
+      stdio: "ignore",
+      windowsHide: true,
+      env: { ...process.env, PERSONAL_AGENT_REPO: REPO_ROOT },
+    });
+    evalProc.on("exit", () => {
+      evalProc = null;
+    });
+  } catch (err) {
+    return { ok: false, error: `启动 Eval 服务失败：${err instanceof Error ? err.message : String(err)}` };
+  }
+
+  for (let i = 0; i < 18; i += 1) {
+    await new Promise((r) => setTimeout(r, 200));
+    if (await isEvalServerAlive(evalUrl)) {
+      await shell.openExternal(evalUrl);
+      return { ok: true, url: evalUrl };
+    }
+  }
+  await shell.openExternal(evalUrl);
+  return { ok: true, url: evalUrl };
+});
+
 ipcMain.on("pa:notify", (event, payload) => {
   if (!isTrustedIpcEvent(event)) {
     return;
@@ -684,11 +757,13 @@ if (!gotLock) {
       wakeupTimer = null;
     }
     globalShortcut.unregisterAll();
+    stopEvalWorkbench();
     stopPythonBackend();
   });
 
   app.on("window-all-closed", () => {
     if (isQuitting) {
+      stopEvalWorkbench();
       stopPythonBackend();
       app.quit();
     }

@@ -3,6 +3,7 @@
 import React, { useState } from "react";
 import {
   Archive,
+  BarChart3,
   ChevronDown,
   ChevronRight,
   Cpu,
@@ -214,6 +215,20 @@ export function BotSidebar({
                   <span className="absolute right-1.5 top-1.5 h-2 w-2 rounded-full bg-[#6ab2f2] ring-2 ring-[#141e28]" />
                 )}
               </button>
+              <button
+                type="button"
+                onClick={() => {
+                  if (typeof window !== "undefined" && window.paDesktop?.openEvalWorkbench) {
+                    void window.paDesktop.openEvalWorkbench();
+                  } else if (typeof window !== "undefined") {
+                    window.open("http://127.0.0.1:8787", "_blank", "noopener,noreferrer");
+                  }
+                }}
+                className="mx-auto flex h-11 w-11 items-center justify-center rounded-xl text-[#8ea1b5] transition hover:bg-white/[0.06] hover:text-white"
+                title="用量统计与 Eval 评测中心（启动网页）"
+              >
+                <BarChart3 className="h-4 w-4" />
+              </button>
             </>
           ) : (
             <>
@@ -246,6 +261,22 @@ export function BotSidebar({
                     {activeTasksBadgeCount}
                   </span>
                 )}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  if (typeof window !== "undefined" && window.paDesktop?.openEvalWorkbench) {
+                    void window.paDesktop.openEvalWorkbench();
+                  } else if (typeof window !== "undefined") {
+                    window.open("http://127.0.0.1:8787", "_blank", "noopener,noreferrer");
+                  }
+                }}
+                className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-xs font-medium text-[#9ec4e6] transition hover:bg-white/[0.05] hover:text-white"
+                title="自动启动本地 Eval 评测与用量统计网页"
+              >
+                <BarChart3 className="h-4 w-4 shrink-0" />
+                <span className="flex-1 text-left">用量与 Eval 中心</span>
               </button>
             </>
           )}
