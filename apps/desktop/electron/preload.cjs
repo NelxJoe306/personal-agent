@@ -16,6 +16,8 @@ contextBridge.exposeInMainWorld("paDesktop", {
 
   getSystemLocation: () => ipcRenderer.invoke("pa:get-system-location"),
 
+  openEvalWorkbench: () => ipcRenderer.invoke("pa:open-eval-workbench"),
+
   notify: (title, body, sessionId) => {
     ipcRenderer.send("pa:notify", {
       title: typeof title === "string" ? title : "",

@@ -16,6 +16,7 @@ import {
   MapPin,
   Plus,
   RefreshCw,
+  Send,
   ShieldAlert,
   Sparkles,
   Sun,
@@ -108,6 +109,15 @@ export function HomeDashboard({
   const [locating, setLocating] = useState(false);
   const [refreshingWeather, setRefreshingWeather] = useState(false);
   const [weatherErr, setWeatherErr] = useState("");
+  const [quickPrompt, setQuickPrompt] = useState("");
+
+  const handleQuickAsk = (e: React.FormEvent) => {
+    e.preventDefault();
+    const text = quickPrompt.trim();
+    if (!text) return;
+    setQuickPrompt("");
+    onAskChiefWithPrompt(text);
+  };
 
   const { greeting, dateLabel } = useMemo(() => {
     const now = new Date();
@@ -172,11 +182,14 @@ export function HomeDashboard({
     <div className="pa-chat-canvas flex min-h-0 flex-1 flex-col overflow-y-auto px-6 py-10">
       <div className="mx-auto flex w-full max-w-3xl flex-1 flex-col justify-center">
         {/* Top Greeting & Live Dual-City Weather Strip */}
-        <div className="mb-10 text-center">
-          <h1 className="text-2xl font-semibold tracking-tight text-white sm:text-3xl">
+        <div className="mb-7 text-center">
+          <h1
+            className="text-2xl font-semibold tracking-tight sm:text-3xl"
+            style={{ color: "var(--text-heading)" }}
+          >
             {greeting}，{userName === "你" ? "欢迎回来" : userName}
           </h1>
-          <div className="mt-3 inline-flex flex-wrap items-center justify-center gap-2 text-xs text-[#8ea1b5]">
+          <div className="mt-3 inline-flex flex-wrap items-center justify-center gap-2 text-xs" style={{ color: "var(--text-secondary)" }}>
             <span>{dateLabel}</span>
             <span className="text-[#334658]">·</span>
             {weatherList.length > 0 ? (
@@ -287,20 +300,44 @@ export function HomeDashboard({
           )}
         </div>
 
+        {/* Quick-Start Floating Input */}
+        <form onSubmit={handleQuickAsk} className="mb-6">
+          <div className="pa-composer-card flex items-center gap-2 rounded-2xl px-4 py-2.5">
+            <Sparkles className="h-4 w-4 shrink-0 text-sky-400" />
+            <input
+              type="text"
+              value={quickPrompt}
+              onChange={(e) => setQuickPrompt(e.target.value)}
+              placeholder="直接问 Piro Bot 任何事，或交代一项后台任务（按 Enter 进入对话）..."
+              className="flex-1 bg-transparent text-[14.5px] outline-none"
+              style={{ color: "var(--text-primary)" }}
+            />
+            <button
+              type="submit"
+              disabled={!quickPrompt.trim()}
+              className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-[#2563eb] text-white transition hover:bg-[#1d4ed8] disabled:opacity-35"
+              title="发送并进入对话"
+            >
+              <Send className="h-4 w-4" />
+            </button>
+          </div>
+        </form>
+
         {/* Two Restrained Quick-Check Cards: Mailbox + Push Notifications */}
         <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
           {/* Quick Mail Card */}
-          <section className="flex flex-col rounded-2xl border border-[#22303c] bg-[#17212b]/85 p-4 shadow-lg">
+          <section className="pa-card flex flex-col rounded-2xl p-4">
             <div className="mb-3 flex items-center justify-between">
-              <div className="flex items-center gap-2 text-sm font-semibold text-white">
-                <Mail className="h-4 w-4 text-[#6ab2f2]" />
+              <div className="flex items-center gap-2 text-sm font-semibold" style={{ color: "var(--text-heading)" }}>
+                <Mail className="h-4 w-4 text-blue-500" />
                 <span>邮箱快览</span>
               </div>
               <button
                 type="button"
                 onClick={() => void handleSync()}
                 disabled={syncing || loading}
-                className="inline-flex items-center gap-1 rounded-lg border border-[#22303c] bg-[#0e1621] px-2.5 py-1 text-[11px] text-[#8ea1b5] transition hover:border-[#5288c1]/60 hover:text-white disabled:opacity-40"
+                className="pa-icon-btn inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] disabled:opacity-40"
+                style={{ borderColor: "var(--border-subtle)" }}
               >
                 <RefreshCw className={`h-3 w-3 ${syncing ? "animate-spin" : ""}`} />
                 {syncing ? "同步中" : "同步"}
@@ -334,17 +371,17 @@ export function HomeDashboard({
                     key={em.id}
                     type="button"
                     onClick={() => handleEmailClick(em)}
-                    className="block w-full rounded-xl border border-transparent bg-[#0e1621]/65 px-3 py-2 text-left transition hover:border-[#5288c1]/40 hover:bg-[#121e2b]"
+                    className="pa-card-inner block w-full rounded-xl px-3 py-2 text-left"
                   >
                     <div className="flex items-center justify-between gap-2">
-                      <span className="truncate text-xs font-medium text-slate-100">
+                      <span className="truncate text-xs font-medium" style={{ color: "var(--text-primary)" }}>
                         {em.subject || "(无主题)"}
                       </span>
-                      <span className="shrink-0 text-[10.5px] text-[#6c7f92]">
+                      <span className="shrink-0 text-[10.5px]" style={{ color: "var(--text-muted)" }}>
                         {formatShortDate(em.received_at)}
                       </span>
                     </div>
-                    <div className="mt-0.5 truncate text-[11px] text-[#8ea1b5]">
+                    <div className="mt-0.5 truncate text-[11px]" style={{ color: "var(--text-secondary)" }}>
                       {em.from}
                       {em.snippet ? ` · ${em.snippet}` : ""}
                     </div>
@@ -355,13 +392,13 @@ export function HomeDashboard({
           </section>
 
           {/* Quick Push & Notifications Card */}
-          <section className="flex flex-col rounded-2xl border border-[#22303c] bg-[#17212b]/85 p-4 shadow-lg">
+          <section className="pa-card flex flex-col rounded-2xl p-4">
             <div className="mb-3 flex items-center justify-between">
-              <div className="flex items-center gap-2 text-sm font-semibold text-white">
-                <Bell className="h-4 w-4 text-emerald-400" />
+              <div className="flex items-center gap-2 text-sm font-semibold" style={{ color: "var(--text-heading)" }}>
+                <Bell className="h-4 w-4 text-emerald-500" />
                 <span>消息推送</span>
                 {(data?.unread_notifications || 0) > 0 && (
-                  <span className="rounded-full bg-[#5288c1] px-1.5 py-0.5 text-[10px] font-bold text-white">
+                  <span className="rounded-full bg-blue-600 px-1.5 py-0.5 text-[10px] font-bold text-white">
                     {data?.unread_notifications}
                   </span>
                 )}
@@ -371,7 +408,7 @@ export function HomeDashboard({
                   <button
                     type="button"
                     onClick={() => void onMarkAllRead()}
-                    className="inline-flex items-center gap-1 text-[11px] text-[#6ab2f2] hover:underline"
+                    className="inline-flex items-center gap-1 text-[11px] text-blue-500 hover:underline"
                   >
                     <CheckCheck className="h-3 w-3" />
                     已读
@@ -380,7 +417,8 @@ export function HomeDashboard({
                 <button
                   type="button"
                   onClick={onOpenPushBot}
-                  className="rounded-lg border border-[#22303c] bg-[#0e1621] px-2.5 py-1 text-[11px] text-[#8ea1b5] transition hover:border-[#5288c1]/60 hover:text-white"
+                  className="pa-icon-btn rounded-lg border px-2.5 py-1 text-[11px]"
+                  style={{ borderColor: "var(--border-subtle)" }}
                 >
                   在总管家中查看
                 </button>

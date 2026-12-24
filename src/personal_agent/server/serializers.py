@@ -411,6 +411,34 @@ class TurnEventTracker:
                 )
             except Exception:
                 logger.debug("Failed persisting turn telemetry", exc_info=True)
+        total_tok = (
+            int(telemetry.get("input_tokens") or 0)
+            + int(telemetry.get("output_tokens") or 0)
+            + int(telemetry.get("cache_read_tokens") or 0)
+            + int(telemetry.get("cache_write_tokens") or 0)
+        )
+        if total_tok > 0:
+            try:
+                await asyncio.to_thread(
+                    rt.store.record_usage,
+                    role="router",
+                    session_id=rt.session.id,
+                    ref_id=rt.last_persisted_assistant_id or "",
+                    title=rt.session.title or "",
+                    provider=str(telemetry.get("provider") or ""),
+                    model=str(telemetry.get("model") or ""),
+                    thinking_level=str(telemetry.get("thinking_level") or ""),
+                    input_tokens=int(telemetry.get("input_tokens") or 0),
+                    output_tokens=int(telemetry.get("output_tokens") or 0),
+                    cache_read_tokens=int(telemetry.get("cache_read_tokens") or 0),
+                    cache_write_tokens=int(telemetry.get("cache_write_tokens") or 0),
+                    requests=max(1, sum(1 for m in (getattr(result, "messages", None) or []) if isinstance(m, AssistantMessage))),
+                    tool_calls=self.tool_calls_count,
+                    duration_ms=elapsed_ms,
+                    status=str(getattr(result, "status", "completed") or "completed"),
+                )
+            except Exception:
+                logger.debug("Failed recording router usage_ledger", exc_info=True)
         self._ev("telemetry", telemetry)
         self._ev(
             "turn_end",

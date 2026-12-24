@@ -272,6 +272,37 @@ def init_sqlite_schema(conn: sqlite3.Connection) -> None:
             """
         )
 
+        # Unified token usage ledger across Router, Workers, and Briefings
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS usage_ledger (
+                id TEXT PRIMARY KEY,
+                role TEXT NOT NULL,
+                session_id TEXT NOT NULL DEFAULT '',
+                ref_id TEXT NOT NULL DEFAULT '',
+                title TEXT NOT NULL DEFAULT '',
+                provider TEXT NOT NULL DEFAULT '',
+                model TEXT NOT NULL DEFAULT '',
+                thinking_level TEXT NOT NULL DEFAULT '',
+                input_tokens INTEGER NOT NULL DEFAULT 0,
+                output_tokens INTEGER NOT NULL DEFAULT 0,
+                cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+                cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+                requests INTEGER NOT NULL DEFAULT 1,
+                tool_calls INTEGER NOT NULL DEFAULT 0,
+                duration_ms INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL DEFAULT 'done',
+                created_at TEXT NOT NULL
+            );
+            """
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_usage_ledger_created ON usage_ledger(created_at DESC);"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_usage_ledger_role_created ON usage_ledger(role, created_at DESC);"
+        )
+
         # v4 migration: drop legacy hash pseudo-vector and co-occurrence graph index tables
         # (all authoritative messages remain untouched in ledger_messages + ledger_fts).
         if prev_version < 4:

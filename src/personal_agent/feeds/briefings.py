@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import secrets
+import time
 from collections.abc import Awaitable, Callable, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -357,6 +358,8 @@ class BriefingScheduler:
                 )
 
         unsub = agent.subscribe(_on_event)
+        briefing_started = time.monotonic()
+        briefing_status = "failed"
         try:
             if BRIEFING_JOB_TIMEOUT_SECONDS is not None:
                 result = await asyncio.wait_for(
@@ -432,6 +435,7 @@ class BriefingScheduler:
                 text=final_text[:200],
                 status="done",
             )
+            briefing_status = "done"
             return {
                 "job_id": job.id,
                 "status": "done",
@@ -474,6 +478,44 @@ class BriefingScheduler:
             return {"job_id": job.id, "status": "failed", "error": err_text}
         finally:
             unsub()
+            try:
+                raw_msgs = list(getattr(getattr(agent, "state", None), "messages", None) or [])
+                in_tok = out_tok = cache_read = cache_write = reqs = 0
+                for msg in raw_msgs:
+                    if isinstance(msg, AssistantMessage):
+                        reqs += 1
+                        u = getattr(msg, "usage", None)
+                        if isinstance(u, dict):
+                            in_tok += int(u.get("input") or 0)
+                            out_tok += int(u.get("output") or 0)
+                            cache_read += int(u.get("cache_read") or 0)
+                            cache_write += int(u.get("cache_write") or 0)
+                if (in_tok + out_tok + cache_read + cache_write) > 0 or reqs > 0:
+                    await asyncio.to_thread(
+                        self.runtime.store.record_usage,
+                        role="briefing",
+                        session_id=self._get_target_session_id(),
+                        ref_id=worker_id,
+                        title=title_label,
+                        provider=str(getattr(self.runtime, "active_provider_name", "") or ""),
+                        model=str(
+                            getattr(self.runtime, "resolved_model_name", "")
+                            or getattr(self.runtime, "active_model_name", "")
+                            or getattr(model, "id", "")
+                            or ""
+                        ),
+                        thinking_level=str(raw_thinking or ""),
+                        input_tokens=in_tok,
+                        output_tokens=out_tok,
+                        cache_read_tokens=cache_read,
+                        cache_write_tokens=cache_write,
+                        requests=reqs,
+                        tool_calls=tool_calls_used,
+                        duration_ms=int((time.monotonic() - briefing_started) * 1000),
+                        status=briefing_status,
+                    )
+            except Exception:
+                logger.debug("Failed recording briefing usage_ledger", exc_info=True)
             try:
                 await agent.aclose()
             except Exception:

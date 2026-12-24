@@ -112,6 +112,12 @@ export function ChatWorkspace() {
 
   // Sidebar & Modals
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    window.localStorage.removeItem("pa_desktop_theme");
+    delete document.documentElement.dataset.theme;
+  }, []);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<"models" | "mcp" | "feeds" | "profile">("models");
   const [botEditorOpen, setBotEditorOpen] = useState(false);
@@ -1521,9 +1527,26 @@ export function ChatWorkspace() {
   const activeModelShort = status?.resolved_model || status?.model || "未配置模型";
   const modeBadge = status?.permission_mode || "default";
 
+  const formatTurnDatePill = (ts?: number): string => {
+    if (!ts) return "";
+    const d = new Date(ts > 1e11 ? ts : ts * 1000);
+    if (Number.isNaN(d.getTime())) return "";
+    const now = new Date();
+    const sameDay = (a: Date, b: Date) =>
+      a.getFullYear() === b.getFullYear() &&
+      a.getMonth() === b.getMonth() &&
+      a.getDate() === b.getDate();
+    if (sameDay(d, now)) return "今天";
+    const yest = new Date(now);
+    yest.setDate(now.getDate() - 1);
+    if (sameDay(d, yest)) return "昨天";
+    return `${d.getMonth() + 1}月${d.getDate()}日`;
+  };
+
   return (
     <div
-      className="relative flex h-screen w-screen overflow-hidden bg-[#0e1621] text-[#f1f5f9]"
+      className="relative flex h-screen w-screen flex-col overflow-hidden"
+      style={{ backgroundColor: "var(--bg-canvas)", color: "var(--text-primary)" }}
       onDragOver={(e) => {
         if (activeView === "chat" && activeBot && e.dataTransfer?.types?.includes("Files")) {
           e.preventDefault();
@@ -1537,6 +1560,29 @@ export function ChatWorkspace() {
       }}
       onDrop={handleDrop}
     >
+      {/* Seamless Electron Frameless Titlebar Strip */}
+      <div
+        className="pa-titlebar-drag flex h-[34px] shrink-0 items-center justify-between border-b px-3.5 text-[12px]"
+        style={{
+          backgroundColor: "var(--bg-titlebar)",
+          borderColor: "var(--border-subtle)",
+          color: "var(--text-secondary)",
+        }}
+      >
+        <div className="flex items-center gap-2">
+          {/* eslint-disable-next-line @next/next/no-img-element */}
+          <img
+            src="/piro-icon.png"
+            alt="Piro Bot"
+            className="h-[18px] w-[18px] shrink-0 object-contain"
+          />
+          <span className="font-semibold tracking-tight" style={{ color: "var(--text-primary)" }}>
+            Piro Bot
+          </span>
+        </div>
+      </div>
+
+      <div className="relative flex min-h-0 flex-1 overflow-hidden">
       {/* Drag & Drop File Upload Overlay */}
       {dragActive && activeView === "chat" && activeBot && (
         <div className="pointer-events-none fixed inset-0 z-50 flex items-center justify-center bg-[#0e1621]/85 backdrop-blur-sm">
@@ -1590,7 +1636,10 @@ export function ChatWorkspace() {
       />
 
       {/* Right Main Area: Home Dashboard OR Tasks/Workers Panel OR Piro-bot Chat */}
-      <div className="relative flex min-h-0 min-w-0 flex-1 flex-col bg-[#0e1621]">
+      <div
+        className="relative flex min-h-0 min-w-0 flex-1 flex-col"
+        style={{ backgroundColor: "var(--bg-canvas)" }}
+      >
         {activeView === "tasks" ? (
           <TasksPanel
             tasks={bgTasks}
@@ -1618,7 +1667,13 @@ export function ChatWorkspace() {
         ) : (
           <>
             {/* Active Bot Top Header */}
-            <header className="flex h-14 shrink-0 items-center justify-between border-b border-[#22303c] bg-[#17212b]/95 px-4 backdrop-blur">
+            <header
+              className="flex h-14 shrink-0 items-center justify-between border-b px-4 backdrop-blur-md"
+              style={{
+                backgroundColor: "var(--bg-surface)",
+                borderColor: "var(--border-subtle)",
+              }}
+            >
               <div className="flex min-w-0 items-center gap-3">
                 <BotAvatar
                   conn={conn}
@@ -1631,7 +1686,7 @@ export function ChatWorkspace() {
                 />
                 <div className="min-w-0">
                   <div className="flex items-center gap-2">
-                    <span className="truncate text-[15px] font-semibold text-white">
+                    <span className="truncate text-[15px] font-semibold" style={{ color: "var(--text-heading)" }}>
                       {activeBot.name}
                     </span>
                     <button
@@ -1640,10 +1695,8 @@ export function ChatWorkspace() {
                         setSettingsTab("models");
                         setSettingsOpen(true);
                       }}
-                      className={`inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase transition ${
-                        modeBadge === "turbo"
-                          ? "bg-amber-500/20 text-amber-300 hover:bg-amber-500/30"
-                          : "bg-[#2b5278]/60 text-[#9ec4e6] hover:bg-[#2b5278]"
+                      className={`inline-flex items-center gap-0.5 rounded-md px-1.5 py-0.5 text-[10px] font-semibold uppercase transition ${
+                        modeBadge === "turbo" ? "pa-badge-turbo" : "pa-badge-mode"
                       }`}
                       title="点击管理模型与权限"
                     >
@@ -1757,17 +1810,39 @@ export function ChatWorkspace() {
                   </div>
                 )}
 
-                {turns.map((turn) => (
-                  <MessageTurn
-                    key={turn.id}
-                    turn={turn}
-                    conn={conn}
-                    bot={activeBot}
-                    userProfile={userProfile}
-                    onQuoteImage={handleQuoteImage}
-                    onDecideApproval={handleDecideApproval}
-                  />
-                ))}
+                {turns.map((turn, idx) => {
+                  const curTs = turn.userTimestamp || turn.assistantTimestamp;
+                  const prevTs = idx > 0 ? turns[idx - 1].userTimestamp || turns[idx - 1].assistantTimestamp : 0;
+                  const curLabel = formatTurnDatePill(curTs);
+                  const prevLabel = formatTurnDatePill(prevTs);
+                  const showDateDivider = Boolean(curLabel && curLabel !== prevLabel);
+                  return (
+                    <React.Fragment key={turn.id}>
+                      {showDateDivider && (
+                        <div className="flex items-center justify-center py-1">
+                          <span
+                            className="rounded-full border px-3 py-0.5 text-[11px] font-medium"
+                            style={{
+                              backgroundColor: "var(--bg-surface)",
+                              borderColor: "var(--border-subtle)",
+                              color: "var(--text-muted)",
+                            }}
+                          >
+                            {curLabel}
+                          </span>
+                        </div>
+                      )}
+                      <MessageTurn
+                        turn={turn}
+                        conn={conn}
+                        bot={activeBot}
+                        userProfile={userProfile}
+                        onQuoteImage={handleQuoteImage}
+                        onDecideApproval={handleDecideApproval}
+                      />
+                    </React.Fragment>
+                  );
+                })}
               </div>
             </main>
 
@@ -1811,7 +1886,7 @@ export function ChatWorkspace() {
               <button
                 type="button"
                 onClick={() => scrollToBottom(true)}
-                className="absolute bottom-24 right-6 z-20 flex h-9 w-9 items-center justify-center rounded-full border border-[#22303c] bg-[#17212b]/95 text-slate-200 shadow-lg hover:bg-[#22303c]"
+                className="pa-scroll-btn absolute bottom-28 right-6 z-20 flex h-9 w-9 items-center justify-center rounded-full transition"
                 title="回到底部"
               >
                 <ArrowDown className="h-4 w-4" />
@@ -1880,6 +1955,7 @@ export function ChatWorkspace() {
         onResetBot={handleResetBot}
         onDeleteBot={handleDeleteBot}
       />
+      </div>
     </div>
   );
 }

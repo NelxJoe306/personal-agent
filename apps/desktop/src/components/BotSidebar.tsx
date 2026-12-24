@@ -3,6 +3,7 @@
 import React, { useState } from "react";
 import {
   Archive,
+  BarChart3,
   ChevronDown,
   ChevronRight,
   Cpu,
@@ -65,28 +66,33 @@ export function BotSidebar({
 
   return (
     <aside
-      className={`flex h-full shrink-0 flex-col border-r border-[#22303c] bg-[#141e28] transition-all duration-200 ${
+      className={`flex h-full shrink-0 flex-col border-r transition-all duration-200 ${
         sidebarCollapsed ? "w-[74px]" : "w-64"
       }`}
+      style={{
+        backgroundColor: "var(--bg-sidebar)",
+        borderColor: "var(--border-subtle)",
+      }}
     >
       {/* Sidebar Top Controls */}
       <div
-        className={`flex h-14 shrink-0 items-center border-b border-[#22303c] px-3 ${
+        className={`flex h-14 shrink-0 items-center border-b px-3 ${
           sidebarCollapsed ? "justify-center" : "justify-between gap-2"
         }`}
+        style={{ borderColor: "var(--border-subtle)" }}
       >
         {!sidebarCollapsed && (
           <div className="min-w-0">
-            <div className="truncate text-sm font-semibold tracking-tight text-white">
-              {chiefBot?.name || "Piro-bot"}
+            <div className="truncate text-sm font-semibold tracking-tight" style={{ color: "var(--text-heading)" }}>
+              {chiefBot?.name || "Piro Bot"}
             </div>
-            <div className="truncate text-[10.5px] text-[#6c7f92]">Router · Worker Hub</div>
+            <div className="truncate text-[10.5px]" style={{ color: "var(--text-muted)" }}>Router · Worker Hub</div>
           </div>
         )}
         <button
           type="button"
           onClick={onToggleCollapse}
-          className="rounded-full p-1.5 text-[#8ea1b5] transition hover:bg-white/[0.06] hover:text-white"
+          className="pa-icon-btn rounded-full p-1.5"
           title={sidebarCollapsed ? "展开侧边栏" : "折叠侧边栏"}
         >
           {sidebarCollapsed ? (
@@ -106,10 +112,8 @@ export function BotSidebar({
               <button
                 type="button"
                 onClick={() => onSelectBot(chiefBot.id)}
-                className={`relative mx-auto flex h-12 w-12 items-center justify-center rounded-2xl transition ${
-                  isChiefActive
-                    ? "bg-[#2b5278]/75 ring-1 ring-[#6ab2f2]/60"
-                    : "bg-[#1b2735] hover:bg-[#223244]"
+                className={`relative mx-auto flex h-12 w-12 items-center justify-center rounded-2xl ${
+                  isChiefActive ? "pa-chief-card-active" : "pa-chief-card"
                 }`}
                 title={`${chiefBot.name} · 主对话`}
               >
@@ -130,10 +134,8 @@ export function BotSidebar({
               </button>
             ) : (
               <div
-                className={`group relative rounded-2xl border p-3 transition ${
-                  isChiefActive
-                    ? "border-[#5288c1] bg-[#223447] shadow-md"
-                    : "border-[#22303c] bg-[#1a2634] hover:border-[#354c61] hover:bg-[#1f2d3d]"
+                className={`group relative rounded-2xl p-3 ${
+                  isChiefActive ? "pa-chief-card-active" : "pa-chief-card"
                 }`}
               >
                 <button
@@ -152,18 +154,21 @@ export function BotSidebar({
                   />
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-1.5">
-                      <span className="truncate text-[14px] font-semibold text-white">
+                      <span
+                        className="truncate text-[14px] font-semibold"
+                        style={{ color: "var(--text-heading)" }}
+                      >
                         {chiefBot.name}
                       </span>
                       {chiefBusy ? (
-                        <span className="h-2 w-2 shrink-0 animate-pulse rounded-full bg-[#6ab2f2]" />
+                        <span className="h-2 w-2 shrink-0 animate-pulse rounded-full bg-sky-500" />
                       ) : chiefUnread > 0 ? (
                         <span className="flex h-4 min-w-4 items-center justify-center rounded-full bg-rose-500 px-1 text-[10px] font-bold text-white">
                           {chiefUnread}
                         </span>
                       ) : null}
                     </div>
-                    <div className="mt-0.5 truncate text-[11px] text-[#8ea1b5]">
+                    <div className="mt-0.5 truncate text-[11px]" style={{ color: "var(--text-muted)" }}>
                       {chiefBusy
                         ? liveStatusByBot[chiefBot.id] || "思考中..."
                         : chiefBot.last_preview || "点击进入主对话"}
@@ -173,7 +178,7 @@ export function BotSidebar({
                 <button
                   type="button"
                   onClick={() => onEditBot(chiefBot)}
-                  className="absolute right-2 top-2 rounded-lg p-1 text-[#8ea1b5] opacity-0 transition hover:bg-white/[0.1] hover:text-white group-hover:opacity-100"
+                  className="pa-icon-btn absolute right-2 top-2 rounded-lg p-1 opacity-0 group-hover:opacity-100"
                   title="编辑 Piro-bot 名称、头像与人设"
                 >
                   <Pencil className="h-3 w-3" />
@@ -190,10 +195,8 @@ export function BotSidebar({
               <button
                 type="button"
                 onClick={onSelectHome}
-                className={`mx-auto flex h-11 w-11 items-center justify-center rounded-xl transition ${
-                  activeView === "home"
-                    ? "bg-[#2b5278] text-white"
-                    : "text-[#8ea1b5] hover:bg-white/[0.06] hover:text-white"
+                className={`mx-auto flex h-11 w-11 items-center justify-center rounded-xl ${
+                  activeView === "home" ? "pa-nav-item-active" : "pa-nav-item"
                 }`}
                 title="主页工作台"
               >
@@ -202,17 +205,29 @@ export function BotSidebar({
               <button
                 type="button"
                 onClick={onSelectTasks}
-                className={`relative mx-auto flex h-11 w-11 items-center justify-center rounded-xl transition ${
-                  activeView === "tasks"
-                    ? "bg-[#2b5278] text-white"
-                    : "text-[#8ea1b5] hover:bg-white/[0.06] hover:text-white"
+                className={`relative mx-auto flex h-11 w-11 items-center justify-center rounded-xl ${
+                  activeView === "tasks" ? "pa-nav-item-active" : "pa-nav-item"
                 }`}
                 title="后台任务 / Worker 面板"
               >
                 <Cpu className="h-4 w-4" />
                 {activeTasksBadgeCount > 0 && (
-                  <span className="absolute right-1.5 top-1.5 h-2 w-2 rounded-full bg-[#6ab2f2] ring-2 ring-[#141e28]" />
+                  <span className="absolute right-1.5 top-1.5 h-2 w-2 rounded-full bg-blue-500" />
                 )}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  if (typeof window !== "undefined" && window.paDesktop?.openEvalWorkbench) {
+                    void window.paDesktop.openEvalWorkbench();
+                  } else if (typeof window !== "undefined") {
+                    window.open("http://127.0.0.1:8787", "_blank", "noopener,noreferrer");
+                  }
+                }}
+                className="pa-nav-item mx-auto flex h-11 w-11 items-center justify-center rounded-xl"
+                title="用量统计与 Eval 评测中心（启动网页）"
+              >
+                <BarChart3 className="h-4 w-4" />
               </button>
             </>
           ) : (
@@ -220,10 +235,8 @@ export function BotSidebar({
               <button
                 type="button"
                 onClick={onSelectHome}
-                className={`flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-xs font-medium transition ${
-                  activeView === "home"
-                    ? "bg-[#2b5278]/65 text-white ring-1 ring-[#5288c1]/50"
-                    : "text-[#9ec4e6] hover:bg-white/[0.05] hover:text-white"
+                className={`flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-[13px] font-medium ${
+                  activeView === "home" ? "pa-nav-item-active" : "pa-nav-item"
                 }`}
               >
                 <Home className="h-4 w-4 shrink-0" />
@@ -233,19 +246,33 @@ export function BotSidebar({
               <button
                 type="button"
                 onClick={onSelectTasks}
-                className={`flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-xs font-medium transition ${
-                  activeView === "tasks"
-                    ? "bg-[#2b5278]/65 text-white ring-1 ring-[#5288c1]/50"
-                    : "text-[#9ec4e6] hover:bg-white/[0.05] hover:text-white"
+                className={`flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-[13px] font-medium ${
+                  activeView === "tasks" ? "pa-nav-item-active" : "pa-nav-item"
                 }`}
               >
                 <Cpu className="h-4 w-4 shrink-0" />
                 <span className="flex-1 text-left">后台任务 / Worker</span>
                 {activeTasksBadgeCount > 0 && (
-                  <span className="rounded-full bg-[#5288c1]/30 px-1.5 py-0.5 text-[10px] font-semibold text-[#7cc2ff]">
+                  <span className="pa-badge-mode rounded-full px-1.5 py-0.5 text-[10px] font-semibold">
                     {activeTasksBadgeCount}
                   </span>
                 )}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  if (typeof window !== "undefined" && window.paDesktop?.openEvalWorkbench) {
+                    void window.paDesktop.openEvalWorkbench();
+                  } else if (typeof window !== "undefined") {
+                    window.open("http://127.0.0.1:8787", "_blank", "noopener,noreferrer");
+                  }
+                }}
+                className="pa-nav-item flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-[13px] font-medium"
+                title="自动启动本地 Eval 评测与用量统计网页"
+              >
+                <BarChart3 className="h-4 w-4 shrink-0" />
+                <span className="flex-1 text-left">用量与 Eval 中心</span>
               </button>
             </>
           )}
@@ -253,11 +280,11 @@ export function BotSidebar({
 
         {/* Non-destructive Legacy Bot Archive Drawer (only shown if existing bots.json still has older secondary bots) */}
         {!sidebarCollapsed && legacyBots.length > 0 && (
-          <div className="mt-5 border-t border-[#22303c]/80 pt-3">
+          <div className="mt-5 border-t pt-3" style={{ borderColor: "var(--border-subtle)" }}>
             <button
               type="button"
               onClick={() => setLegacyOpen((v) => !v)}
-              className="flex w-full items-center gap-1.5 rounded-lg px-2 py-1 text-[11px] text-[#6c7f92] transition hover:bg-white/[0.04] hover:text-[#9ec4e6]"
+              className="pa-nav-item flex w-full items-center gap-1.5 rounded-lg px-2 py-1 text-[11.5px]"
             >
               {legacyOpen ? (
                 <ChevronDown className="h-3.5 w-3.5 shrink-0" />
@@ -274,10 +301,8 @@ export function BotSidebar({
                   return (
                     <div
                       key={bot.id}
-                      className={`group flex items-center gap-2 rounded-xl px-2 py-1.5 transition ${
-                        isActive
-                          ? "bg-[#2b5278]/50 text-white"
-                          : "text-[#8ea1b5] hover:bg-white/[0.04] hover:text-slate-200"
+                      className={`group flex items-center gap-2 rounded-xl px-2 py-1.5 ${
+                        isActive ? "pa-nav-item-active" : "pa-nav-item"
                       }`}
                     >
                       <button
@@ -298,7 +323,7 @@ export function BotSidebar({
                       <button
                         type="button"
                         onClick={() => onEditBot(bot)}
-                        className="rounded p-1 text-[#6c7f92] opacity-0 transition hover:bg-white/[0.08] hover:text-white group-hover:opacity-100"
+                        className="pa-icon-btn rounded p-1 opacity-0 group-hover:opacity-100"
                         title="管理此历史分身（可删除）"
                       >
                         <Pencil className="h-3 w-3" />
@@ -313,7 +338,7 @@ export function BotSidebar({
       </div>
 
       {/* Bottom User Profile, MCP Connectors & Settings Footer */}
-      <div className="border-t border-[#22303c] p-2.5">
+      <div className="border-t p-2.5" style={{ borderColor: "var(--border-subtle)" }}>
         {sidebarCollapsed ? (
           <div className="flex flex-col items-center gap-2">
             <button
@@ -332,7 +357,7 @@ export function BotSidebar({
             <button
               type="button"
               onClick={() => onOpenSettings("mcp")}
-              className="rounded-lg p-1.5 text-[#8ea1b5] hover:bg-white/[0.06] hover:text-white"
+              className="pa-icon-btn rounded-lg p-1.5"
               title="MCP / 连接器设置"
             >
               <Plug className="h-4 w-4" />
@@ -340,7 +365,7 @@ export function BotSidebar({
             <button
               type="button"
               onClick={() => onOpenSettings("models")}
-              className="rounded-lg p-1.5 text-[#8ea1b5] hover:bg-white/[0.06] hover:text-white"
+              className="pa-icon-btn rounded-lg p-1.5"
               title="模型与权限设置"
             >
               <Settings2 className="h-4 w-4" />
@@ -351,7 +376,7 @@ export function BotSidebar({
             <button
               type="button"
               onClick={() => onOpenSettings("profile")}
-              className="flex min-w-0 flex-1 items-center gap-2.5 rounded-xl px-1.5 py-1 text-left transition hover:bg-white/[0.05]"
+              className="pa-nav-item flex min-w-0 flex-1 items-center gap-2.5 rounded-xl px-1.5 py-1 text-left"
               title="点击更换头像或昵称"
             >
               <UserAvatar
@@ -362,10 +387,13 @@ export function BotSidebar({
                 size={32}
               />
               <div className="min-w-0 flex-1">
-                <div className="truncate text-xs font-semibold text-white">
+                <div
+                  className="truncate text-xs font-semibold"
+                  style={{ color: "var(--text-heading)" }}
+                >
                   {userProfile.name}
                 </div>
-                <div className="truncate text-[10.5px] text-[#6c7f92]">
+                <div className="truncate text-[10.5px]" style={{ color: "var(--text-muted)" }}>
                   更换头像 / 资料
                 </div>
               </div>
@@ -373,7 +401,7 @@ export function BotSidebar({
             <button
               type="button"
               onClick={() => onOpenSettings("mcp")}
-              className="rounded-xl p-2 text-[#8ea1b5] transition hover:bg-white/[0.06] hover:text-white"
+              className="pa-icon-btn rounded-xl p-2"
               title="MCP / 连接器设置"
             >
               <Plug className="h-4 w-4" />
@@ -381,7 +409,7 @@ export function BotSidebar({
             <button
               type="button"
               onClick={() => onOpenSettings("models")}
-              className="rounded-xl p-2 text-[#8ea1b5] transition hover:bg-white/[0.06] hover:text-white"
+              className="pa-icon-btn rounded-xl p-2"
               title="模型与权限设置"
             >
               <Settings2 className="h-4 w-4" />

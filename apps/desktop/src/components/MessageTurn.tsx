@@ -6,6 +6,8 @@ import remarkGfm from "remark-gfm";
 import {
   Check,
   CheckCheck,
+  ChevronDown,
+  ChevronUp,
   Clock,
   Copy,
 } from "lucide-react";
@@ -60,20 +62,31 @@ function CodeBlock({ children }: { children?: React.ReactNode }) {
   };
 
   return (
-    <div className="my-2.5 overflow-hidden rounded-xl border border-[#22303c] bg-[#0d1620]">
-      <div className="flex items-center justify-between border-b border-white/[0.06] bg-[#121e2b] px-3 py-1 text-[11px] text-[#8ea1b5]">
-        <span className="font-mono uppercase tracking-wider text-[#6c7f92]">
+    <div
+      className="my-2.5 overflow-hidden rounded-xl border"
+      style={{ borderColor: "var(--border-subtle)", backgroundColor: "var(--code-bg)" }}
+    >
+      <div
+        className="flex items-center justify-between border-b px-3 py-1.5 text-[11px]"
+        style={{
+          borderColor: "var(--border-subtle)",
+          backgroundColor: "var(--code-header-bg)",
+          color: "var(--text-secondary)",
+        }}
+      >
+        <span className="font-mono uppercase tracking-wider" style={{ color: "var(--text-muted)" }}>
           {lang || "code"}
         </span>
         <button
           type="button"
           onClick={handleCopy}
-          className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-[#8ea1b5] transition hover:bg-white/[0.06] hover:text-white"
+          className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] transition hover:bg-black/10 dark:hover:bg-white/[0.08]"
+          style={{ color: "var(--text-secondary)" }}
         >
           {copied ? (
             <>
-              <Check className="h-3 w-3 text-emerald-400" />
-              <span className="text-emerald-300">已复制</span>
+              <Check className="h-3 w-3 text-emerald-500" />
+              <span className="text-emerald-500">已复制</span>
             </>
           ) : (
             <>
@@ -102,7 +115,10 @@ const REMARK_PLUGINS = [remarkGfm];
 const MARKDOWN_COMPONENTS: React.ComponentProps<typeof ReactMarkdown>["components"] = {
   pre: ({ children }) => <CodeBlock>{children}</CodeBlock>,
   table: ({ children }) => (
-    <div className="my-2 overflow-x-auto rounded-lg border border-[#22303c]">
+    <div
+      className="my-2.5 overflow-x-auto rounded-xl border"
+      style={{ borderColor: "var(--border-subtle)" }}
+    >
       <table>{children}</table>
     </div>
   ),
@@ -122,6 +138,7 @@ export const MessageTurn = React.memo(function MessageTurn({
   onDecideApproval,
 }: MessageTurnProps) {
   const [copiedKey, setCopiedKey] = useState<string>("");
+  const [telemetryExpanded, setTelemetryExpanded] = useState(false);
 
   const userName = userProfile.name || "你";
   const hasUserAttachments = Boolean(turn.userAttachments && turn.userAttachments.length > 0);
@@ -175,7 +192,7 @@ export const MessageTurn = React.memo(function MessageTurn({
           />
           <div
             data-selectable-message="true"
-            className="max-w-[85%] rounded-2xl rounded-bl-sm bg-[#2b5278] px-3.5 py-2.5 text-[14.5px] leading-relaxed text-[#f1f5f9] shadow-sm"
+            className="pa-bubble-user max-w-[82%] rounded-2xl rounded-bl-sm px-4 py-2.5 text-[14.75px] leading-[1.68]"
           >
             {turn.userQuote && (
               <div className="mb-2 rounded-r-lg border-l-[3px] border-[#e28743] bg-black/20 px-2.5 py-1.5 text-xs text-slate-200/90">
@@ -216,7 +233,7 @@ export const MessageTurn = React.memo(function MessageTurn({
               />
               <div
                 data-selectable-message="true"
-                className="max-w-[85%] rounded-2xl rounded-bl-sm bg-[#2b5278] px-3.5 py-2.5 text-[14.5px] leading-relaxed text-[#f1f5f9] shadow-sm"
+                className="pa-bubble-user max-w-[82%] rounded-2xl rounded-bl-sm px-4 py-2.5 text-[14.75px] leading-[1.68]"
               >
                 {st.quote && (
                   <div className="mb-2 rounded-r-lg border-l-[3px] border-[#e28743] bg-black/20 px-2.5 py-1.5 text-xs text-slate-200/90">
@@ -269,10 +286,12 @@ export const MessageTurn = React.memo(function MessageTurn({
                   <div className="w-[34px] shrink-0" aria-hidden="true" />
                 )}
 
-                <div className="min-w-0 max-w-[88%] flex-1">
+                <div className="min-w-0 max-w-[86%] flex-1">
                   <div
                     data-selectable-message="true"
-                    className={`group/bubble relative bg-[#182533] px-3.5 py-3 shadow-sm ring-1 ring-white/[0.05] ${
+                    className={`pa-bubble-bot group/bubble relative px-4 py-3.5 ${
+                      isLast && turn.status === "streaming" ? "pa-bubble-bot-streaming" : ""
+                    } ${
                       isMulti
                         ? isFirst
                           ? "rounded-2xl rounded-bl-md"
@@ -288,13 +307,18 @@ export const MessageTurn = React.memo(function MessageTurn({
                         <button
                           type="button"
                           onClick={() => handleCopyText(segKey, segmentText)}
-                          className="inline-flex items-center gap-1 rounded-lg bg-[#131d29] px-2 py-0.5 text-[11px] text-[#9fb2c5] shadow-md ring-1 ring-white/15 transition hover:bg-[#22303c] hover:text-white"
+                          className="inline-flex items-center gap-1 rounded-lg border px-2 py-0.5 text-[11px] shadow-md transition"
+                          style={{
+                            backgroundColor: "var(--bg-surface-elevated)",
+                            borderColor: "var(--border-strong)",
+                            color: "var(--text-secondary)",
+                          }}
                           title={isMulti ? "复制本段" : "复制回复"}
                         >
                           {copiedKey === segKey ? (
                             <>
-                              <Check className="h-3 w-3 text-emerald-400" />
-                              <span className="text-emerald-300">已复制</span>
+                              <Check className="h-3 w-3 text-emerald-500" />
+                              <span className="text-emerald-500">已复制</span>
                             </>
                           ) : (
                             <>
@@ -307,13 +331,18 @@ export const MessageTurn = React.memo(function MessageTurn({
                           <button
                             type="button"
                             onClick={() => handleCopyText("full", turn.assistantText)}
-                            className="inline-flex items-center gap-1 rounded-lg bg-[#131d29] px-2 py-0.5 text-[11px] text-[#9fb2c5] shadow-md ring-1 ring-white/15 transition hover:bg-[#22303c] hover:text-white"
+                            className="inline-flex items-center gap-1 rounded-lg border px-2 py-0.5 text-[11px] shadow-md transition"
+                            style={{
+                              backgroundColor: "var(--bg-surface-elevated)",
+                              borderColor: "var(--border-strong)",
+                              color: "var(--text-secondary)",
+                            }}
                             title="复制整轮回复全文"
                           >
                             {copiedKey === "full" ? (
                               <>
-                                <Check className="h-3 w-3 text-emerald-400" />
-                                <span className="text-emerald-300">已复制</span>
+                                <Check className="h-3 w-3 text-emerald-500" />
+                                <span className="text-emerald-500">已复制</span>
                               </>
                             ) : (
                               <span>全文</span>
@@ -369,22 +398,56 @@ export const MessageTurn = React.memo(function MessageTurn({
                       ))}
 
                     {isLast && (turn.telemetry || turn.status !== "streaming") && (
-                      <div className="mt-3 border-t border-white/[0.08] pt-2">
-                        <div className="flex flex-wrap items-center justify-between gap-2 text-[12px] text-[#8ea1b5]">
-                          <div className="flex items-center gap-1.5">
+                      <div
+                        className="mt-3 border-t pt-2"
+                        style={{ borderColor: "var(--border-subtle)" }}
+                      >
+                        <div
+                          className="flex flex-wrap items-center justify-between gap-2 text-[11.5px]"
+                          style={{ color: "var(--text-muted)" }}
+                        >
+                          <div className="flex items-center gap-2">
                             {turn.telemetry ? (
-                              <>
-                                <Clock className="h-3.5 w-3.5 shrink-0 text-[#8ea1b5]" />
-                                <span>{formatTelemetryLine(turn.telemetry)}</span>
-                              </>
+                              <button
+                                type="button"
+                                onClick={() => setTelemetryExpanded((v) => !v)}
+                                className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] transition hover:bg-black/5 dark:hover:bg-white/[0.06]"
+                                style={{ color: "var(--text-muted)" }}
+                                title="点击展开/收起完整耗时与 Token 指标"
+                              >
+                                <Clock className="h-3 w-3 shrink-0" />
+                                <span className="tabular-nums">
+                                  {(turn.telemetry.duration_ms / 1000).toFixed(1)}s
+                                  {typeof turn.telemetry.cache_hit_rate === "number" &&
+                                  turn.telemetry.cache_hit_rate >= 0
+                                    ? ` · 缓存 ${Math.round(turn.telemetry.cache_hit_rate)}%`
+                                    : ""}
+                                </span>
+                                {telemetryExpanded ? (
+                                  <ChevronUp className="h-3 w-3 opacity-70" />
+                                ) : (
+                                  <ChevronDown className="h-3 w-3 opacity-70" />
+                                )}
+                              </button>
                             ) : turn.status === "aborted" ? (
-                              <span className="text-amber-300">已中断</span>
+                              <span className="text-amber-500">已中断</span>
                             ) : null}
                           </div>
-                          <span className="ml-auto text-[11px] text-[#6c7f92]">
+                          <span className="ml-auto text-[11px] tabular-nums" style={{ color: "var(--text-muted)" }}>
                             {formatTimeShort(turn.assistantTimestamp)}
                           </span>
                         </div>
+                        {telemetryExpanded && turn.telemetry && (
+                          <div
+                            className="mt-1.5 rounded-lg px-2.5 py-1.5 text-[11px] tabular-nums"
+                            style={{
+                              backgroundColor: "var(--code-bg)",
+                              color: "var(--text-secondary)",
+                            }}
+                          >
+                            {formatTelemetryLine(turn.telemetry)}
+                          </div>
+                        )}
                       </div>
                     )}
                   </div>
