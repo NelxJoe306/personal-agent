@@ -504,6 +504,90 @@ class SQLiteSessionStore(_FileAndAuditMixin, _SemanticMemoryMixin):
                     continue
             return out
 
+    def record_usage(
+        self,
+        *,
+        role: str,
+        session_id: str = "",
+        ref_id: str = "",
+        title: str = "",
+        provider: str = "",
+        model: str = "",
+        thinking_level: str = "",
+        input_tokens: int = 0,
+        output_tokens: int = 0,
+        cache_read_tokens: int = 0,
+        cache_write_tokens: int = 0,
+        requests: int = 1,
+        tool_calls: int = 0,
+        duration_ms: int = 0,
+        status: str = "done",
+        created_at: str | None = None,
+    ) -> str:
+        """Persist one Router / Worker / Briefing token usage entry into `usage_ledger`."""
+        uid = f"usg_{uuid4().hex[:14]}"
+        now = created_at or _utc_now()
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE;")
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO usage_ledger(
+                        id, role, session_id, ref_id, title, provider, model, thinking_level,
+                        input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
+                        requests, tool_calls, duration_ms, status, created_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                    """,
+                    (
+                        uid,
+                        role.strip().lower() or "router",
+                        session_id.strip(),
+                        ref_id.strip(),
+                        title.strip()[:160],
+                        provider.strip(),
+                        model.strip(),
+                        thinking_level.strip(),
+                        max(0, int(input_tokens)),
+                        max(0, int(output_tokens)),
+                        max(0, int(cache_read_tokens)),
+                        max(0, int(cache_write_tokens)),
+                        max(0, int(requests)),
+                        max(0, int(tool_calls)),
+                        max(0, int(duration_ms)),
+                        status.strip() or "done",
+                        now,
+                    ),
+                )
+                conn.execute("COMMIT;")
+            except Exception:
+                conn.execute("ROLLBACK;")
+                raise
+        return uid
+
+    def list_usage_records(
+        self,
+        *,
+        role: str | None = None,
+        since_iso: str | None = None,
+        limit: int = 5000,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if role:
+            clauses.append("role = ?")
+            params.append(role.strip().lower())
+        if since_iso:
+            clauses.append("created_at >= ?")
+            params.append(since_iso)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM usage_ledger {where} ORDER BY created_at DESC LIMIT ?;",
+                (*params, max(1, min(limit, 50_000))),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
     def list_ledger_records(
         self, session_id: str, *, limit: int = 100, offset: int = 0
     ) -> list[LedgerMessageRecord]:

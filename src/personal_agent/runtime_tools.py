@@ -342,12 +342,35 @@ def assemble_builtin_tools(runtime: Any, *, role: ToolRole | None = None) -> lis
                 mcp_tools.append(tool_obj)
         return [*builtins, *mcp_tools]
 
+    def _record_worker_usage(payload: dict[str, Any]) -> None:
+        try:
+            runtime.store.record_usage(
+                role=str(payload.get("role") or "worker"),
+                session_id=getattr(getattr(runtime, "session", None), "id", "") or "",
+                ref_id=str(payload.get("ref_id") or ""),
+                title=str(payload.get("title") or ""),
+                provider=str(payload.get("provider") or runtime.active_provider_name or ""),
+                model=str(payload.get("model") or runtime.resolved_model_name or runtime.active_model_name or ""),
+                thinking_level=str(payload.get("thinking_level") or ""),
+                input_tokens=int(payload.get("input_tokens") or 0),
+                output_tokens=int(payload.get("output_tokens") or 0),
+                cache_read_tokens=int(payload.get("cache_read_tokens") or 0),
+                cache_write_tokens=int(payload.get("cache_write_tokens") or 0),
+                requests=int(payload.get("requests") or 1),
+                tool_calls=int(payload.get("tool_calls") or 0),
+                duration_ms=int(payload.get("duration_ms") or 0),
+                status=str(payload.get("status") or "done"),
+            )
+        except Exception:
+            pass
+
     existing_mgr = getattr(runtime, "_worker_manager", None)
     if existing_mgr is not None:
         existing_mgr.rebind(
             build_worker_tools=_build_worker_tools,
             permission_gate=runtime.permissions,
             on_worker_update=getattr(runtime, "_worker_update_callback", None),
+            on_usage=_record_worker_usage,
         )
         worker_tools = existing_mgr.create_tools()
     else:
@@ -359,6 +382,7 @@ def assemble_builtin_tools(runtime: Any, *, role: ToolRole | None = None) -> lis
             build_worker_tools=_build_worker_tools,
             permission_gate=runtime.permissions,
             on_worker_update=getattr(runtime, "_worker_update_callback", None),
+            on_usage=_record_worker_usage,
         )
         runtime._worker_manager = worker_mgr
     lightweight_subagent_tool = create_lightweight_subagent_tool(

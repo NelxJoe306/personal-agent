@@ -605,6 +605,31 @@ class _ManagedWorker:
 
 
 WorkerUpdateCallback = Callable[[str, dict[str, Any]], None]
+WorkerUsageCallback = Callable[[dict[str, Any]], None]
+
+
+def _sum_assistant_usage(messages: list[Message]) -> dict[str, int]:
+    in_tok = 0
+    out_tok = 0
+    cache_read = 0
+    cache_write = 0
+    reqs = 0
+    for msg in messages:
+        if isinstance(msg, AssistantMessage):
+            reqs += 1
+            u = getattr(msg, "usage", None)
+            if isinstance(u, dict):
+                in_tok += int(u.get("input") or 0)
+                out_tok += int(u.get("output") or 0)
+                cache_read += int(u.get("cache_read") or 0)
+                cache_write += int(u.get("cache_write") or 0)
+    return {
+        "input_tokens": in_tok,
+        "output_tokens": out_tok,
+        "cache_read_tokens": cache_read,
+        "cache_write_tokens": cache_write,
+        "requests": reqs,
+    }
 
 
 class WorkerManager:
@@ -629,6 +654,7 @@ class WorkerManager:
         checkpoint_interval_seconds: float | None = DEFAULT_WORKER_CHECKPOINT_SECONDS,
         checkpoint_step_interval: int | None = DEFAULT_WORKER_CHECKPOINT_STEPS,
         on_worker_update: WorkerUpdateCallback | None = None,
+        on_usage: WorkerUsageCallback | None = None,
     ) -> None:
         self.cwd = cwd
         self._get_provider_and_model = get_provider_and_model
@@ -646,6 +672,7 @@ class WorkerManager:
         self.checkpoint_interval_seconds = checkpoint_interval_seconds
         self.checkpoint_step_interval = checkpoint_step_interval
         self._on_worker_update = on_worker_update
+        self._on_usage = on_usage
         self._workers: OrderedDict[str, _ManagedWorker] = OrderedDict()
         self._waiting_detach_events: set[asyncio.Event] = set()
 
@@ -658,12 +685,15 @@ class WorkerManager:
         build_worker_tools: Callable[[Any, list[str] | None], list[Any]],
         permission_gate: PermissionGate | None,
         on_worker_update: WorkerUpdateCallback | None = None,
+        on_usage: WorkerUsageCallback | None = None,
     ) -> None:
         """Refresh tool builders & permission gate on hot-reload without losing running/recent Workers."""
         self._build_worker_tools = build_worker_tools
         self.permission_gate = permission_gate
         if on_worker_update is not None:
             self._on_worker_update = on_worker_update
+        if on_usage is not None:
+            self._on_usage = on_usage
 
     def detach_waiting_calls(self) -> int:
         """Immediately release any in-flight `run_worker` grace-wait so Router can answer the user's new message while Workers keep running."""
@@ -1091,6 +1121,30 @@ class WorkerManager:
                 "result": err_msg,
             }
         finally:
+            if self._on_usage is not None and child is not None:
+                try:
+                    raw_msgs = list(getattr(getattr(child, "state", None), "messages", None) or [])
+                    prior_offset = len(prior_messages) if prior_messages else 0
+                    new_msgs = raw_msgs[prior_offset:] if len(raw_msgs) >= prior_offset else raw_msgs
+                    u = _sum_assistant_usage(new_msgs)
+                    total_u = u["input_tokens"] + u["output_tokens"] + u["cache_read_tokens"] + u["cache_write_tokens"]
+                    if total_u > 0 or u["requests"] > 0:
+                        self._on_usage(
+                            {
+                                "role": "worker",
+                                "ref_id": worker_id,
+                                "title": effective_title,
+                                "provider": str(getattr(provider, "name", "") or getattr(model, "provider", "") or ""),
+                                "model": str(getattr(model, "id", "") or getattr(model, "name", "") or ""),
+                                "thinking_level": str(thinking_level or ""),
+                                **u,
+                                "tool_calls": worker.tool_calls,
+                                "duration_ms": int(worker.elapsed_seconds() * 1000),
+                                "status": worker.status,
+                            }
+                        )
+                except Exception:
+                    pass
             if worker.watcher_task is not None and not worker.watcher_task.done():
                 worker.watcher_task.cancel()
             worker.child = None
@@ -1510,6 +1564,7 @@ def create_worker_tools(
     checkpoint_interval_seconds: float | None = DEFAULT_WORKER_CHECKPOINT_SECONDS,
     checkpoint_step_interval: int | None = DEFAULT_WORKER_CHECKPOINT_STEPS,
     on_worker_update: WorkerUpdateCallback | None = None,
+    on_usage: WorkerUsageCallback | None = None,
 ) -> tuple[WorkerManager, list[Any]]:
     """Create a WorkerManager and its `[run_worker, check_worker, stop_worker]` tool list."""
     manager = WorkerManager(
@@ -1529,6 +1584,7 @@ def create_worker_tools(
         checkpoint_interval_seconds=checkpoint_interval_seconds,
         checkpoint_step_interval=checkpoint_step_interval,
         on_worker_update=on_worker_update,
+        on_usage=on_usage,
     )
     return manager, manager.create_tools()
 
