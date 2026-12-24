@@ -397,10 +397,27 @@ function toggleWindow() {
   }
 }
 
+function loadAppIcon(forTray = false) {
+  const icoPath = path.join(__dirname, "piro-icon.ico");
+  const pngPath = path.join(__dirname, "piro-icon.png");
+  const candidate = !forTray && process.platform === "win32" && fs.existsSync(icoPath)
+    ? icoPath
+    : fs.existsSync(pngPath)
+      ? pngPath
+      : null;
+  if (candidate) {
+    const img = nativeImage.createFromPath(candidate);
+    if (!img.isEmpty()) {
+      return forTray ? img.resize({ width: 20, height: 20, quality: "best" }) : img;
+    }
+  }
+  return createTrayIcon();
+}
+
 function setupTray() {
-  const icon = createTrayIcon();
+  const icon = loadAppIcon(true);
   tray = new Tray(icon);
-  tray.setToolTip("Piro-bot");
+  tray.setToolTip("Piro Bot");
 
   const menu = Menu.buildFromTemplate([
     {
@@ -458,7 +475,7 @@ function createMainWindow() {
     minHeight: 540,
     title: "Piro Bot",
     backgroundColor: "#0c1118",
-    icon: createTrayIcon(),
+    icon: loadAppIcon(false),
     autoHideMenuBar: true,
     titleBarStyle: "hidden",
     ...(process.platform !== "darwin"
@@ -697,6 +714,10 @@ ipcMain.on("pa:notify", (event, payload) => {
   });
   notification.show();
 });
+
+if (process.platform === "win32") {
+  app.setAppUserModelId("com.pirobot.desktop");
+}
 
 const gotLock = app.requestSingleInstanceLock();
 if (!gotLock) {

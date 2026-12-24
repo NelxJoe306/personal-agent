@@ -1570,14 +1570,14 @@ export function ChatWorkspace() {
         }}
       >
         <div className="flex items-center gap-2">
-          <span className="inline-flex h-4 w-4 items-center justify-center rounded-md bg-gradient-to-br from-blue-500 to-indigo-600 text-[10px] font-bold text-white shadow-sm">
-            P
-          </span>
+          {/* eslint-disable-next-line @next/next/no-img-element */}
+          <img
+            src="/piro-icon.png"
+            alt="Piro Bot"
+            className="h-[18px] w-[18px] shrink-0 object-contain"
+          />
           <span className="font-semibold tracking-tight" style={{ color: "var(--text-primary)" }}>
             Piro Bot
-          </span>
-          <span className="hidden text-[11px] opacity-65 sm:inline">
-            · {activeModelShort}
           </span>
         </div>
       </div>
