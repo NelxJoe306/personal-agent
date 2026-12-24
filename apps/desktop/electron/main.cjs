@@ -452,14 +452,24 @@ function registerStaticProtocol() {
 
 function createMainWindow() {
   const win = new BrowserWindow({
-    width: 960,
-    height: 780,
-    minWidth: 520,
+    width: 1080,
+    height: 800,
+    minWidth: 560,
     minHeight: 540,
-    title: "Piro-bot",
-    backgroundColor: "#0e1621",
+    title: "Piro Bot",
+    backgroundColor: "#0c1118",
     icon: createTrayIcon(),
     autoHideMenuBar: true,
+    titleBarStyle: "hidden",
+    ...(process.platform !== "darwin"
+      ? {
+          titleBarOverlay: {
+            color: "#0c1118",
+            symbolColor: "#94a3b8",
+            height: 34,
+          },
+        }
+      : {}),
     webPreferences: {
       preload: path.join(__dirname, "preload.cjs"),
       contextIsolation: true,
@@ -665,6 +675,25 @@ ipcMain.handle("pa:open-eval-workbench", async (event) => {
   }
   await shell.openExternal(evalUrl);
   return { ok: true, url: evalUrl };
+});
+
+ipcMain.on("pa:set-titlebar-theme", (event, theme) => {
+  if (!isTrustedIpcEvent(event) || !mainWindow || mainWindow.isDestroyed()) {
+    return;
+  }
+  if (process.platform === "darwin" || typeof mainWindow.setTitleBarOverlay !== "function") {
+    return;
+  }
+  const isLight = theme === "light";
+  try {
+    mainWindow.setTitleBarOverlay({
+      color: isLight ? "#f8fafc" : "#0c1118",
+      symbolColor: isLight ? "#334155" : "#94a3b8",
+      height: 34,
+    });
+  } catch {
+    // ignore on platforms without overlay support
+  }
 });
 
 ipcMain.on("pa:notify", (event, payload) => {

@@ -1,18 +1,61 @@
 @import "tailwindcss";
 
 :root {
-  --bg-canvas: #0e1621;
-  --bg-surface: #17212b;
-  --bg-bubble-user: #2b5278;
-  --bg-bubble-bot: #182533;
+  --bg-canvas: #0c1118;
+  --bg-sidebar: #111822;
+  --bg-surface: #141d28;
+  --bg-surface-elevated: #192433;
+  --bg-titlebar: #0c1118;
+  --bg-bubble-user-start: #1f4470;
+  --bg-bubble-user-end: #27568b;
+  --bg-bubble-bot: #15202e;
+  --bg-bubble-bot-sheen: rgba(148, 197, 255, 0.045);
   --bg-quote: rgba(226, 135, 67, 0.12);
   --accent-quote: #e28743;
-  --accent-code: #6ab2f2;
-  --accent-link: #64b5f6;
-  --text-primary: #f1f5f9;
-  --text-secondary: #8ea1b5;
-  --text-muted: #6c7f92;
-  --border-subtle: #22303c;
+  --accent-primary: #3b82f6;
+  --accent-code: #7dd3fc;
+  --accent-link: #60a5fa;
+  --text-primary: #eef2f7;
+  --text-heading: #ffffff;
+  --text-secondary: #94a3b8;
+  --text-muted: #64748b;
+  --border-subtle: rgba(148, 163, 184, 0.14);
+  --border-strong: rgba(148, 163, 184, 0.24);
+  --bubble-shadow-bot: 0 2px 12px rgba(0, 0, 0, 0.26), inset 0 1px 0 rgba(255, 255, 255, 0.04);
+  --bubble-shadow-user: 0 3px 14px rgba(15, 45, 92, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.14);
+  --composer-shadow: 0 8px 30px rgba(0, 0, 0, 0.34), inset 0 1px 0 rgba(255, 255, 255, 0.05);
+  --code-bg: #0a1017;
+  --code-header-bg: #101824;
+  --inline-code-bg: rgba(125, 211, 252, 0.1);
+}
+
+:root[data-theme="light"] {
+  --bg-canvas: #f8fafc;
+  --bg-sidebar: #f1f5f9;
+  --bg-surface: #ffffff;
+  --bg-surface-elevated: #ffffff;
+  --bg-titlebar: #f8fafc;
+  --bg-bubble-user-start: #2563eb;
+  --bg-bubble-user-end: #1d4ed8;
+  --bg-bubble-bot: #ffffff;
+  --bg-bubble-bot-sheen: rgba(37, 99, 235, 0.02);
+  --bg-quote: rgba(234, 88, 12, 0.08);
+  --accent-quote: #ea580c;
+  --accent-primary: #2563eb;
+  --accent-code: #0369a1;
+  --accent-link: #2563eb;
+  --text-primary: #0f172a;
+  --text-heading: #020617;
+  --text-secondary: #475569;
+  --text-muted: #64748b;
+  --border-subtle: rgba(15, 23, 42, 0.09);
+  --border-strong: rgba(15, 23, 42, 0.16);
+  --bubble-shadow-bot: 0 2px 10px rgba(15, 23, 42, 0.05), 0 1px 2px rgba(15, 23, 42, 0.04);
+  --bubble-shadow-user: 0 3px 12px rgba(37, 99, 235, 0.24), inset 0 1px 0 rgba(255, 255, 255, 0.2);
+  --composer-shadow: 0 10px 30px rgba(15, 23, 42, 0.08), 0 1px 3px rgba(15, 23, 42, 0.05);
+  --code-bg: #f1f5f9;
+  --code-header-bg: #e2e8f0;
+  --inline-code-bg: rgba(37, 99, 235, 0.08);
 }
 
 * {
@@ -26,23 +69,78 @@ body {
   height: 100%;
   background: var(--bg-canvas);
   color: var(--text-primary);
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei",
-    "Noto Sans SC", sans-serif;
+  font-family: "Inter", "PingFang SC", "HarmonyOS Sans SC", "Microsoft YaHei UI", "Segoe UI",
+    -apple-system, BlinkMacSystemFont, sans-serif;
+  font-feature-settings: "cv02", "cv03", "cv04", "cv11";
   -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
 }
 
-/* Subtle Telegram dark chat canvas depth */
+/* Electron frameless titlebar drag regions */
+.pa-titlebar-drag {
+  -webkit-app-region: drag;
+  user-select: none;
+}
+
+.pa-titlebar-nodrag {
+  -webkit-app-region: no-drag;
+}
+
+/* Refined subtle atmospheric chat canvas */
 .pa-chat-canvas {
   background-color: var(--bg-canvas);
   background-image:
-    radial-gradient(circle at 20% 0%, rgba(43, 82, 120, 0.14), transparent 45%),
-    radial-gradient(circle at 85% 95%, rgba(82, 136, 193, 0.08), transparent 40%);
+    radial-gradient(ellipse 65% 40% at 22% 0%, rgba(59, 130, 246, 0.09), transparent 60%),
+    radial-gradient(ellipse 50% 35% at 86% 100%, rgba(99, 102, 241, 0.06), transparent 60%);
+}
+
+:root[data-theme="light"] .pa-chat-canvas {
+  background-image:
+    radial-gradient(ellipse 65% 40% at 22% 0%, rgba(37, 99, 235, 0.04), transparent 60%),
+    radial-gradient(ellipse 50% 35% at 86% 100%, rgba(14, 165, 233, 0.03), transparent 60%);
+}
+
+/* Dimensional Chat Bubbles */
+.pa-bubble-user {
+  background: linear-gradient(135deg, var(--bg-bubble-user-start) 0%, var(--bg-bubble-user-end) 100%);
+  color: #f8fafc;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  box-shadow: var(--bubble-shadow-user);
+}
+
+.pa-bubble-bot {
+  background: linear-gradient(180deg, var(--bg-bubble-bot-sheen) 0%, transparent 48%), var(--bg-bubble-bot);
+  color: var(--text-primary);
+  border: 1px solid var(--border-subtle);
+  box-shadow: var(--bubble-shadow-bot);
+  transition: border-color 180ms ease, box-shadow 180ms ease;
+}
+
+.pa-bubble-bot:hover {
+  border-color: var(--border-strong);
+}
+
+.pa-bubble-bot-streaming {
+  border-color: rgba(56, 189, 248, 0.36);
+  box-shadow: var(--bubble-shadow-bot), 0 0 0 1px rgba(56, 189, 248, 0.12);
+}
+
+.pa-composer-card {
+  background: var(--bg-surface-elevated);
+  border: 1px solid var(--border-subtle);
+  box-shadow: var(--composer-shadow);
+  transition: border-color 160ms ease, box-shadow 160ms ease;
+}
+
+.pa-composer-card:focus-within {
+  border-color: rgba(59, 130, 246, 0.5);
+  box-shadow: var(--composer-shadow), 0 0 0 3px rgba(59, 130, 246, 0.12);
 }
 
 @keyframes paFadeIn {
   from {
     opacity: 0;
-    transform: translateY(4px);
+    transform: translateY(5px);
   }
   to {
     opacity: 1;
@@ -51,10 +149,10 @@ body {
 }
 
 .pa-turn-enter {
-  animation: paFadeIn 160ms ease-out;
+  animation: paFadeIn 180ms cubic-bezier(0.16, 1, 0.3, 1);
 }
 
-/* Custom slim dark scrollbars matching Telegram Desktop */
+/* Slim adaptive scrollbars */
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;
@@ -65,24 +163,25 @@ body {
 }
 
 ::-webkit-scrollbar-thumb {
-  background: rgba(142, 161, 181, 0.22);
+  background: rgba(148, 163, 184, 0.24);
   border-radius: 9999px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(142, 161, 181, 0.42);
+  background: rgba(148, 163, 184, 0.44);
 }
 
-/* Markdown styling inside assistant bubble matching reference screenshot */
+/* Upgraded Markdown Typography */
 .pa-markdown {
-  font-size: 14.5px;
-  line-height: 1.62;
+  font-size: 14.75px;
+  line-height: 1.74;
+  letter-spacing: 0.01em;
   color: var(--text-primary);
   word-break: break-word;
 }
 
 .pa-markdown p {
-  margin: 0 0 0.6em;
+  margin: 0 0 0.7em;
 }
 
 .pa-markdown p:last-child {
@@ -93,103 +192,103 @@ body {
 .pa-markdown h2,
 .pa-markdown h3,
 .pa-markdown h4 {
-  color: #ffffff;
-  font-weight: 600;
-  margin: 0.75em 0 0.4em;
-  line-height: 1.35;
+  color: var(--text-heading);
+  font-weight: 650;
+  letter-spacing: -0.01em;
+  margin: 0.9em 0 0.45em;
+  line-height: 1.38;
 }
 
-.pa-markdown h1 {
-  font-size: 1.15em;
+.pa-markdown h1:first-child,
+.pa-markdown h2:first-child,
+.pa-markdown h3:first-child {
+  margin-top: 0;
 }
 
-.pa-markdown h2 {
-  font-size: 1.07em;
-}
-
-.pa-markdown h3 {
-  font-size: 1.02em;
-}
+.pa-markdown h1 { font-size: 1.2em; }
+.pa-markdown h2 { font-size: 1.1em; }
+.pa-markdown h3 { font-size: 1.03em; }
 
 .pa-markdown strong {
-  color: #ffffff;
-  font-weight: 600;
+  color: var(--text-heading);
+  font-weight: 650;
 }
 
 .pa-markdown a {
   color: var(--accent-link);
   text-decoration: none;
+  border-bottom: 1px solid rgba(96, 165, 250, 0.35);
+  transition: border-color 140ms ease, opacity 140ms ease;
 }
 
 .pa-markdown a:hover {
-  text-decoration: underline;
-}
-
-.pa-markdown :not(pre) > code {
-  color: var(--accent-code);
-  background: rgba(106, 178, 242, 0.11);
-  padding: 0.1em 0.36em;
-  border-radius: 4px;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  font-size: 0.89em;
-}
-
-.pa-markdown pre {
-  margin: 0;
-  padding: 0.75rem 0.9rem;
-  background: transparent;
-  overflow-x: auto;
-}
-
-.pa-markdown pre code {
-  background: transparent;
-  padding: 0;
-  color: #dbe7f3;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  font-size: 12.5px;
-  line-height: 1.55;
+  border-bottom-color: var(--accent-link);
 }
 
 .pa-markdown ul,
 .pa-markdown ol {
-  margin: 0.35em 0 0.6em;
-  padding-left: 1.35em;
+  margin: 0.4em 0 0.75em;
+  padding-left: 1.45em;
 }
 
 .pa-markdown li {
-  margin: 0.22em 0;
+  margin: 0.25em 0;
 }
 
-.pa-markdown hr {
-  border: 0;
-  border-top: 1px solid rgba(255, 255, 255, 0.08);
-  margin: 0.75em 0;
+.pa-markdown blockquote {
+  margin: 0.65em 0;
+  padding: 0.45em 0.85em;
+  border-left: 3px solid var(--accent-primary);
+  background: rgba(59, 130, 246, 0.06);
+  border-radius: 0 8px 8px 0;
+  color: var(--text-secondary);
+}
+
+.pa-markdown code:not(pre code) {
+  font-family: "JetBrains Mono", "Cascadia Code", ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 0.87em;
+  padding: 0.14em 0.42em;
+  border-radius: 6px;
+  background: var(--inline-code-bg);
+  color: var(--accent-code);
+}
+
+.pa-markdown pre {
+  margin: 0;
+  padding: 12px 14px;
+  overflow-x: auto;
+  background: var(--code-bg);
+  font-family: "JetBrains Mono", "Cascadia Code", ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 12.75px;
+  line-height: 1.62;
+  color: var(--text-primary);
 }
 
 .pa-markdown table {
-  border-collapse: collapse;
   width: 100%;
-  font-size: 13px;
+  border-collapse: collapse;
+  font-size: 13.5px;
 }
 
 .pa-markdown th,
 .pa-markdown td {
-  border: 1px solid var(--border-subtle);
-  padding: 0.38rem 0.65rem;
+  padding: 7px 11px;
+  border-bottom: 1px solid var(--border-subtle);
   text-align: left;
 }
 
 .pa-markdown th {
-  background: rgba(255, 255, 255, 0.045);
-  color: #ffffff;
   font-weight: 600;
+  color: var(--text-heading);
+  background: rgba(148, 163, 184, 0.07);
 }
 
-.pa-markdown blockquote {
-  margin: 0.55em 0;
-  padding: 0.3rem 0.75rem;
-  border-left: 3px solid var(--accent-quote);
-  background: var(--bg-quote);
-  border-radius: 0 6px 6px 0;
-  color: #d6e1ec;
+.pa-markdown tr:last-child td {
+  border-bottom: none;
+}
+
+.pa-markdown hr {
+  border: 0;
+  border-top: 1px solid var(--border-subtle);
+  margin: 0.9em 0;
 }

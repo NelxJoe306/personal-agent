@@ -16,6 +16,7 @@ import {
   MapPin,
   Plus,
   RefreshCw,
+  Send,
   ShieldAlert,
   Sparkles,
   Sun,
@@ -108,6 +109,15 @@ export function HomeDashboard({
   const [locating, setLocating] = useState(false);
   const [refreshingWeather, setRefreshingWeather] = useState(false);
   const [weatherErr, setWeatherErr] = useState("");
+  const [quickPrompt, setQuickPrompt] = useState("");
+
+  const handleQuickAsk = (e: React.FormEvent) => {
+    e.preventDefault();
+    const text = quickPrompt.trim();
+    if (!text) return;
+    setQuickPrompt("");
+    onAskChiefWithPrompt(text);
+  };
 
   const { greeting, dateLabel } = useMemo(() => {
     const now = new Date();
@@ -172,11 +182,14 @@ export function HomeDashboard({
     <div className="pa-chat-canvas flex min-h-0 flex-1 flex-col overflow-y-auto px-6 py-10">
       <div className="mx-auto flex w-full max-w-3xl flex-1 flex-col justify-center">
         {/* Top Greeting & Live Dual-City Weather Strip */}
-        <div className="mb-10 text-center">
-          <h1 className="text-2xl font-semibold tracking-tight text-white sm:text-3xl">
+        <div className="mb-7 text-center">
+          <h1
+            className="text-2xl font-semibold tracking-tight sm:text-3xl"
+            style={{ color: "var(--text-heading)" }}
+          >
             {greeting}，{userName === "你" ? "欢迎回来" : userName}
           </h1>
-          <div className="mt-3 inline-flex flex-wrap items-center justify-center gap-2 text-xs text-[#8ea1b5]">
+          <div className="mt-3 inline-flex flex-wrap items-center justify-center gap-2 text-xs" style={{ color: "var(--text-secondary)" }}>
             <span>{dateLabel}</span>
             <span className="text-[#334658]">·</span>
             {weatherList.length > 0 ? (
@@ -286,6 +299,29 @@ export function HomeDashboard({
             </p>
           )}
         </div>
+
+        {/* Quick-Start Floating Input */}
+        <form onSubmit={handleQuickAsk} className="mb-6">
+          <div className="pa-composer-card flex items-center gap-2 rounded-2xl px-4 py-2.5">
+            <Sparkles className="h-4 w-4 shrink-0 text-sky-400" />
+            <input
+              type="text"
+              value={quickPrompt}
+              onChange={(e) => setQuickPrompt(e.target.value)}
+              placeholder="直接问 Piro Bot 任何事，或交代一项后台任务（按 Enter 进入对话）..."
+              className="flex-1 bg-transparent text-[14.5px] outline-none"
+              style={{ color: "var(--text-primary)" }}
+            />
+            <button
+              type="submit"
+              disabled={!quickPrompt.trim()}
+              className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-[#2563eb] text-white transition hover:bg-[#1d4ed8] disabled:opacity-35"
+              title="发送并进入对话"
+            >
+              <Send className="h-4 w-4" />
+            </button>
+          </div>
+        </form>
 
         {/* Two Restrained Quick-Check Cards: Mailbox + Push Notifications */}
         <div className="grid grid-cols-1 gap-4 md:grid-cols-2">

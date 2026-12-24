@@ -66,22 +66,27 @@ export function BotSidebar({
 
   return (
     <aside
-      className={`flex h-full shrink-0 flex-col border-r border-[#22303c] bg-[#141e28] transition-all duration-200 ${
+      className={`flex h-full shrink-0 flex-col border-r transition-all duration-200 ${
         sidebarCollapsed ? "w-[74px]" : "w-64"
       }`}
+      style={{
+        backgroundColor: "var(--bg-sidebar)",
+        borderColor: "var(--border-subtle)",
+      }}
     >
       {/* Sidebar Top Controls */}
       <div
-        className={`flex h-14 shrink-0 items-center border-b border-[#22303c] px-3 ${
+        className={`flex h-14 shrink-0 items-center border-b px-3 ${
           sidebarCollapsed ? "justify-center" : "justify-between gap-2"
         }`}
+        style={{ borderColor: "var(--border-subtle)" }}
       >
         {!sidebarCollapsed && (
           <div className="min-w-0">
-            <div className="truncate text-sm font-semibold tracking-tight text-white">
-              {chiefBot?.name || "Piro-bot"}
+            <div className="truncate text-sm font-semibold tracking-tight" style={{ color: "var(--text-heading)" }}>
+              {chiefBot?.name || "Piro Bot"}
             </div>
-            <div className="truncate text-[10.5px] text-[#6c7f92]">Router · Worker Hub</div>
+            <div className="truncate text-[10.5px]" style={{ color: "var(--text-muted)" }}>Router · Worker Hub</div>
           </div>
         )}
         <button

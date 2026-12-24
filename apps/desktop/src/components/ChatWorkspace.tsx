@@ -5,10 +5,12 @@ import {
   ArrowDown,
   Bot,
   Copy,
+  Moon,
   Pencil,
   Quote,
   RotateCcw,
   Settings2,
+  Sun,
   Upload,
   X,
   Zap,
@@ -112,6 +114,28 @@ export function ChatWorkspace() {
 
   // Sidebar & Modals
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [theme, setTheme] = useState<"dark" | "light">("dark");
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const saved = window.localStorage.getItem("pa_desktop_theme");
+    const initial: "dark" | "light" = saved === "light" ? "light" : "dark";
+    setTheme(initial);
+    document.documentElement.dataset.theme = initial;
+    window.paDesktop?.setTitleBarTheme?.(initial);
+  }, []);
+
+  const toggleTheme = useCallback(() => {
+    setTheme((prev) => {
+      const next: "dark" | "light" = prev === "dark" ? "light" : "dark";
+      if (typeof window !== "undefined") {
+        window.localStorage.setItem("pa_desktop_theme", next);
+        document.documentElement.dataset.theme = next;
+        window.paDesktop?.setTitleBarTheme?.(next);
+      }
+      return next;
+    });
+  }, []);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<"models" | "mcp" | "feeds" | "profile">("models");
   const [botEditorOpen, setBotEditorOpen] = useState(false);
@@ -1521,9 +1545,26 @@ export function ChatWorkspace() {
   const activeModelShort = status?.resolved_model || status?.model || "未配置模型";
   const modeBadge = status?.permission_mode || "default";
 
+  const formatTurnDatePill = (ts?: number): string => {
+    if (!ts) return "";
+    const d = new Date(ts > 1e11 ? ts : ts * 1000);
+    if (Number.isNaN(d.getTime())) return "";
+    const now = new Date();
+    const sameDay = (a: Date, b: Date) =>
+      a.getFullYear() === b.getFullYear() &&
+      a.getMonth() === b.getMonth() &&
+      a.getDate() === b.getDate();
+    if (sameDay(d, now)) return "今天";
+    const yest = new Date(now);
+    yest.setDate(now.getDate() - 1);
+    if (sameDay(d, yest)) return "昨天";
+    return `${d.getMonth() + 1}月${d.getDate()}日`;
+  };
+
   return (
     <div
-      className="relative flex h-screen w-screen overflow-hidden bg-[#0e1621] text-[#f1f5f9]"
+      className="relative flex h-screen w-screen flex-col overflow-hidden"
+      style={{ backgroundColor: "var(--bg-canvas)", color: "var(--text-primary)" }}
       onDragOver={(e) => {
         if (activeView === "chat" && activeBot && e.dataTransfer?.types?.includes("Files")) {
           e.preventDefault();
@@ -1537,6 +1578,42 @@ export function ChatWorkspace() {
       }}
       onDrop={handleDrop}
     >
+      {/* Seamless Electron Frameless Titlebar Strip */}
+      <div
+        className="pa-titlebar-drag flex h-[34px] shrink-0 items-center justify-between border-b px-3.5 text-[12px]"
+        style={{
+          backgroundColor: "var(--bg-titlebar)",
+          borderColor: "var(--border-subtle)",
+          color: "var(--text-secondary)",
+        }}
+      >
+        <div className="flex items-center gap-2">
+          <span className="inline-flex h-4 w-4 items-center justify-center rounded-md bg-gradient-to-br from-blue-500 to-indigo-600 text-[10px] font-bold text-white shadow-sm">
+            P
+          </span>
+          <span className="font-semibold tracking-tight" style={{ color: "var(--text-primary)" }}>
+            Piro Bot
+          </span>
+          <span className="hidden text-[11px] opacity-65 sm:inline">
+            · {activeModelShort}
+          </span>
+        </div>
+        {/* Leave ~136px clear on the right for Windows native titleBarOverlay controls */}
+        <div className="pa-titlebar-nodrag flex items-center gap-1 pr-[136px]">
+          <button
+            type="button"
+            onClick={toggleTheme}
+            className="inline-flex h-6 items-center gap-1 rounded-md px-2 text-[11px] transition hover:bg-black/5 dark:hover:bg-white/[0.07]"
+            style={{ color: "var(--text-secondary)" }}
+            title={theme === "dark" ? "切换到浅色主题" : "切换到深色主题"}
+          >
+            {theme === "dark" ? <Sun className="h-3.5 w-3.5 text-amber-300" /> : <Moon className="h-3.5 w-3.5 text-indigo-500" />}
+            <span>{theme === "dark" ? "浅色" : "深色"}</span>
+          </button>
+        </div>
+      </div>
+
+      <div className="relative flex min-h-0 flex-1 overflow-hidden">
       {/* Drag & Drop File Upload Overlay */}
       {dragActive && activeView === "chat" && activeBot && (
         <div className="pointer-events-none fixed inset-0 z-50 flex items-center justify-center bg-[#0e1621]/85 backdrop-blur-sm">
@@ -1590,7 +1667,10 @@ export function ChatWorkspace() {
       />
 
       {/* Right Main Area: Home Dashboard OR Tasks/Workers Panel OR Piro-bot Chat */}
-      <div className="relative flex min-h-0 min-w-0 flex-1 flex-col bg-[#0e1621]">
+      <div
+        className="relative flex min-h-0 min-w-0 flex-1 flex-col"
+        style={{ backgroundColor: "var(--bg-canvas)" }}
+      >
         {activeView === "tasks" ? (
           <TasksPanel
             tasks={bgTasks}
@@ -1618,7 +1698,13 @@ export function ChatWorkspace() {
         ) : (
           <>
             {/* Active Bot Top Header */}
-            <header className="flex h-14 shrink-0 items-center justify-between border-b border-[#22303c] bg-[#17212b]/95 px-4 backdrop-blur">
+            <header
+              className="flex h-14 shrink-0 items-center justify-between border-b px-4 backdrop-blur-md"
+              style={{
+                backgroundColor: "var(--bg-surface)",
+                borderColor: "var(--border-subtle)",
+              }}
+            >
               <div className="flex min-w-0 items-center gap-3">
                 <BotAvatar
                   conn={conn}
@@ -1631,7 +1717,7 @@ export function ChatWorkspace() {
                 />
                 <div className="min-w-0">
                   <div className="flex items-center gap-2">
-                    <span className="truncate text-[15px] font-semibold text-white">
+                    <span className="truncate text-[15px] font-semibold" style={{ color: "var(--text-heading)" }}>
                       {activeBot.name}
                     </span>
                     <button
@@ -1757,17 +1843,39 @@ export function ChatWorkspace() {
                   </div>
                 )}
 
-                {turns.map((turn) => (
-                  <MessageTurn
-                    key={turn.id}
-                    turn={turn}
-                    conn={conn}
-                    bot={activeBot}
-                    userProfile={userProfile}
-                    onQuoteImage={handleQuoteImage}
-                    onDecideApproval={handleDecideApproval}
-                  />
-                ))}
+                {turns.map((turn, idx) => {
+                  const curTs = turn.userTimestamp || turn.assistantTimestamp;
+                  const prevTs = idx > 0 ? turns[idx - 1].userTimestamp || turns[idx - 1].assistantTimestamp : 0;
+                  const curLabel = formatTurnDatePill(curTs);
+                  const prevLabel = formatTurnDatePill(prevTs);
+                  const showDateDivider = Boolean(curLabel && curLabel !== prevLabel);
+                  return (
+                    <React.Fragment key={turn.id}>
+                      {showDateDivider && (
+                        <div className="flex items-center justify-center py-1">
+                          <span
+                            className="rounded-full border px-3 py-0.5 text-[11px] font-medium"
+                            style={{
+                              backgroundColor: "var(--bg-surface)",
+                              borderColor: "var(--border-subtle)",
+                              color: "var(--text-muted)",
+                            }}
+                          >
+                            {curLabel}
+                          </span>
+                        </div>
+                      )}
+                      <MessageTurn
+                        turn={turn}
+                        conn={conn}
+                        bot={activeBot}
+                        userProfile={userProfile}
+                        onQuoteImage={handleQuoteImage}
+                        onDecideApproval={handleDecideApproval}
+                      />
+                    </React.Fragment>
+                  );
+                })}
               </div>
             </main>
 
@@ -1880,6 +1988,7 @@ export function ChatWorkspace() {
         onResetBot={handleResetBot}
         onDeleteBot={handleDeleteBot}
       />
+      </div>
     </div>
   );
 }
