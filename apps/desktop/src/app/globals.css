@@ -39,46 +39,7 @@
   --mode-text: #93c5fd;
 }
 
-:root[data-theme="light"] {
-  --bg-canvas: #f8fafc;
-  --bg-sidebar: #f3f5f8;
-  --bg-surface: #ffffff;
-  --bg-surface-elevated: #ffffff;
-  --bg-titlebar: #f8fafc;
-  --bg-bubble-user-start: #2563eb;
-  --bg-bubble-user-end: #1d4ed8;
-  --bg-bubble-bot: #ffffff;
-  --bg-bubble-bot-sheen: rgba(37, 99, 235, 0.015);
-  --bg-quote: rgba(234, 88, 12, 0.08);
-  --accent-quote: #ea580c;
-  --accent-primary: #2563eb;
-  --accent-code: #0369a1;
-  --accent-link: #2563eb;
-  --text-primary: #0f172a;
-  --text-heading: #020617;
-  --text-secondary: #334155;
-  --text-muted: #64748b;
-  --border-subtle: rgba(15, 23, 42, 0.09);
-  --border-strong: rgba(15, 23, 42, 0.16);
-  --bubble-shadow-bot: 0 2px 10px rgba(15, 23, 42, 0.05), 0 1px 2px rgba(15, 23, 42, 0.04);
-  --bubble-shadow-user: 0 3px 12px rgba(37, 99, 235, 0.24), inset 0 1px 0 rgba(255, 255, 255, 0.2);
-  --composer-shadow: 0 8px 26px rgba(15, 23, 42, 0.07), 0 1px 3px rgba(15, 23, 42, 0.05);
-  --code-bg: #f1f5f9;
-  --code-header-bg: #e2e8f0;
-  --inline-code-bg: rgba(37, 99, 235, 0.08);
-  --hover-bg: rgba(15, 23, 42, 0.055);
-  --nav-active-bg: #e0ecff;
-  --nav-active-text: #1d4ed8;
-  --chief-bg: #ffffff;
-  --chief-active-bg: #eff6ff;
-  --chief-active-border: rgba(37, 99, 235, 0.35);
-  --turbo-bg: #fef3c7;
-  --turbo-text: #b45309;
-  --mode-bg: #e0ecff;
-  --mode-text: #1d4ed8;
-}
-
-/* Adaptive semantic UI primitives (work crisply in both dark & light themes) */
+/* Semantic UI primitives */
 .pa-chief-card {
   background: var(--chief-bg);
   border: 1px solid var(--border-subtle);
@@ -179,12 +140,6 @@ body {
   background-image:
     radial-gradient(ellipse 65% 40% at 22% 0%, rgba(59, 130, 246, 0.09), transparent 60%),
     radial-gradient(ellipse 50% 35% at 86% 100%, rgba(99, 102, 241, 0.06), transparent 60%);
-}
-
-:root[data-theme="light"] .pa-chat-canvas {
-  background-image:
-    radial-gradient(ellipse 65% 40% at 22% 0%, rgba(37, 99, 235, 0.04), transparent 60%),
-    radial-gradient(ellipse 50% 35% at 86% 100%, rgba(14, 165, 233, 0.03), transparent 60%);
 }
 
 /* Dimensional Chat Bubbles */

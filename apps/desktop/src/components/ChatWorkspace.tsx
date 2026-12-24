@@ -5,12 +5,10 @@ import {
   ArrowDown,
   Bot,
   Copy,
-  Moon,
   Pencil,
   Quote,
   RotateCcw,
   Settings2,
-  Sun,
   Upload,
   X,
   Zap,
@@ -114,27 +112,11 @@ export function ChatWorkspace() {
 
   // Sidebar & Modals
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
-  const [theme, setTheme] = useState<"dark" | "light">("dark");
 
   useEffect(() => {
     if (typeof window === "undefined") return;
-    const saved = window.localStorage.getItem("pa_desktop_theme");
-    const initial: "dark" | "light" = saved === "light" ? "light" : "dark";
-    setTheme(initial);
-    document.documentElement.dataset.theme = initial;
-    window.paDesktop?.setTitleBarTheme?.(initial);
-  }, []);
-
-  const toggleTheme = useCallback(() => {
-    setTheme((prev) => {
-      const next: "dark" | "light" = prev === "dark" ? "light" : "dark";
-      if (typeof window !== "undefined") {
-        window.localStorage.setItem("pa_desktop_theme", next);
-        document.documentElement.dataset.theme = next;
-        window.paDesktop?.setTitleBarTheme?.(next);
-      }
-      return next;
-    });
+    window.localStorage.removeItem("pa_desktop_theme");
+    delete document.documentElement.dataset.theme;
   }, []);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<"models" | "mcp" | "feeds" | "profile">("models");
@@ -1597,19 +1579,6 @@ export function ChatWorkspace() {
           <span className="hidden text-[11px] opacity-65 sm:inline">
             · {activeModelShort}
           </span>
-        </div>
-        {/* Leave ~136px clear on the right for Windows native titleBarOverlay controls */}
-        <div className="pa-titlebar-nodrag flex items-center gap-1 pr-[136px]">
-          <button
-            type="button"
-            onClick={toggleTheme}
-            className="inline-flex h-6 items-center gap-1 rounded-md px-2 text-[11px] transition hover:bg-black/5 dark:hover:bg-white/[0.07]"
-            style={{ color: "var(--text-secondary)" }}
-            title={theme === "dark" ? "切换到浅色主题" : "切换到深色主题"}
-          >
-            {theme === "dark" ? <Sun className="h-3.5 w-3.5 text-amber-300" /> : <Moon className="h-3.5 w-3.5 text-indigo-500" />}
-            <span>{theme === "dark" ? "浅色" : "深色"}</span>
-          </button>
         </div>
       </div>
 

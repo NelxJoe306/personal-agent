@@ -18,10 +18,6 @@ contextBridge.exposeInMainWorld("paDesktop", {
 
   openEvalWorkbench: () => ipcRenderer.invoke("pa:open-eval-workbench"),
 
-  setTitleBarTheme: (theme) => {
-    ipcRenderer.send("pa:set-titlebar-theme", theme === "light" ? "light" : "dark");
-  },
-
   notify: (title, body, sessionId) => {
     ipcRenderer.send("pa:notify", {
       title: typeof title === "string" ? title : "",
