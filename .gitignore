@@ -15,5 +15,9 @@ apps/desktop/node_modules/
 apps/desktop/.next/
 apps/desktop/out/
 apps/desktop/dist/
+apps/desktop/release/
+apps/desktop/resources/backend/
+packaging/build/
+packaging/dist/
 apps/desktop/next-env.d.ts
 apps/desktop/tsconfig.tsbuildinfo

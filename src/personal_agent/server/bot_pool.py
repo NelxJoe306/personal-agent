@@ -246,6 +246,13 @@ class BotPool:
             if slot.busy:
                 slot.needs_tools_sync = True
             else:
+                slot.runtime.config.herdr = deepcopy(self._runtime.config.herdr)
+                slot.runtime.config.browser = deepcopy(self._runtime.config.browser)
+                slot.runtime.invalidate_browser_status_cache()
+                slot.runtime.invalidate_herdr_status_cache()
+                slot.runtime.skills_ext.set_extra_skill_paths(
+                    slot.runtime._configured_extra_skill_paths(slot.runtime.config)
+                )
                 slot.runtime.skills_ext.reload()
                 slot.runtime._rebuild_agent_tools()
                 slot.needs_tools_sync = False

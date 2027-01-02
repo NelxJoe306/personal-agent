@@ -1,0 +1,576 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <title>Piro-bot 语音胶囊</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: transparent;
+      font-family: "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
+      user-select: none;
+    }
+    .stage {
+      width: 100%;
+      height: 100%;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 8px;
+    }
+    .pill {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      width: 100%;
+      max-width: 384px;
+      height: 60px;
+      padding: 0 12px 0 14px;
+      border-radius: 999px;
+      background: rgba(15, 23, 42, 0.92);
+      border: 1px solid rgba(148, 163, 184, 0.28);
+      box-shadow: 0 14px 36px rgba(0, 0, 0, 0.45), 0 0 0 1px rgba(255, 255, 255, 0.04) inset;
+      backdrop-filter: blur(18px);
+      color: #f1f5f9;
+    }
+    .dot {
+      width: 10px;
+      height: 10px;
+      border-radius: 999px;
+      flex-shrink: 0;
+      background: #94a3b8;
+      transition: background 0.15s ease;
+    }
+    .dot.recording {
+      background: #f43f5e;
+      box-shadow: 0 0 12px rgba(244, 63, 94, 0.75);
+      animation: pulse 1.1s ease-in-out infinite;
+    }
+    .dot.busy {
+      background: #38bdf8;
+      box-shadow: 0 0 10px rgba(56, 189, 248, 0.6);
+      animation: pulse 0.9s ease-in-out infinite;
+    }
+    .dot.ok { background: #10b981; box-shadow: 0 0 10px rgba(16, 185, 129, 0.6); }
+    .dot.err { background: #f59e0b; }
+    @keyframes pulse {
+      0%, 100% { opacity: 1; transform: scale(1); }
+      50% { opacity: 0.45; transform: scale(0.88); }
+    }
+    .wave {
+      display: flex;
+      align-items: center;
+      gap: 2.5px;
+      height: 24px;
+      flex-shrink: 0;
+    }
+    .bar {
+      width: 3px;
+      height: 5px;
+      border-radius: 99px;
+      background: linear-gradient(180deg, #60a5fa, #818cf8);
+      transition: height 75ms ease-out;
+    }
+    .text {
+      flex: 1;
+      min-width: 0;
+      font-size: 12.5px;
+      line-height: 1.3;
+      color: #e2e8f0;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .timer {
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+      font-size: 11px;
+      color: #94a3b8;
+      flex-shrink: 0;
+    }
+    .actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+    button {
+      border: 0;
+      cursor: pointer;
+      font-size: 11.5px;
+      font-weight: 600;
+      border-radius: 999px;
+      transition: transform 0.1s ease, background 0.15s ease;
+    }
+    button:active { transform: scale(0.95); }
+    .btn-primary {
+      height: 30px;
+      padding: 0 12px;
+      background: #3b82f6;
+      color: #fff;
+    }
+    .btn-primary:hover { background: #2563eb; }
+    .btn-cancel {
+      width: 28px;
+      height: 28px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      background: rgba(148, 163, 184, 0.16);
+      color: #cbd5e1;
+      font-size: 15px;
+      line-height: 1;
+    }
+    .btn-cancel:hover { background: rgba(244, 63, 94, 0.28); color: #fecdd3; }
+    .hidden { display: none !important; }
+  </style>
+</head>
+<body>
+  <div class="stage">
+    <div class="pill" id="pill">
+      <span class="dot" id="dot"></span>
+      <div class="wave hidden" id="wave"></div>
+      <div class="text" id="statusText">准备就绪…</div>
+      <span class="timer hidden" id="timer">00:00</span>
+      <div class="actions">
+        <button class="btn-primary hidden" id="btnAction" type="button">完成</button>
+        <button class="btn-cancel" id="btnCancel" type="button" title="取消">×</button>
+      </div>
+    </div>
+  </div>
+  <script>
+    (function () {
+      const dot = document.getElementById("dot");
+      const wave = document.getElementById("wave");
+      const statusText = document.getElementById("statusText");
+      const timerEl = document.getElementById("timer");
+      const btnAction = document.getElementById("btnAction");
+      const btnCancel = document.getElementById("btnCancel");
+
+      const BAR_COUNT = 10;
+      const bars = [];
+      for (let i = 0; i < BAR_COUNT; i++) {
+        const b = document.createElement("span");
+        b.className = "bar";
+        wave.appendChild(b);
+        bars.push(b);
+      }
+
+      let audioCtx = null;
+      let mediaStream = null;
+      let sourceNode = null;
+      let processorNode = null;
+      let analyserNode = null;
+      let chunks = [];
+      let inputSampleRate = 48000;
+      let recording = false;
+      let starting = false;
+      let busy = false;
+      let captureSeq = 0;
+      let timerHandle = null;
+      let rafHandle = null;
+      let startTs = 0;
+      let hideTimeout = null;
+      let actionMode = "stop"; // "stop" | "settings"
+      let activeConn = null;
+
+      const MAX_SEC = 60;
+
+      function setUi({ dotClass, text, showWave, showTimer, primaryLabel, mode }) {
+        dot.className = "dot" + (dotClass ? " " + dotClass : "");
+        statusText.textContent = text;
+        wave.classList.toggle("hidden", !showWave);
+        timerEl.classList.toggle("hidden", !showTimer);
+        if (primaryLabel) {
+          btnAction.textContent = primaryLabel;
+          btnAction.classList.remove("hidden");
+        } else {
+          btnAction.classList.add("hidden");
+        }
+        actionMode = mode || "stop";
+      }
+
+      function clearHide() {
+        if (hideTimeout) {
+          clearTimeout(hideTimeout);
+          hideTimeout = null;
+        }
+      }
+
+      function scheduleClose(delayMs) {
+        clearHide();
+        hideTimeout = setTimeout(() => {
+          window.paDesktop?.closeVoiceCapsule?.();
+        }, delayMs);
+      }
+
+      function fmtSec(s) {
+        const clamped = Math.max(0, Math.floor(s));
+        const m = String(Math.floor(clamped / 60)).padStart(2, "0");
+        const sec = String(clamped % 60).padStart(2, "0");
+        return m + ":" + sec;
+      }
+
+      function releaseAudio() {
+        if (timerHandle) { clearInterval(timerHandle); timerHandle = null; }
+        if (rafHandle) { cancelAnimationFrame(rafHandle); rafHandle = null; }
+        if (processorNode) {
+          try { processorNode.disconnect(); } catch {}
+          processorNode.onaudioprocess = null;
+          processorNode = null;
+        }
+        if (sourceNode) {
+          try { sourceNode.disconnect(); } catch {}
+          sourceNode = null;
+        }
+        analyserNode = null;
+        if (mediaStream) {
+          try { mediaStream.getTracks().forEach((t) => t.stop()); } catch {}
+          mediaStream = null;
+        }
+        if (audioCtx) {
+          try { audioCtx.close(); } catch {}
+          audioCtx = null;
+        }
+      }
+
+      function downsampleToInt16(samples, srcRate, dstRate) {
+        if (srcRate <= dstRate) {
+          const out = new Int16Array(samples.length);
+          for (let i = 0; i < samples.length; i++) {
+            const s = Math.max(-1, Math.min(1, samples[i]));
+            out[i] = s < 0 ? Math.round(s * 0x8000) : Math.round(s * 0x7fff);
+          }
+          return out;
+        }
+        const ratio = srcRate / dstRate;
+        const outLen = Math.max(1, Math.round(samples.length / ratio));
+        const out = new Int16Array(outLen);
+        let offsetOut = 0;
+        let offsetIn = 0;
+        while (offsetOut < outLen) {
+          const nextIn = Math.min(samples.length, Math.round((offsetOut + 1) * ratio));
+          let sum = 0;
+          let count = 0;
+          for (let i = offsetIn; i < nextIn; i++) {
+            sum += samples[i];
+            count++;
+          }
+          const avg = count > 0 ? sum / count : 0;
+          const clamped = Math.max(-1, Math.min(1, avg));
+          out[offsetOut] = clamped < 0 ? Math.round(clamped * 0x8000) : Math.round(clamped * 0x7fff);
+          offsetOut++;
+          offsetIn = nextIn;
+        }
+        return out;
+      }
+
+      function encodeWav(pcm16, sampleRate) {
+        const buffer = new ArrayBuffer(44 + pcm16.length * 2);
+        const view = new DataView(buffer);
+        const writeStr = (off, str) => {
+          for (let i = 0; i < str.length; i++) view.setUint8(off + i, str.charCodeAt(i));
+        };
+        writeStr(0, "RIFF");
+        view.setUint32(4, 36 + pcm16.length * 2, true);
+        writeStr(8, "WAVE");
+        writeStr(12, "fmt ");
+        view.setUint32(16, 16, true);
+        view.setUint16(20, 1, true);
+        view.setUint16(22, 1, true);
+        view.setUint32(24, sampleRate, true);
+        view.setUint32(28, sampleRate * 2, true);
+        view.setUint16(32, 2, true);
+        view.setUint16(34, 16, true);
+        writeStr(36, "data");
+        view.setUint32(40, pcm16.length * 2, true);
+        let offset = 44;
+        for (let i = 0; i < pcm16.length; i++, offset += 2) {
+          view.setInt16(offset, pcm16[i], true);
+        }
+        return new Uint8Array(buffer);
+      }
+
+      function bytesToBase64(bytes) {
+        let bin = "";
+        const chunk = 0x8000;
+        for (let i = 0; i < bytes.length; i += chunk) {
+          bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+        }
+        return btoa(bin);
+      }
+
+      function animateMeter() {
+        if (!recording || !analyserNode) return;
+        const data = new Uint8Array(analyserNode.frequencyBinCount);
+        analyserNode.getByteFrequencyData(data);
+        const step = Math.max(1, Math.floor(data.length / BAR_COUNT));
+        for (let i = 0; i < BAR_COUNT; i++) {
+          let sum = 0;
+          for (let j = 0; j < step; j++) sum += data[i * step + j] || 0;
+          const level = sum / step / 255;
+          bars[i].style.height = Math.round(5 + level * 18) + "px";
+        }
+        rafHandle = requestAnimationFrame(animateMeter);
+      }
+
+      async function getConn() {
+        if (!window.paDesktop?.getConnection) return null;
+        const conn = await window.paDesktop.getConnection();
+        if (!conn || !conn.url || !conn.token) return null;
+        return conn;
+      }
+
+      async function startCapture() {
+        clearHide();
+        if (busy || recording || starting) return;
+        const mySeq = ++captureSeq;
+        starting = true;
+        window.paDesktop?.setCapsuleRecordingState?.(false, "busy");
+        setUi({ dotClass: "busy", text: "正在检查语音配置…", showWave: false, showTimer: false });
+        try {
+          const conn = await getConn();
+          if (mySeq !== captureSeq) return;
+          activeConn = conn;
+          if (!activeConn) {
+            window.paDesktop?.setCapsuleRecordingState?.(false, "idle");
+            setUi({ dotClass: "err", text: "本地引擎尚未就绪", showWave: false, showTimer: false });
+            scheduleClose(1800);
+            return;
+          }
+          const cfgResp = await fetch(activeConn.url.replace(/\/+$/, "") + "/api/voice/config", {
+            headers: { Authorization: "Bearer " + activeConn.token },
+          });
+          if (mySeq !== captureSeq) return;
+          if (cfgResp.ok) {
+            const cfgData = await cfgResp.json();
+            if (mySeq !== captureSeq) return;
+            if (!cfgData.ready) {
+              window.paDesktop?.setCapsuleRecordingState?.(false, "prompt");
+              setUi({
+                dotClass: "err",
+                text: "请先开启语音输入",
+                showWave: false,
+                showTimer: false,
+                primaryLabel: "去设置",
+                mode: "settings",
+              });
+              return;
+            }
+          }
+          const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+          if (mySeq !== captureSeq) {
+            try { stream.getTracks().forEach((t) => t.stop()); } catch {}
+            releaseAudio();
+            return;
+          }
+          mediaStream = stream;
+          const Ctx = window.AudioContext || window.webkitAudioContext;
+          audioCtx = new Ctx();
+          if (audioCtx.state === "suspended") {
+            await audioCtx.resume();
+            if (mySeq !== captureSeq) {
+              releaseAudio();
+              return;
+            }
+          }
+          inputSampleRate = audioCtx.sampleRate || 48000;
+          sourceNode = audioCtx.createMediaStreamSource(mediaStream);
+          analyserNode = audioCtx.createAnalyser();
+          analyserNode.fftSize = 64;
+          processorNode = audioCtx.createScriptProcessor(4096, 1, 1);
+          chunks = [];
+          processorNode.onaudioprocess = (ev) => {
+            if (!recording) return;
+            const channel = ev.inputBuffer.getChannelData(0);
+            chunks.push(new Float32Array(channel));
+          };
+          sourceNode.connect(analyserNode);
+          sourceNode.connect(processorNode);
+          processorNode.connect(audioCtx.destination);
+          recording = true;
+          startTs = Date.now();
+          window.paDesktop?.setCapsuleRecordingState?.(true, "recording");
+          setUi({
+            dotClass: "recording",
+            text: "正在倾听…",
+            showWave: true,
+            showTimer: true,
+            primaryLabel: "完成",
+            mode: "stop",
+          });
+          timerEl.textContent = "00:00";
+          timerHandle = setInterval(() => {
+            const elapsed = (Date.now() - startTs) / 1000;
+            timerEl.textContent = fmtSec(elapsed);
+            if (elapsed >= MAX_SEC) {
+              void stopAndTranscribe();
+            }
+          }, 250);
+          rafHandle = requestAnimationFrame(animateMeter);
+        } catch (err) {
+          releaseAudio();
+          recording = false;
+          if (mySeq !== captureSeq) return;
+          window.paDesktop?.setCapsuleRecordingState?.(false, "idle");
+          setUi({
+            dotClass: "err",
+            text: err?.message ? "麦克风不可用：" + String(err.message).slice(0, 18) : "无法访问麦克风",
+            showWave: false,
+            showTimer: false,
+          });
+          scheduleClose(2400);
+        } finally {
+          if (mySeq === captureSeq) {
+            starting = false;
+          }
+        }
+      }
+
+      async function stopAndTranscribe() {
+        if (!recording || busy) return;
+        recording = false;
+        busy = true;
+        window.paDesktop?.setCapsuleRecordingState?.(false, "busy");
+        const captured = chunks.slice();
+        chunks = [];
+        const srcRate = inputSampleRate;
+        releaseAudio();
+
+        if (!captured.length) {
+          busy = false;
+          window.paDesktop?.setCapsuleRecordingState?.(false, "idle");
+          window.paDesktop?.closeVoiceCapsule?.();
+          return;
+        }
+        setUi({ dotClass: "busy", text: "正在转写润色…", showWave: false, showTimer: false });
+
+        const controller = new AbortController();
+        const abortTimer = setTimeout(() => controller.abort(), 50000);
+        try {
+          let total = 0;
+          for (const c of captured) total += c.length;
+          const merged = new Float32Array(total);
+          let offset = 0;
+          for (const c of captured) {
+            merged.set(c, offset);
+            offset += c.length;
+          }
+          const outSampleRate = srcRate <= 16000 ? srcRate : 16000;
+          const pcm = downsampleToInt16(merged, srcRate, outSampleRate);
+          const wav = encodeWav(pcm, outSampleRate);
+          const b64 = bytesToBase64(wav);
+          const conn = activeConn || (await getConn());
+          if (!conn) throw new Error("未连接到本地服务");
+          const base = conn.url.replace(/\/+$/, "");
+          const resp = await fetch(base + "/api/voice/transcribe", {
+            method: "POST",
+            headers: {
+              Authorization: "Bearer " + conn.token,
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify({ audio_base64: b64, filename: "capsule.wav" }),
+            signal: controller.signal,
+          });
+          const data = await resp.json().catch(() => ({}));
+          if (!resp.ok) {
+            const errMsg =
+              (data && typeof data.error === "object" ? data.error.message : data?.error) ||
+              "转写失败";
+            throw new Error(String(errMsg));
+          }
+          const text = String(data?.text || "").trim();
+          if (!text) {
+            setUi({ dotClass: "err", text: "未识别到有效语音", showWave: false, showTimer: false });
+            scheduleClose(1400);
+            return;
+          }
+          const hook = data?.capsule_action || "chief_send";
+          if (hook === "fill_main") {
+            await window.paDesktop?.deliverVoiceCapsule?.({ mode: "fill_main", text });
+            window.paDesktop?.closeVoiceCapsule?.();
+            return;
+          }
+          if (hook === "copy") {
+            await window.paDesktop?.deliverVoiceCapsule?.({ mode: "copy", text });
+            setUi({ dotClass: "ok", text: "已复制到剪贴板", showWave: false, showTimer: false });
+            scheduleClose(1300);
+            return;
+          }
+          // Default Post-Transcribe Hook: send straight to Chief Bot without stealing focus
+          const sendResp = await fetch(base + "/api/chat/send", {
+            method: "POST",
+            headers: {
+              Authorization: "Bearer " + conn.token,
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify({ bot_id: "bot_chief", message: text }),
+          });
+          if (!sendResp.ok) {
+            await window.paDesktop?.deliverVoiceCapsule?.({ mode: "fill_main", text });
+            window.paDesktop?.closeVoiceCapsule?.();
+            return;
+          }
+          await window.paDesktop?.deliverVoiceCapsule?.({ mode: "chief_sent", text });
+          setUi({ dotClass: "ok", text: "已派给总管家：" + text.slice(0, 14), showWave: false, showTimer: false });
+          scheduleClose(1500);
+        } catch (err) {
+          const msg =
+            err && err.name === "AbortError"
+              ? "语音转写超时，请重试"
+              : err?.message
+                ? String(err.message).slice(0, 26)
+                : "语音处理失败";
+          setUi({
+            dotClass: "err",
+            text: msg,
+            showWave: false,
+            showTimer: false,
+          });
+          scheduleClose(2600);
+        } finally {
+          clearTimeout(abortTimer);
+          busy = false;
+          window.paDesktop?.setCapsuleRecordingState?.(false, "idle");
+        }
+      }
+
+      function cancelCapture() {
+        clearHide();
+        captureSeq++;
+        starting = false;
+        recording = false;
+        busy = false;
+        chunks = [];
+        releaseAudio();
+        window.paDesktop?.setCapsuleRecordingState?.(false, "idle");
+        window.paDesktop?.closeVoiceCapsule?.();
+      }
+
+      btnAction.addEventListener("click", () => {
+        if (actionMode === "settings") {
+          void window.paDesktop?.deliverVoiceCapsule?.({ mode: "open_settings" });
+          window.paDesktop?.closeVoiceCapsule?.();
+          return;
+        }
+        void stopAndTranscribe();
+      });
+      btnCancel.addEventListener("click", cancelCapture);
+
+      if (window.paDesktop?.onCapsuleCommand) {
+        window.paDesktop.onCapsuleCommand((cmd) => {
+          if (cmd.action === "start") {
+            void startCapture();
+          } else if (cmd.action === "stop") {
+            void stopAndTranscribe();
+          } else if (cmd.action === "cancel") {
+            cancelCapture();
+          }
+        });
+      }
+    })();
+  </script>
+</body>
+</html>

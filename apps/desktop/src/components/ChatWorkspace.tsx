@@ -5,13 +5,15 @@ import {
   ArrowDown,
   Bot,
   Copy,
+  Loader2,
   Pencil,
   Quote,
   RotateCcw,
+  Search,
   Settings2,
+  Sparkles,
   Upload,
   X,
-  Zap,
 } from "lucide-react";
 import {
   abortChat,
@@ -21,6 +23,7 @@ import {
   deleteBot,
   fetchHome,
   fetchStatus,
+  fetchVoiceConfig,
   fetchWeather,
   listBackgroundTasks,
   listBots,
@@ -31,6 +34,7 @@ import {
   resolveApproval,
   resumeBackgroundTask,
   revokeFile,
+  saveVoiceConfig,
   selectModel,
   sendChatMessage,
   setNetworkSettings,
@@ -49,8 +53,19 @@ import {
   friendlyToolStatus,
   storedMessagesToTurns,
 } from "@/lib/chatHistory";
+import { findMatchingTurnIds } from "@/lib/chatSearch";
 import { fileToBase64 } from "@/lib/files";
 import { requestDeviceLocation } from "@/lib/location";
+import {
+  applyPreferencesToDocument,
+  DEFAULT_PREFERENCES,
+  loadPreferences,
+  nextThemePreference,
+  savePreferences,
+  type DesktopPreferences,
+  type ThemePreference,
+} from "@/lib/preferences";
+import type { SlashCommandItem } from "@/lib/slashCommands";
 import { extractArtifactIds, isLoopbackHttpUrl } from "@/lib/sse";
 import { applyWorkerEvent, formatWorkerLiveStatus } from "@/lib/workerEvents";
 import type {
@@ -67,16 +82,24 @@ import type {
   TurnTelemetry,
   UserAttachmentRef,
   UserProfile,
+  VoiceConfigResponse,
   WorkerActivityItem,
+  WorkspaceInfoResult,
 } from "@/lib/types";
 import { BotAvatar } from "./BotAvatar";
 import { BotEditorModal } from "./BotEditorModal";
 import { type ActiveSidebarView, BotSidebar } from "./BotSidebar";
 import { ChatComposer } from "./ChatComposer";
+import { ChatHeaderQuickSwitchers } from "./ChatHeaderQuickSwitchers";
+import { ChatSearchBar } from "./ChatSearchBar";
+import { CommandPalette } from "./CommandPalette";
+import { ConfirmDialog } from "./ConfirmDialog";
 import { HomeDashboard } from "./HomeDashboard";
 import { MessageTurn } from "./MessageTurn";
-import { SettingsModal } from "./SettingsModal";
+import { OnboardingWizard } from "./OnboardingWizard";
+import { SettingsModal, type SettingsTabId } from "./SettingsModal";
 import { TasksPanel } from "./TasksPanel";
+import { ToastStack, type ToastMessage, type ToastTone } from "./ToastStack";
 
 const STORAGE_KEY = "pa_desktop_connection_v1";
 const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
@@ -110,12 +133,41 @@ export function ChatWorkspace() {
     Record<string, WorkerActivityItem[]>
   >({});
 
-  // Sidebar & Modals
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  // Preferences, Window Chrome, Palette, Search, Confirm & Toasts
+  const [preferences, setPreferences] = useState<DesktopPreferences>(DEFAULT_PREFERENCES);
+  const [prefsLoaded, setPrefsLoaded] = useState(false);
+  const [hasCustomTitleBar, setHasCustomTitleBar] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [settingsTab, setSettingsTab] = useState<"models" | "mcp" | "feeds" | "profile">("models");
+  const [settingsTab, setSettingsTab] = useState<SettingsTabId>("models");
   const [botEditorOpen, setBotEditorOpen] = useState(false);
   const [editingBot, setEditingBot] = useState<BotProfile | null>(null);
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [searchMatchIdx, setSearchMatchIdx] = useState(0);
+  const [toasts, setToasts] = useState<ToastMessage[]>([]);
+  const [confirmState, setConfirmState] = useState<{
+    title: string;
+    description: string;
+    confirmLabel: string;
+    tone?: "default" | "danger";
+    onConfirm: () => void;
+  } | null>(null);
+  const [onboardingOpen, setOnboardingOpen] = useState(false);
+  const [onboardingDismissed, setOnboardingDismissed] = useState(false);
+  const [workspaceInfo, setWorkspaceInfo] = useState<WorkspaceInfoResult>({
+    currentWorkspace: "",
+    suggestedDefaultWorkspace: "",
+  });
+  const [switchingWorkspace, setSwitchingWorkspace] = useState(false);
+  const [voiceStatus, setVoiceStatus] = useState<VoiceConfigResponse | null>(null);
+
+  const sidebarCollapsed = preferences.sidebarCollapsed;
+  const canSwitchWorkspace = Boolean(
+    typeof window !== "undefined" &&
+      window.paDesktop?.pickWorkspace &&
+      window.paDesktop?.switchWorkspace
+  );
 
   // Per-Bot Chat state (supports concurrent Bots, instant switching without abort, and mid-turn steering)
   const [turnsByBot, setTurnsByBot] = useState<Record<string, ChatTurn[]>>({});
@@ -189,6 +241,154 @@ export function ChatWorkspace() {
   }, [activeBotId, turnsByBot, detachedWorkersByBot]);
   // Drafts are kept purely client-side until send, so attachedFiles strictly reflects already-sent session files
   const sessionFiles = attachedFiles;
+
+  const pushToast = useCallback((tone: ToastTone, text: string) => {
+    const id = `toast-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    setToasts((prev) => [...prev.slice(-3), { id, tone, text }]);
+    setTimeout(() => {
+      setToasts((prev) => prev.filter((t) => t.id !== id));
+    }, 3200);
+  }, []);
+
+  const dismissToast = useCallback((id: string) => {
+    setToasts((prev) => prev.filter((t) => t.id !== id));
+  }, []);
+
+  // Load persisted desktop preferences & detect Electron custom titlebar
+  useEffect(() => {
+    const loaded = loadPreferences();
+    setPreferences(loaded);
+    setPrefsLoaded(true);
+    setHasCustomTitleBar(Boolean(window.paDesktop?.hasCustomTitleBar));
+    window.paDesktop
+      ?.getWorkspaceInfo?.()
+      .then((info) => {
+        if (info?.currentWorkspace || info?.suggestedDefaultWorkspace) {
+          setWorkspaceInfo(info);
+        }
+      })
+      .catch(() => {});
+
+    const unsubInsert = window.paDesktop?.onVoiceInsertText?.((text) => {
+      const clean = (text || "").trim();
+      if (!clean) return;
+      setInput((prev) => (prev.trim() ? `${prev} ${clean}` : clean));
+      setActiveView("chat");
+      setTimeout(() => textareaRef.current?.focus(), 60);
+    });
+    const unsubOpenTab = window.paDesktop?.onOpenSettingsTab?.((tabId) => {
+      if (["models", "voice", "appearance", "mcp", "feeds", "profile"].includes(tabId)) {
+        setSettingsTab(tabId as SettingsTabId);
+        setSettingsOpen(true);
+      }
+    });
+    return () => {
+      unsubInsert?.();
+      unsubOpenTab?.();
+    };
+  }, []);
+
+  // Auto-open the 3-step onboarding wizard when no model is configured yet
+  useEffect(() => {
+    if (conn && status && !status.is_ready && !onboardingDismissed) {
+      setOnboardingOpen(true);
+    }
+  }, [conn, status, onboardingDismissed]);
+
+  const refreshVoiceStatus = useCallback(async (activeConn: ConnectionInfo) => {
+    try {
+      const res = await fetchVoiceConfig(activeConn);
+      setVoiceStatus(res);
+    } catch {
+      // ignore transient voice config fetch errors
+    }
+  }, []);
+
+  // Fetch voice input readiness so mic buttons know whether to open quick-config
+  useEffect(() => {
+    if (!conn) return;
+    void refreshVoiceStatus(conn);
+  }, [conn, refreshVoiceStatus]);
+
+  const handleQuickEnableVoice = useCallback(async () => {
+    if (!conn || !voiceStatus?.suggestion) return;
+    const sug = voiceStatus.suggestion;
+    try {
+      const next = await saveVoiceConfig(conn, {
+        enabled: true,
+        preset: sug.preset,
+        base_url: sug.base_url,
+        model: sug.model,
+        reuse_profile_key: true,
+        polish_enabled: true,
+        post_action: "fill",
+        capsule_action: "chief_send",
+      });
+      setVoiceStatus(next);
+      pushToast("success", `已复用「${sug.profile_name}」Key 并开启语音输入`);
+    } catch (err) {
+      pushToast("error", err instanceof Error ? err.message : "一键启用语音失败");
+    }
+  }, [conn, pushToast, voiceStatus]);
+
+  // Sync theme / font-scale changes to DOM + Electron titlebarOverlay + localStorage
+  useEffect(() => {
+    if (!prefsLoaded) return;
+    savePreferences(preferences);
+    const mq = window.matchMedia?.("(prefers-color-scheme: dark)");
+    const sync = () => {
+      applyPreferencesToDocument(preferences, mq ? mq.matches : true);
+    };
+    sync();
+    if (preferences.theme === "system" && mq) {
+      mq.addEventListener("change", sync);
+      return () => mq.removeEventListener("change", sync);
+    }
+  }, [preferences, prefsLoaded]);
+
+  const updatePreferences = useCallback((patch: Partial<DesktopPreferences>) => {
+    setPreferences((prev) => ({ ...prev, ...patch }));
+  }, []);
+
+  const handleCycleTheme = useCallback(() => {
+    setPreferences((prev) => {
+      const next = nextThemePreference(prev.theme);
+      const label = next === "dark" ? "深色模式" : next === "light" ? "浅色模式" : "跟随系统";
+      pushToast("info", `外观已切换为${label}`);
+      return { ...prev, theme: next };
+    });
+  }, [pushToast]);
+
+  const handleSetTheme = useCallback(
+    (theme: ThemePreference) => {
+      setPreferences((prev) => ({ ...prev, theme }));
+      const label = theme === "dark" ? "深色模式" : theme === "light" ? "浅色模式" : "跟随系统";
+      pushToast("info", `外观已切换为${label}`);
+    },
+    [pushToast]
+  );
+
+  const searchMatches = useMemo(
+    () => (searchOpen ? findMatchingTurnIds(turns, searchQuery) : []),
+    [searchOpen, turns, searchQuery]
+  );
+  const activeSearchTurnId =
+    searchMatches.length > 0
+      ? searchMatches[Math.min(searchMatchIdx, searchMatches.length - 1)]
+      : null;
+
+  useEffect(() => {
+    setSearchMatchIdx(0);
+  }, [searchQuery, activeBotId]);
+
+  useEffect(() => {
+    if (!activeSearchTurnId || !scrollRef.current) return;
+    const escaped = activeSearchTurnId.replace(/"/g, '\\"');
+    const el = scrollRef.current.querySelector(`[data-turn-id="${escaped}"]`);
+    if (el instanceof HTMLElement) {
+      el.scrollIntoView({ behavior: "smooth", block: "center" });
+    }
+  }, [activeSearchTurnId]);
 
   // Revoke any draft object URLs on unmount
   const pendingUrlsRef = useRef<Set<string>>(new Set());
@@ -275,7 +475,16 @@ export function ChatWorkspace() {
         if (qUrl && qToken) {
           const normalized = qUrl.trim().replace(/\/+$/, "");
           if (isLoopbackHttpUrl(normalized)) {
-            setConn({ url: normalized, token: qToken.trim() });
+            const nextConn = { url: normalized, token: qToken.trim() };
+            // Persist query-derived connections too; otherwise a plain F5 loses the
+            // connection (the ?url=/?token= params are stripped below) and the UI
+            // falls back to the connect screen even though history is still on disk.
+            try {
+              window.localStorage.setItem(STORAGE_KEY, JSON.stringify(nextConn));
+            } catch {
+              // ignore private-mode / quota failures
+            }
+            setConn(nextConn);
             return;
           }
           setConnError("仅允许连接本机回环地址（http://127.0.0.1 / localhost / [::1]）。");
@@ -426,6 +635,14 @@ export function ChatWorkspace() {
     },
     [conn, scrollToBottom]
   );
+
+  // Auto-select the pinned/default Bot once the list is known, so a refresh lands
+  // straight back on the previous conversation instead of an empty pane.
+  useEffect(() => {
+    if (!conn || activeBotId || bots.length === 0) return;
+    const preferred = bots.find((b) => b.pinned) || bots[0];
+    if (preferred) void handleSelectBot(preferred.id);
+  }, [conn, activeBotId, bots, handleSelectBot]);
 
   // Initial load & global SSE events (notifications + per-Bot live streaming)
   useEffect(() => {
@@ -762,9 +979,21 @@ export function ChatWorkspace() {
     el.style.height = `${Math.min(el.scrollHeight, 160)}px`;
   }, [input]);
 
-  // Keyboard shortcuts
+  // Global keyboard shortcuts (Ctrl+K command palette, Ctrl+F in-chat search, Esc dismiss)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      const mod = e.ctrlKey || e.metaKey;
+      const key = e.key.toLowerCase();
+      if (mod && key === "k") {
+        e.preventDefault();
+        setPaletteOpen((v) => !v);
+        return;
+      }
+      if (mod && key === "f" && activeViewRef.current === "chat" && activeBotIdRef.current) {
+        e.preventDefault();
+        setSearchOpen(true);
+        return;
+      }
       if (e.key === "Escape") {
         setSelectionPopup(null);
         setAttachOpen(false);
@@ -821,6 +1050,14 @@ export function ChatWorkspace() {
     textareaRef.current?.focus();
   }, []);
 
+  const handleQuoteText = useCallback((text: string) => {
+    const trimmed = text.trim();
+    if (!trimmed) return;
+    setQuotedDraft(trimmed.slice(0, 600));
+    setSelectionPopup(null);
+    textareaRef.current?.focus();
+  }, []);
+
   const handleManualConnect = async (e: React.FormEvent) => {
     e.preventDefault();
     const candidate: ConnectionInfo = {
@@ -845,10 +1082,11 @@ export function ChatWorkspace() {
     }
   };
 
-  const handleSend = async (overrideText?: string) => {
-    if (!conn || !activeBot || uploadingRef.current) return;
+  const handleSend = async (overrideText?: string, explicitBot?: BotProfile) => {
+    const targetBot = explicitBot || activeBot;
+    if (!conn || !targetBot || uploadingRef.current) return;
     const rawText = (overrideText ?? input).trim();
-    const targetBotId = activeBot.id;
+    const targetBotId = targetBot.id;
     const draftAttachments =
       overrideText === undefined ? pendingAttachmentsByBot[targetBotId] || [] : [];
     if (!rawText && draftAttachments.length === 0) return;
@@ -1244,35 +1482,42 @@ export function ChatWorkspace() {
     }
   };
 
-  const handleRevokeSessionFile = async (bindingId: string, filename: string) => {
+  const handleRevokeSessionFile = (bindingId: string, filename: string) => {
     if (!conn) return;
-    if (
-      typeof window !== "undefined" &&
-      !window.confirm(
-        `确定要隐私撤回「${filename}」吗？\n\n撤回会同时从上下文及引用该文件的历史回复中脱敏抹除（显示为 [REDACTED]）。`
-      )
-    ) {
-      return;
-    }
-    const targetBotId = activeBotId || undefined;
-    try {
-      setActionError("");
-      await revokeFile(conn, bindingId, targetBotId);
-      const res = await listFiles(conn, targetBotId);
-      setAttachedFiles(res.files);
-      if (targetBotId && !busyByBotRef.current[targetBotId]) {
-        const act = await activateBot(conn, targetBotId);
-        setTurnsByBot((prev) => ({
-          ...prev,
-          [targetBotId]: storedMessagesToTurns(
-            act.messages,
-            act.context_window || 1_000_000
-          ),
-        }));
-      }
-    } catch (err) {
-      setActionError(err instanceof Error ? err.message : "撤销文件绑定失败");
-    }
+    setConfirmState({
+      title: `隐私撤回「${filename}」`,
+      description:
+        "撤回会同时从上下文及引用该文件的历史回复中脱敏抹除（显示为 [REDACTED]）。此操作不可撤销。",
+      confirmLabel: "确认撤回",
+      tone: "danger",
+      onConfirm: () => {
+        setConfirmState(null);
+        void (async () => {
+          const targetBotId = activeBotId || undefined;
+          try {
+            setActionError("");
+            await revokeFile(conn, bindingId, targetBotId);
+            const res = await listFiles(conn, targetBotId);
+            setAttachedFiles(res.files);
+            if (targetBotId && !busyByBotRef.current[targetBotId]) {
+              const act = await activateBot(conn, targetBotId);
+              setTurnsByBot((prev) => ({
+                ...prev,
+                [targetBotId]: storedMessagesToTurns(
+                  act.messages,
+                  act.context_window || 1_000_000
+                ),
+              }));
+            }
+            pushToast("success", `已隐私撤回「${filename}」`);
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : "撤销文件绑定失败";
+            setActionError(msg);
+            pushToast("error", msg);
+          }
+        })();
+      },
+    });
   };
 
   const handleModeChange = async (mode: "default" | "strict" | "plan" | "turbo") => {
@@ -1280,6 +1525,71 @@ export function ChatWorkspace() {
     await setPermissionMode(conn, mode);
     const st = await fetchStatus(conn, activeBotId || undefined);
     setStatus(st);
+    const labels: Record<string, string> = {
+      default: "平衡模式",
+      turbo: "省心自动",
+      strict: "谨慎确认",
+      plan: "只看不改",
+    };
+    pushToast("success", `已切换为「${labels[mode] || mode}」`);
+  };
+
+  const handleSwitchWorkspace = async (dirPath: string, createIfMissing = false) => {
+    if (!window.paDesktop?.switchWorkspace) return;
+    if (Object.values(busyByBotRef.current).some(Boolean)) {
+      pushToast("warning", "当前有对话正在回复中，请稍候再切换工作文件夹");
+      return;
+    }
+    setSwitchingWorkspace(true);
+    try {
+      const res = await window.paDesktop.switchWorkspace(dirPath, createIfMissing);
+      if (!res.ok || !res.connection?.url || !res.connection?.token) {
+        pushToast("error", res.error || "切换工作文件夹失败");
+        return;
+      }
+      const nextConn: ConnectionInfo = {
+        url: res.connection.url,
+        token: res.connection.token,
+        workspace: res.connection.workspace || dirPath,
+      };
+      try {
+        window.localStorage.setItem(STORAGE_KEY, JSON.stringify(nextConn));
+      } catch {
+        // ignore storage errors
+      }
+      setTurnsByBot({});
+      setDetachedWorkersByBot({});
+      setActiveBotId(null);
+      setConn(nextConn);
+      setWorkspaceInfo((prev) => ({
+        ...prev,
+        currentWorkspace: nextConn.workspace || dirPath,
+      }));
+      const folderName = (nextConn.workspace || dirPath)
+        .replace(/[\\/]+$/, "")
+        .split(/[\\/]/)
+        .pop();
+      pushToast("success", `已切换工作文件夹：${folderName || dirPath}`);
+    } catch (err) {
+      pushToast("error", err instanceof Error ? err.message : "切换工作文件夹失败");
+    } finally {
+      setSwitchingWorkspace(false);
+    }
+  };
+
+  const handlePickAndSwitchWorkspace = async () => {
+    if (!window.paDesktop?.pickWorkspace || !window.paDesktop?.switchWorkspace) return;
+    if (Object.values(busyByBotRef.current).some(Boolean)) {
+      pushToast("warning", "当前有对话正在回复中，请稍候再切换工作文件夹");
+      return;
+    }
+    try {
+      const picked = await window.paDesktop.pickWorkspace();
+      if (picked.canceled || !picked.path) return;
+      await handleSwitchWorkspace(picked.path, false);
+    } catch (err) {
+      pushToast("error", err instanceof Error ? err.message : "打开文件夹选择器失败");
+    }
   };
 
   const handleAllowFakeIpChange = async (enabled: boolean) => {
@@ -1323,6 +1633,11 @@ export function ChatWorkspace() {
     ]);
     setStatus(st);
     setModels(mdls);
+    const label = model || mdls.active_model || profile;
+    pushToast(
+      "success",
+      thinking && !model ? `思考强度已切换为 ${thinking}` : `已切换模型：${label}`
+    );
   };
 
   const handleRefreshModels = async () => {
@@ -1333,6 +1648,7 @@ export function ChatWorkspace() {
     ]);
     setStatus(st);
     setModels(mdls);
+    void refreshVoiceStatus(conn);
   };
 
   const handleSaveBot = async (
@@ -1435,9 +1751,14 @@ export function ChatWorkspace() {
 
   const handleSyncMail = async () => {
     if (!conn) return;
-    await syncMailNow(conn);
-    const h = await fetchHome(conn);
-    setHomeData(h);
+    try {
+      await syncMailNow(conn);
+      const h = await fetchHome(conn);
+      setHomeData(h);
+      pushToast("success", "邮箱已同步");
+    } catch (err) {
+      pushToast("error", err instanceof Error ? err.message : "邮箱同步失败");
+    }
   };
 
   const handleMarkAllRead = async () => {
@@ -1445,6 +1766,7 @@ export function ChatWorkspace() {
     await markInboxRead(conn);
     const h = await fetchHome(conn);
     setHomeData(h);
+    pushToast("success", "已全部标记为已读");
   };
 
   const handleOpenPushBot = () => {
@@ -1460,49 +1782,127 @@ export function ChatWorkspace() {
     requestAnimationFrame(() => textareaRef.current?.focus());
   };
 
+  const handleQuickSendToChief = async (prompt: string) => {
+    const chief = bots.find((b) => b.pinned) || bots[0];
+    if (!chief) return;
+    await handleSelectBot(chief.id);
+    await handleSend(prompt, chief);
+  };
+
+  const requestNewChatConfirm = (targetBot?: BotProfile | null) => {
+    const bot = targetBot || activeBot || bots.find((b) => b.pinned) || bots[0];
+    if (!bot) return;
+    if (busyByBotRef.current[bot.id]) {
+      pushToast("warning", "当前回复进行中，请等待完成或先停止后再开启新对话");
+      return;
+    }
+    setConfirmState({
+      title: `开启「${bot.name}」的新对话？`,
+      description:
+        "重置后会开启干净的新会话上下文；旧聊天记录仍会保留在长期记忆与历史账本中。",
+      confirmLabel: "开启新对话",
+      onConfirm: () => {
+        setConfirmState(null);
+        void handleResetBot(bot.id)
+          .then(() => pushToast("success", `已为「${bot.name}」开启新对话`))
+          .catch((err) =>
+            pushToast("error", err instanceof Error ? err.message : "重置会话失败")
+          );
+      },
+    });
+  };
+
+  const handleExecuteSlashCommand = (cmd: SlashCommandItem) => {
+    const action = cmd.action;
+    switch (action.type) {
+      case "new_chat":
+        requestNewChatConfirm(activeBot);
+        break;
+      case "nav":
+        if (action.view === "home") {
+          setActiveView("home");
+          if (conn) {
+            fetchHome(conn).then(setHomeData).catch(() => {});
+          }
+        } else {
+          setActiveView("tasks");
+          if (conn) void refreshTasks(conn);
+        }
+        break;
+      case "open_settings":
+        setSettingsTab(action.tab);
+        setSettingsOpen(true);
+        break;
+      case "set_mode":
+        if (Object.values(busyByBotRef.current).some(Boolean)) {
+          pushToast("warning", "当前有回复进行中，暂无法切换权限模式");
+          return;
+        }
+        void handleModeChange(action.mode).catch((err) =>
+          pushToast("error", err instanceof Error ? err.message : "切换权限模式失败")
+        );
+        break;
+      case "set_theme":
+        handleSetTheme(action.theme);
+        break;
+      case "open_search":
+        if (activeView === "chat" && activeBot) {
+          setSearchOpen(true);
+        } else {
+          pushToast("info", "请先进入对话页面再搜索聊天记录");
+        }
+        break;
+    }
+  };
+
   if (!conn) {
     return (
-      <div className="flex h-screen w-screen items-center justify-center bg-[#0e1621] p-6">
+      <div className="pa-chat-canvas relative flex h-screen w-screen items-center justify-center p-6">
+        <div className="pa-drag-region fixed inset-x-0 top-0 h-10" aria-hidden="true" />
         <form
           onSubmit={handleManualConnect}
-          className="w-full max-w-md rounded-2xl border border-[#22303c] bg-[#17212b] p-6 shadow-xl"
+          className="pa-modal-enter w-full max-w-md rounded-2xl border border-[var(--border-default)] bg-[var(--bg-surface)] p-6 shadow-[var(--shadow-popover)]"
         >
           <div className="mb-4 flex items-center gap-3">
-            <div className="flex h-10 w-10 items-center justify-center rounded-full bg-[#2b5278] text-white">
+            <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-[var(--accent-primary)] text-white shadow-sm">
               <Bot className="h-5 w-5" />
             </div>
             <div>
-              <h1 className="text-base font-semibold text-white">Piro-bot Desktop</h1>
-              <p className="text-xs text-[#8ea1b5]">连接到本机 `personal-agent --serve` 无头内核</p>
+              <h1 className="text-base font-semibold text-[var(--text-primary)]">
+                Piro-bot Desktop
+              </h1>
+              <p className="text-xs text-[var(--text-secondary)]">
+                连接到本机 `personal-agent --serve` 无头内核
+              </p>
             </div>
           </div>
 
-          <label className="block text-xs text-[#8ea1b5]">本机服务地址</label>
+          <label className="block text-xs text-[var(--text-secondary)]">本机服务地址</label>
           <input
             value={connUrlInput}
             onChange={(e) => setConnUrlInput(e.target.value)}
-            className="mt-1 mb-3 w-full rounded-lg border border-[#22303c] bg-[#0e1621] px-3 py-2 text-sm text-white outline-none focus:border-[#5288c1]"
+            className="mt-1 mb-3 w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-input)] px-3 py-2 text-sm text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
             placeholder="http://127.0.0.1:8765"
           />
 
-          <label className="block text-xs text-[#8ea1b5]">Bearer Token</label>
+          <label className="block text-xs text-[var(--text-secondary)]">Bearer Token</label>
           <input
             type="password"
             value={connTokenInput}
             onChange={(e) => setConnTokenInput(e.target.value)}
-            className="mt-1 mb-4 w-full rounded-lg border border-[#22303c] bg-[#0e1621] px-3 py-2 text-sm text-white outline-none focus:border-[#5288c1]"
+            className="mt-1 mb-4 w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-input)] px-3 py-2 text-sm text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
             placeholder="粘贴启动握手里的 token"
           />
 
           {connError && (
-            <div className="mb-3 rounded-lg bg-rose-500/15 px-3 py-2 text-xs text-rose-200">
+            <div className="mb-3 rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-600 dark:text-rose-200">
               {connError}
             </div>
           )}
 
           <button
             type="submit"
-            className="w-full rounded-lg bg-[#2b5278] py-2 text-sm font-medium text-white transition hover:bg-[#35638f]"
+            className="w-full rounded-xl bg-[var(--accent-primary)] py-2 text-sm font-medium text-white transition hover:bg-[var(--accent-primary-hover)]"
           >
             连接本机内核
           </button>
@@ -1517,13 +1917,11 @@ export function ChatWorkspace() {
     (w) => w.status === "running" || w.status === "rework"
   ).length;
   const totalTasksBadgeCount = bgTasksBadgeCount + runningSessionWorkers;
-
-  const activeModelShort = status?.resolved_model || status?.model || "未配置模型";
-  const modeBadge = status?.permission_mode || "default";
+  const anyBotBusy = Object.values(busyByBot).some(Boolean);
 
   return (
     <div
-      className="relative flex h-screen w-screen overflow-hidden bg-[#0e1621] text-[#f1f5f9]"
+      className="relative flex h-screen w-screen overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)]"
       onDragOver={(e) => {
         if (activeView === "chat" && activeBot && e.dataTransfer?.types?.includes("Files")) {
           e.preventDefault();
@@ -1539,24 +1937,26 @@ export function ChatWorkspace() {
     >
       {/* Drag & Drop File Upload Overlay */}
       {dragActive && activeView === "chat" && activeBot && (
-        <div className="pointer-events-none fixed inset-0 z-50 flex items-center justify-center bg-[#0e1621]/85 backdrop-blur-sm">
-          <div className="flex flex-col items-center rounded-3xl border-2 border-dashed border-[#5288c1] bg-[#17212b]/95 px-12 py-10 text-center shadow-2xl">
-            <Upload className="mb-3 h-10 w-10 text-[#6ab2f2]" />
-            <div className="text-base font-semibold text-white">
+        <div className="pointer-events-none fixed inset-0 z-50 flex items-center justify-center bg-[var(--bg-overlay)] backdrop-blur-sm">
+          <div className="pa-modal-enter flex flex-col items-center rounded-3xl border-2 border-dashed border-[var(--accent-primary)] bg-[var(--bg-surface-elevated)] px-12 py-10 text-center shadow-[var(--shadow-popover)]">
+            <Upload className="mb-3 h-10 w-10 text-[var(--accent-text)]" />
+            <div className="text-base font-semibold text-[var(--text-primary)]">
               松手上传给「{activeBot.name}」
             </div>
-            <div className="mt-1 text-xs text-[#8ea1b5]">
+            <div className="mt-1 text-xs text-[var(--text-secondary)]">
               支持图片截图、文档与代码文件（最大 10 MiB，随时可一键撤销）
             </div>
           </div>
         </div>
       )}
 
-      {/* Left Collapsible Streamlined Route-2 Sidebar */}
+      {/* Left Collapsible Sidebar */}
       <BotSidebar
         conn={conn}
         sidebarCollapsed={sidebarCollapsed}
-        onToggleCollapse={() => setSidebarCollapsed((v) => !v)}
+        onToggleCollapse={() =>
+          updatePreferences({ sidebarCollapsed: !preferences.sidebarCollapsed })
+        }
         activeView={activeView}
         activeBotId={activeBotId}
         chiefBot={chiefBot}
@@ -1566,6 +1966,17 @@ export function ChatWorkspace() {
         liveStatusByBot={liveStatusByBot}
         activeTasksBadgeCount={totalTasksBadgeCount}
         userProfile={userProfile}
+        workspacePath={workspaceInfo.currentWorkspace || status?.workspace || ""}
+        canSwitchWorkspace={canSwitchWorkspace}
+        switchingWorkspace={switchingWorkspace}
+        themePreference={preferences.theme}
+        onCycleTheme={handleCycleTheme}
+        onOpenCommandPalette={() => setPaletteOpen(true)}
+        onPickAndSwitchWorkspace={() => void handlePickAndSwitchWorkspace()}
+        onOpenWorkspaceSettings={() => {
+          setSettingsTab("profile");
+          setSettingsOpen(true);
+        }}
         onSelectHome={() => {
           setActiveView("home");
           if (conn) {
@@ -1589,25 +2000,58 @@ export function ChatWorkspace() {
         }}
       />
 
-      {/* Right Main Area: Home Dashboard OR Tasks/Workers Panel OR Piro-bot Chat */}
-      <div className="relative flex min-h-0 min-w-0 flex-1 flex-col bg-[#0e1621]">
+      {/* Right Main Area: Home Dashboard OR Tasks/Workers Panel OR Chat */}
+      <div className="relative flex min-h-0 min-w-0 flex-1 flex-col bg-[var(--bg-canvas)]">
+        {status && !status.is_ready && !onboardingOpen && (
+          <div className="flex shrink-0 items-center justify-between gap-3 border-b border-amber-500/30 bg-amber-500/10 px-4 py-2 text-xs text-amber-700 dark:text-amber-200">
+            <div className="flex min-w-0 items-center gap-2">
+              <Sparkles className="h-3.5 w-3.5 shrink-0 text-amber-500" />
+              <span className="truncate">还没有连接 AI 大脑，1 分钟完成配置即可开始对话。</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setOnboardingOpen(true)}
+              className="shrink-0 rounded-lg bg-[var(--accent-primary)] px-3 py-1 text-[11px] font-semibold text-white transition hover:bg-[var(--accent-primary-hover)]"
+            >
+              立即配置
+            </button>
+          </div>
+        )}
         {activeView === "tasks" ? (
           <TasksPanel
+            conn={conn}
             tasks={bgTasks}
             loading={bgTasksLoading}
             sessionWorkers={sessionWorkers}
+            hasCustomTitleBar={hasCustomTitleBar}
             onRefresh={() => (conn ? refreshTasks(conn) : Promise.resolve())}
             onResumeTask={handleResumeTask}
             onOpenChiefChat={handleOpenPushBot}
           />
         ) : activeView === "home" || !activeBot ? (
           <HomeDashboard
+            conn={conn}
             data={homeData}
             loading={homeLoading}
+            tasks={bgTasks}
+            sessionWorkers={sessionWorkers}
+            hasCustomTitleBar={hasCustomTitleBar}
             onSyncMail={handleSyncMail}
             onMarkAllRead={handleMarkAllRead}
             onOpenPushBot={handleOpenPushBot}
+            onOpenTasks={() => {
+              setActiveView("tasks");
+              if (conn) void refreshTasks(conn);
+            }}
+            onOpenCommandPalette={() => setPaletteOpen(true)}
+            voiceReady={voiceStatus ? voiceStatus.ready : undefined}
+            onOpenVoiceSettings={() => {
+              setSettingsTab("voice");
+              setSettingsOpen(true);
+            }}
+            onVoiceToast={pushToast}
             onAskChiefWithPrompt={(p) => void handleAskChiefWithPrompt(p)}
+            onQuickSendToChief={handleQuickSendToChief}
             onLocateWeather={handleLocateWeather}
             onRefreshWeather={handleRefreshWeather}
             onOpenWeatherSettings={() => {
@@ -1617,73 +2061,72 @@ export function ChatWorkspace() {
           />
         ) : (
           <>
-            {/* Active Bot Top Header */}
-            <header className="flex h-14 shrink-0 items-center justify-between border-b border-[#22303c] bg-[#17212b]/95 px-4 backdrop-blur">
+            {/* Active Bot Top Header (integrated drag bar + quick switchers) */}
+            <header
+              className={`pa-drag-region relative z-30 flex h-14 shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)]/90 px-4 backdrop-blur-md ${
+                hasCustomTitleBar ? "pr-[152px]" : ""
+              }`}
+            >
               <div className="flex min-w-0 items-center gap-3">
                 <BotAvatar
                   conn={conn}
                   shape={activeBot.avatar_shape}
                   color={activeBot.avatar_color}
                   artifactId={activeBot.avatar_artifact_id}
-                  size={36}
+                  size={34}
                   pinned={activeBot.pinned}
                   name={activeBot.name}
                 />
                 <div className="min-w-0">
                   <div className="flex items-center gap-2">
-                    <span className="truncate text-[15px] font-semibold text-white">
+                    <span className="truncate text-[14.5px] font-semibold text-[var(--text-primary)]">
                       {activeBot.name}
                     </span>
-                    <button
-                      type="button"
-                      onClick={() => {
+                    <ChatHeaderQuickSwitchers
+                      status={status}
+                      models={models}
+                      busy={anyBotBusy}
+                      onSelectModel={handleSelectModel}
+                      onModeChange={handleModeChange}
+                      onError={(msg) => pushToast("error", msg)}
+                      onOpenModelSettings={() => {
                         setSettingsTab("models");
                         setSettingsOpen(true);
                       }}
-                      className={`inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase transition ${
-                        modeBadge === "turbo"
-                          ? "bg-amber-500/20 text-amber-300 hover:bg-amber-500/30"
-                          : "bg-[#2b5278]/60 text-[#9ec4e6] hover:bg-[#2b5278]"
-                      }`}
-                      title="点击管理模型与权限"
-                    >
-                      {modeBadge === "turbo" && <Zap className="h-2.5 w-2.5" />}
-                      {modeBadge}
-                    </button>
+                    />
                   </div>
-                  <div className="truncate text-[12px] text-[#8ea1b5]">
+                  <div className="truncate text-[11.5px] text-[var(--text-secondary)]">
                     {liveHeaderStatus ? (
-                      <span className="text-[#6ab2f2]">{liveHeaderStatus}</span>
+                      <span className="text-[var(--accent-text)]">{liveHeaderStatus}</span>
                     ) : (
-                      <span>
-                        在线 · {activeModelShort}
-                        {activeBot.tagline ? ` · ${activeBot.tagline}` : ""}
-                      </span>
+                      <span>{activeBot.tagline || "在线 · 共享长期记忆"}</span>
                     )}
                   </div>
                 </div>
               </div>
 
-              <div className="flex items-center gap-1">
+              <div className="pa-no-drag flex shrink-0 items-center gap-0.5">
+                <button
+                  type="button"
+                  onClick={() => setSearchOpen((v) => !v)}
+                  className={`rounded-lg p-2 transition ${
+                    searchOpen
+                      ? "bg-[var(--accent-soft)] text-[var(--accent-text)]"
+                      : "text-[var(--text-muted)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
+                  }`}
+                  title="搜索聊天记录 (Ctrl+F)"
+                >
+                  <Search className="h-4 w-4" />
+                </button>
                 <button
                   type="button"
                   disabled={activeBotBusy}
-                  onClick={() => {
-                    if (
-                      typeof window !== "undefined" &&
-                      !window.confirm(
-                        `确定要重置「${activeBot.name}」的当前对话上下文吗？\n\n重置后会开启干净的新会话；旧聊天记录仍会保留在长期记忆与历史账本中。`
-                      )
-                    ) {
-                      return;
-                    }
-                    void handleResetBot(activeBot.id);
-                  }}
-                  className="inline-flex items-center gap-1 rounded-lg px-2 py-1.5 text-xs text-[#8ea1b5] transition hover:bg-white/[0.06] hover:text-white disabled:opacity-40"
+                  onClick={() => requestNewChatConfirm(activeBot)}
+                  className="inline-flex items-center gap-1 rounded-lg px-2 py-1.5 text-xs text-[var(--text-secondary)] transition hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)] disabled:opacity-40"
                   title="开启新对话（清空当前上下文窗口，保留长期记忆）"
                 >
                   <RotateCcw className="h-3.5 w-3.5" />
-                  <span className="hidden sm:inline">新对话</span>
+                  <span className="hidden lg:inline">新对话</span>
                 </button>
                 <button
                   type="button"
@@ -1691,7 +2134,7 @@ export function ChatWorkspace() {
                     setEditingBot(activeBot);
                     setBotEditorOpen(true);
                   }}
-                  className="rounded-lg p-2 text-[#8ea1b5] transition hover:bg-white/[0.06] hover:text-white"
+                  className="rounded-lg p-2 text-[var(--text-muted)] transition hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
                   title="编辑此助手的名字、头像与人设"
                 >
                   <Pencil className="h-4 w-4" />
@@ -1702,74 +2145,116 @@ export function ChatWorkspace() {
                     setSettingsTab("models");
                     setSettingsOpen(true);
                   }}
-                  className="rounded-lg p-2 text-[#8ea1b5] transition hover:bg-white/[0.06] hover:text-white"
-                  title="模型、MCP 与权限设置"
+                  className="rounded-lg p-2 text-[var(--text-muted)] transition hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
+                  title="模型、外观、MCP 与权限设置"
                 >
                   <Settings2 className="h-4 w-4" />
                 </button>
               </div>
             </header>
 
-            {/* Message Stream (supports mouse-selection floating Quote!) */}
-            <main
-              ref={scrollRef}
-              onScroll={handleScroll}
-              onMouseUp={handleStreamMouseUp}
-              className="pa-chat-canvas min-h-0 flex-1 overflow-y-auto px-4 py-5"
-            >
-              <div className="mx-auto max-w-3xl space-y-5">
-                {connError && (
-                  <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-4 py-2.5 text-xs text-rose-200">
-                    {connError}
-                  </div>
-                )}
+            {/* Message Stream Wrapper (for floating search bar) */}
+            <div className="relative flex min-h-0 flex-1 flex-col">
+              <ChatSearchBar
+                open={searchOpen}
+                query={searchQuery}
+                onQueryChange={setSearchQuery}
+                matchCount={searchMatches.length}
+                activeMatchIndex={searchMatchIdx}
+                onPrev={() =>
+                  setSearchMatchIdx((i) =>
+                    searchMatches.length > 0 ? (i - 1 + searchMatches.length) % searchMatches.length : 0
+                  )
+                }
+                onNext={() =>
+                  setSearchMatchIdx((i) =>
+                    searchMatches.length > 0 ? (i + 1) % searchMatches.length : 0
+                  )
+                }
+                onClose={() => {
+                  setSearchOpen(false);
+                  setSearchQuery("");
+                }}
+              />
 
-                {actionError && (
-                  <div className="flex items-center justify-between gap-3 rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-2 text-xs text-amber-200">
-                    <span className="break-all">{actionError}</span>
-                    <button
-                      type="button"
-                      onClick={() => setActionError("")}
-                      className="shrink-0 text-amber-300 hover:text-white"
-                    >
-                      <X className="h-3.5 w-3.5" />
-                    </button>
-                  </div>
-                )}
-
-                {turns.length === 0 && !connError && (
-                  <div className="py-16 text-center">
-                    <div className="mx-auto mb-3 flex justify-center">
-                      <BotAvatar
-                        conn={conn}
-                        shape={activeBot.avatar_shape}
-                        color={activeBot.avatar_color}
-                        artifactId={activeBot.avatar_artifact_id}
-                        size={64}
-                        pinned={activeBot.pinned}
-                        name={activeBot.name}
-                      />
+              <main
+                ref={scrollRef}
+                onScroll={handleScroll}
+                onMouseUp={handleStreamMouseUp}
+                className="pa-chat-canvas min-h-0 flex-1 overflow-y-auto px-4 py-5"
+              >
+                <div className="mx-auto max-w-3xl space-y-5">
+                  {connError && (
+                    <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-4 py-2.5 text-xs text-rose-600 dark:text-rose-200">
+                      {connError}
                     </div>
-                    <p className="text-base font-semibold text-white">{activeBot.name}</p>
-                    <p className="mx-auto mt-1 max-w-md text-xs text-[#8ea1b5]">
-                      {activeBot.tagline || "已接入共享长期记忆，随时可以开始对话"}
-                    </p>
-                  </div>
-                )}
+                  )}
 
-                {turns.map((turn) => (
-                  <MessageTurn
-                    key={turn.id}
-                    turn={turn}
-                    conn={conn}
-                    bot={activeBot}
-                    userProfile={userProfile}
-                    onQuoteImage={handleQuoteImage}
-                    onDecideApproval={handleDecideApproval}
-                  />
-                ))}
-              </div>
-            </main>
+                  {actionError && (
+                    <div className="flex items-center justify-between gap-3 rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-2 text-xs text-amber-700 dark:text-amber-200">
+                      <span className="break-all">{actionError}</span>
+                      <button
+                        type="button"
+                        onClick={() => setActionError("")}
+                        className="shrink-0 text-amber-600 hover:text-[var(--text-primary)] dark:text-amber-300"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  )}
+
+                  {turns.length === 0 && !connError && (
+                    <div className="py-16 text-center">
+                      <div className="mx-auto mb-3 flex justify-center">
+                        <BotAvatar
+                          conn={conn}
+                          shape={activeBot.avatar_shape}
+                          color={activeBot.avatar_color}
+                          artifactId={activeBot.avatar_artifact_id}
+                          size={64}
+                          pinned={activeBot.pinned}
+                          name={activeBot.name}
+                        />
+                      </div>
+                      <p className="text-base font-semibold text-[var(--text-primary)]">
+                        {activeBot.name}
+                      </p>
+                      <p className="mx-auto mt-1 max-w-md text-xs text-[var(--text-secondary)]">
+                        {activeBot.tagline || "已接入共享长期记忆，随时可以开始对话"}
+                      </p>
+                    </div>
+                  )}
+
+                  {turns.map((turn) => (
+                    <MessageTurn
+                      key={turn.id}
+                      turn={turn}
+                      conn={conn}
+                      bot={activeBot}
+                      userProfile={userProfile}
+                      onQuoteImage={handleQuoteImage}
+                      onQuoteText={handleQuoteText}
+                      onResend={(text) => void handleSend(text)}
+                      highlightQuery={searchOpen ? searchQuery : ""}
+                      isSearchActiveTurn={activeSearchTurnId === turn.id}
+                      onDecideApproval={handleDecideApproval}
+                    />
+                  ))}
+                </div>
+              </main>
+
+              {/* Floating Scroll-to-Bottom Button */}
+              {showScrollBtn && (
+                <button
+                  type="button"
+                  onClick={() => scrollToBottom(true)}
+                  className="absolute bottom-4 right-5 z-20 flex h-9 w-9 items-center justify-center rounded-full border border-[var(--border-default)] bg-[var(--bg-surface-elevated)] text-[var(--text-primary)] shadow-[var(--shadow-popover)] transition hover:bg-[var(--bg-surface-hover)]"
+                  title="回到底部"
+                >
+                  <ArrowDown className="h-4 w-4" />
+                </button>
+              )}
+            </div>
 
             {/* Floating Mouse-Selection Quote Popover */}
             {selectionPopup && (
@@ -1781,11 +2266,11 @@ export function ChatWorkspace() {
                 className="fixed z-40 -translate-x-1/2 -translate-y-full"
                 onMouseDown={(e) => e.preventDefault()}
               >
-                <div className="flex items-center gap-1 rounded-xl border border-[#354c61] bg-[#17212b]/95 p-1 text-xs shadow-2xl backdrop-blur">
+                <div className="pa-popover-enter flex items-center gap-1 rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface-elevated)]/95 p-1 text-xs shadow-[var(--shadow-popover)] backdrop-blur">
                   <button
                     type="button"
                     onClick={handleApplyQuote}
-                    className="inline-flex items-center gap-1 rounded-lg bg-[#2b5278] px-2.5 py-1 font-medium text-white hover:bg-[#386996]"
+                    className="inline-flex items-center gap-1 rounded-lg bg-[var(--accent-primary)] px-2.5 py-1 font-medium text-white hover:bg-[var(--accent-primary-hover)]"
                   >
                     <Quote className="h-3 w-3" />
                     引用
@@ -1796,8 +2281,9 @@ export function ChatWorkspace() {
                       void navigator.clipboard?.writeText(selectionPopup.text);
                       setSelectionPopup(null);
                       window.getSelection()?.removeAllRanges();
+                      pushToast("success", "已复制选中内容");
                     }}
-                    className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-slate-300 hover:bg-white/[0.08] hover:text-white"
+                    className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
                   >
                     <Copy className="h-3 w-3" />
                     复制
@@ -1806,22 +2292,19 @@ export function ChatWorkspace() {
               </div>
             )}
 
-            {/* Floating Scroll-to-Bottom Button */}
-            {showScrollBtn && (
-              <button
-                type="button"
-                onClick={() => scrollToBottom(true)}
-                className="absolute bottom-24 right-6 z-20 flex h-9 w-9 items-center justify-center rounded-full border border-[#22303c] bg-[#17212b]/95 text-slate-200 shadow-lg hover:bg-[#22303c]"
-                title="回到底部"
-              >
-                <ArrowDown className="h-4 w-4" />
-              </button>
-            )}
-
             {/* Bottom Composer Bar */}
             <ChatComposer
+              conn={conn}
+              botId={activeBot.id}
               botName={activeBot.name}
               activeBotBusy={activeBotBusy}
+              shortcutsDisabled={
+                settingsOpen ||
+                paletteOpen ||
+                onboardingOpen ||
+                botEditorOpen ||
+                Boolean(confirmState)
+              }
               input={input}
               onInputChange={setInput}
               quotedDraft={quotedDraft}
@@ -1829,7 +2312,7 @@ export function ChatWorkspace() {
               pendingAttachments={pendingAttachments}
               onRemovePendingAttachment={(att) => void handleRemovePendingAttachment(att)}
               sessionFiles={sessionFiles}
-              onRevokeSessionFile={(id, name) => void handleRevokeSessionFile(id, name)}
+              onRevokeSessionFile={handleRevokeSessionFile}
               attachOpen={attachOpen}
               onToggleAttachOpen={() => setAttachOpen((v) => !v)}
               onCloseAttach={() => setAttachOpen(false)}
@@ -1840,6 +2323,16 @@ export function ChatWorkspace() {
               onUploadFiles={(files) => void handleUploadFiles(files)}
               onPaste={handlePaste}
               onSend={() => void handleSend()}
+              onVoiceSendText={(text) => void handleSend(text)}
+              voiceReady={voiceStatus ? voiceStatus.ready : undefined}
+              voiceSuggestion={voiceStatus?.suggestion ?? null}
+              onQuickEnableVoice={handleQuickEnableVoice}
+              onOpenVoiceSettings={() => {
+                setSettingsTab("voice");
+                setSettingsOpen(true);
+              }}
+              onVoiceToast={pushToast}
+              onExecuteSlashCommand={handleExecuteSlashCommand}
               onAbort={() => void handleAbort()}
               textareaRef={textareaRef}
               filePickerRef={filePickerRef}
@@ -1848,7 +2341,71 @@ export function ChatWorkspace() {
         )}
       </div>
 
-      {/* Settings Modal (Models / Profiles / Permissions + User Profile & Avatar) */}
+      {/* Global Command Palette (Ctrl+K) */}
+      <CommandPalette
+        open={paletteOpen}
+        onClose={() => setPaletteOpen(false)}
+        status={status}
+        models={models}
+        themePreference={preferences.theme}
+        sidebarCollapsed={sidebarCollapsed}
+        canSwitchWorkspace={canSwitchWorkspace}
+        onNavigateHome={() => {
+          setActiveView("home");
+          if (conn) {
+            fetchHome(conn).then(setHomeData).catch(() => {});
+          }
+        }}
+        onNavigateChat={handleOpenPushBot}
+        onNavigateTasks={() => {
+          setActiveView("tasks");
+          if (conn) void refreshTasks(conn);
+        }}
+        onOpenSettings={(tab) => {
+          setSettingsTab(tab);
+          setSettingsOpen(true);
+        }}
+        onToggleVoiceCapsule={
+          typeof window !== "undefined" && window.paDesktop?.toggleVoiceCapsule
+            ? () => void window.paDesktop?.toggleVoiceCapsule?.()
+            : undefined
+        }
+        onOpenOnboarding={() => setOnboardingOpen(true)}
+        onSwitchWorkspace={() => void handlePickAndSwitchWorkspace()}
+        onSelectModel={(profile) => {
+          if (anyBotBusy) {
+            pushToast("warning", "当前有回复进行中，暂无法切换模型");
+            return;
+          }
+          void handleSelectModel(profile).catch((err) =>
+            pushToast("error", err instanceof Error ? err.message : "切换模型失败")
+          );
+        }}
+        onSelectMode={(mode) => {
+          if (anyBotBusy) {
+            pushToast("warning", "当前有回复进行中，暂无法切换权限模式");
+            return;
+          }
+          void handleModeChange(mode).catch((err) =>
+            pushToast("error", err instanceof Error ? err.message : "切换权限模式失败")
+          );
+        }}
+        onSelectTheme={handleSetTheme}
+        onNewChat={() => requestNewChatConfirm(activeBot)}
+        onOpenSearch={() => {
+          if (activeView === "chat" && activeBot) {
+            setSearchOpen(true);
+          } else if (chiefBot) {
+            void handleSelectBot(chiefBot.id).then(() => setSearchOpen(true));
+          }
+        }}
+        onToggleSidebar={() =>
+          updatePreferences({ sidebarCollapsed: !preferences.sidebarCollapsed })
+        }
+        onSyncMail={() => void handleSyncMail()}
+      />
+
+      {/* Settings Modal (Two-column layout with Appearance & Shortcuts) */}
       <SettingsModal
         open={settingsOpen}
         initialTab={settingsTab}
@@ -1856,8 +2413,15 @@ export function ChatWorkspace() {
         status={status}
         models={models}
         userProfile={userProfile}
-        busy={Object.values(busyByBot).some(Boolean)}
+        preferences={preferences}
+        currentWorkspace={workspaceInfo.currentWorkspace || status?.workspace || ""}
+        canSwitchWorkspace={canSwitchWorkspace}
+        switchingWorkspace={switchingWorkspace}
+        busy={anyBotBusy}
         onClose={() => setSettingsOpen(false)}
+        onOpenOnboarding={() => setOnboardingOpen(true)}
+        onPickAndSwitchWorkspace={handlePickAndSwitchWorkspace}
+        onUpdatePreferences={updatePreferences}
         onModeChange={handleModeChange}
         onAllowFakeIpChange={handleAllowFakeIpChange}
         onSelectModel={handleSelectModel}
@@ -1865,7 +2429,50 @@ export function ChatWorkspace() {
         onUpdateUserProfile={handleUpdateUserProfile}
         onUploadUserAvatar={handleUploadUserAvatar}
         onWeatherUpdated={handleWeatherUpdated}
+        onVoiceConfigChanged={setVoiceStatus}
       />
+
+      {/* First-Run 3-Step Onboarding Wizard */}
+      <OnboardingWizard
+        open={onboardingOpen}
+        conn={conn}
+        status={status}
+        models={models}
+        userProfile={userProfile}
+        workspacePath={workspaceInfo.currentWorkspace || status?.workspace || ""}
+        suggestedDefaultWorkspace={workspaceInfo.suggestedDefaultWorkspace}
+        canSwitchWorkspace={canSwitchWorkspace}
+        switchingWorkspace={switchingWorkspace}
+        onClose={() => {
+          setOnboardingOpen(false);
+          setOnboardingDismissed(true);
+        }}
+        onComplete={() => {
+          setOnboardingOpen(false);
+          setOnboardingDismissed(true);
+          pushToast("success", "配置完成，开始和 Piro-bot 对话吧！");
+        }}
+        onRefreshModels={handleRefreshModels}
+        onAllowFakeIpChange={handleAllowFakeIpChange}
+        onModeChange={handleModeChange}
+        onUpdateUserProfile={handleUpdateUserProfile}
+        onLocateWeather={handleLocateWeather}
+        onSwitchWorkspace={handleSwitchWorkspace}
+        onPickAndSwitchWorkspace={handlePickAndSwitchWorkspace}
+      />
+
+      {/* Fullscreen Workspace Switching Overlay */}
+      {switchingWorkspace && (
+        <div className="fixed inset-0 z-[90] flex flex-col items-center justify-center bg-[var(--bg-overlay)] backdrop-blur-sm">
+          <div className="pa-modal-enter flex flex-col items-center gap-3 rounded-2xl border border-[var(--border-default)] bg-[var(--bg-surface-elevated)] px-8 py-6 text-center shadow-[var(--shadow-popover)]">
+            <Loader2 className="h-7 w-7 animate-spin text-[var(--accent-text)]" />
+            <div className="text-sm font-semibold text-[var(--text-primary)]">
+              正在切换工作文件夹并重启本地引擎…
+            </div>
+            <div className="text-xs text-[var(--text-secondary)]">通常只需要 1~3 秒，请稍候</div>
+          </div>
+        </div>
+      )}
 
       {/* Bot Create / Edit Modal */}
       <BotEditorModal
@@ -1880,6 +2487,20 @@ export function ChatWorkspace() {
         onResetBot={handleResetBot}
         onDeleteBot={handleDeleteBot}
       />
+
+      {/* Built-in Non-blocking Confirm Dialog */}
+      <ConfirmDialog
+        open={Boolean(confirmState)}
+        title={confirmState?.title || ""}
+        description={confirmState?.description || ""}
+        confirmLabel={confirmState?.confirmLabel || "确定"}
+        tone={confirmState?.tone}
+        onConfirm={() => confirmState?.onConfirm()}
+        onCancel={() => setConfirmState(null)}
+      />
+
+      {/* Floating Toast Notifications */}
+      <ToastStack toasts={toasts} onDismiss={dismissToast} />
     </div>
   );
 }

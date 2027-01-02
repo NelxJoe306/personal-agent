@@ -117,6 +117,19 @@ export function formatTelemetryLine(t: TurnTelemetry): string {
   return parts.join(" · ");
 }
 
+export function formatTelemetryCompact(t: TurnTelemetry): string {
+  const parts: string[] = [formatDuration(t.duration_ms)];
+  if (
+    typeof t.cache_hit_rate === "number" &&
+    Number.isFinite(t.cache_hit_rate) &&
+    t.cache_hit_rate >= 0
+  ) {
+    parts.push(`缓存 ${Math.round(t.cache_hit_rate)}%`);
+  }
+  parts.push(`${formatCompactCount(t.estimated_tokens)} tokens`);
+  return parts.join(" · ");
+}
+
 export function formatTimeShort(tsMs: number): string {
   const d = new Date(tsMs || Date.now());
   return d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });

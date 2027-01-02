@@ -532,9 +532,10 @@ def _is_potential_redos(pattern: str) -> bool:
 
 async def _run_grep(query: dict[str, Any]) -> str:
     # Simple linear patterns run fast in-thread (~5ms vs ~900ms Windows Python cold-start).
-    # Potentially backtracking/ReDoS patterns run in an isolated killable subprocess.
+    # In frozen PyInstaller builds sys.executable is the Typer CLI binary, so skip `-I -B -c`.
+    # Potentially backtracking/ReDoS patterns run in an isolated killable subprocess when unfrozen.
     pat = str(query.get("pattern", ""))
-    if not _is_potential_redos(pat):
+    if not _is_potential_redos(pat) or getattr(sys, "frozen", False):
         try:
             return await asyncio.wait_for(
                 asyncio.to_thread(grep_workspace, **query),

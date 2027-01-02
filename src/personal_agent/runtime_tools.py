@@ -8,6 +8,7 @@ from typing import Any, Literal
 from pi_python import ImageContent, TextContent, ToolResult, tool
 
 from .browser import create_browser_tools
+from .herdr import create_herdr_tools
 from .documents import (
     IMAGE_SUFFIX_BY_MIME,
     MAX_IMAGE_BYTES,
@@ -56,6 +57,13 @@ BUILTIN_TOOL_NAMES: frozenset[str] = frozenset(
         "propose_approval",
         "manage_browser",
         "browser_run",
+        "manage_herdr",
+        "herdr_list",
+        "herdr_read",
+        "herdr_run",
+        "herdr_send",
+        "herdr_wait",
+        "herdr_kill",
         "manage_feeds",
         "manage_weather",
         "share_image",
@@ -191,6 +199,12 @@ def assemble_builtin_tools(runtime: Any, *, role: ToolRole | None = None) -> lis
         and runtime.allow_shell
         and runtime.sandbox_mode != "docker"
     )
+    herdr_exec_enabled = bool(
+        active_role in {"interactive", "chief_router"}
+        and runtime.allow_shell
+        and runtime.sandbox_mode != "docker"
+        and runtime.probe_herdr_status().connected
+    )
     browser_run_available = (
         (
             lambda: bool(
@@ -324,10 +338,26 @@ def assemble_builtin_tools(runtime: Any, *, role: ToolRole | None = None) -> lis
             if allow_worker_browser_run
             else []
         )
+        worker_herdr = (
+            create_herdr_tools(
+                adapter=runtime.herdr_adapter,
+                get_config=lambda: runtime.config.herdr,
+                get_status=runtime.probe_herdr_status,
+                on_connect=runtime.connect_herdr,
+                on_disconnect=runtime.disconnect_herdr,
+                permission_gate=worker_gate,
+                cwd=runtime.cwd,
+                include_manage_tool=False,
+                include_exec_tools=True,
+            )
+            if herdr_exec_enabled
+            else []
+        )
         builtins = [
             *(t for t in worker_coding if runtime.allow_shell or t.name != "bash"),
             *worker_web,
             *worker_browser,
+            *worker_herdr,
             create_share_image_tool(runtime, permission_gate=worker_gate),
             runtime.skills_ext.create_skill_tool(permission_gate=worker_gate),
         ]
@@ -381,6 +411,32 @@ def assemble_builtin_tools(runtime: Any, *, role: ToolRole | None = None) -> lis
         run_default_timeout=runtime.timeouts.tool_execution_timeout,
         run_idle_timeout=runtime.timeouts.tool_idle_timeout,
     )
+    herdr_manage_tools = create_herdr_tools(
+        adapter=runtime.herdr_adapter,
+        get_config=lambda: runtime.config.herdr,
+        get_status=runtime.probe_herdr_status,
+        on_connect=runtime.connect_herdr,
+        on_disconnect=runtime.disconnect_herdr,
+        permission_gate=runtime.permissions,
+        cwd=runtime.cwd,
+        include_manage_tool=True,
+        include_exec_tools=False,
+    )
+    herdr_all_tools = (
+        create_herdr_tools(
+            adapter=runtime.herdr_adapter,
+            get_config=lambda: runtime.config.herdr,
+            get_status=runtime.probe_herdr_status,
+            on_connect=runtime.connect_herdr,
+            on_disconnect=runtime.disconnect_herdr,
+            permission_gate=runtime.permissions,
+            cwd=runtime.cwd,
+            include_manage_tool=True,
+            include_exec_tools=True,
+        )
+        if herdr_exec_enabled
+        else herdr_manage_tools
+    )
     feeds_tools = create_feeds_tools(
         feeds_config_path=runtime.paths.feeds_config_path,
         feeds_store=runtime.feeds_store,
@@ -418,6 +474,7 @@ def assemble_builtin_tools(runtime: Any, *, role: ToolRole | None = None) -> lis
             *runtime.harness.create_harness_tools(permission_gate=runtime.permissions),
             *mail_tools,
             *browser_tools,
+            *herdr_manage_tools,
             *feeds_tools,
             *weather_tools,
             *worker_tools,
@@ -433,6 +490,7 @@ def assemble_builtin_tools(runtime: Any, *, role: ToolRole | None = None) -> lis
         *runtime.harness.create_harness_tools(permission_gate=runtime.permissions),
         *mail_tools,
         *browser_tools,
+        *herdr_all_tools,
         *feeds_tools,
         *weather_tools,
         *worker_tools,

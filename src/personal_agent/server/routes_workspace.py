@@ -6,10 +6,13 @@ import binascii
 import json
 import logging
 import re
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
+import httpx
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
@@ -20,6 +23,7 @@ from ..config import (
     PROVIDER_DEFAULTS,
     THINKING_LEVELS,
     ModelProfile,
+    fetch_api_model_catalog,
     update_config,
     validate_thinking_level,
 )
@@ -37,6 +41,86 @@ from .serializers import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _is_loopback_url(url: str) -> bool:
+    try:
+        host = (urlsplit(url).hostname or "").lower()
+    except ValueError:
+        return False
+    return host in {"127.0.0.1", "localhost", "::1"}
+
+
+def _diagnose_model_test_error(
+    exc: Exception,
+    *,
+    provider: str,
+    base_url: str,
+) -> dict[str, Any]:
+    """Translate raw upstream / network exceptions into plain-Chinese diagnostics."""
+    status_code: int | None = None
+    body_snippet = ""
+    if isinstance(exc, httpx.HTTPStatusError) and exc.response is not None:
+        status_code = exc.response.status_code
+        try:
+            body_snippet = exc.response.text[:300].lower()
+        except Exception:
+            body_snippet = ""
+    text_lower = f"{exc} {body_snippet}".lower()
+
+    if status_code in (401, 403):
+        return {
+            "code": "auth_error",
+            "message": "API Key 无效或没有访问权限",
+            "hint": "请检查 API Key 是否复制完整、前后有无多余空格，或确认该 Key 处于启用状态。",
+            "suggest_proxy_compat": False,
+        }
+    if (
+        status_code in (402, 429)
+        or "insufficient_quota" in text_lower
+        or "balance" in text_lower
+        or "credit" in text_lower
+    ):
+        return {
+            "code": "quota_error",
+            "message": "账户余额不足或请求受限",
+            "hint": "请前往服务商控制台确认账户余额或调用额度是否充足。",
+            "suggest_proxy_compat": False,
+        }
+    if status_code in (404, 405):
+        return {
+            "code": "not_found",
+            "message": "接口地址不存在或该中转不支持模型列表检测",
+            "hint": "请核对接口地址（Base URL）是否正确；部分中转站会关闭 /models 列表接口，你仍可直接保存并在对话中验证。",
+            "suggest_proxy_compat": False,
+        }
+    if isinstance(exc, (httpx.TimeoutException, asyncio.TimeoutError, TimeoutError)):
+        return {
+            "code": "timeout",
+            "message": "连接服务商超时",
+            "hint": "网络较慢或可能被本地代理拦截。如使用了 Clash / Mihomo 等代理工具，可开启「代理兼容模式」后重试。",
+            "suggest_proxy_compat": True,
+        }
+    if isinstance(exc, (httpx.ConnectError, httpx.NetworkError, OSError)):
+        if _is_loopback_url(base_url):
+            return {
+                "code": "local_unreachable",
+                "message": "未检测到本地模型服务",
+                "hint": "请确认本地 Ollama 或 Magpie 服务已经启动，且端口配置正确。",
+                "suggest_proxy_compat": False,
+            }
+        return {
+            "code": "network_error",
+            "message": "无法连接到该服务商服务器",
+            "hint": "请检查网络连接；如果该服务商需要代理访问，请确认代理已启动并可尝试开启「代理兼容模式」。",
+            "suggest_proxy_compat": True,
+        }
+    return {
+        "code": "upstream_error",
+        "message": f"连接测试失败：{exc}",
+        "hint": "请检查接口地址、API Key 和网络环境后重试。",
+        "suggest_proxy_compat": False,
+    }
 
 
 def build_workspace_routes(
@@ -226,6 +310,92 @@ def build_workspace_routes(
                 "profile": profile_name or runtime.config.active_profile or "",
                 "provider": target_profile.provider,
                 "models": models_list,
+            }
+        )
+
+    async def api_test_model_connection(request: Request) -> JSONResponse:
+        if err := require_auth(request):
+            return err
+        try:
+            body = await _read_json_object(request)
+        except ValueError as exc:
+            return _json_error(400, str(exc), code="bad_request")
+        provider = str(body.get("provider", "")).strip().lower()
+        if provider not in PROVIDER_DEFAULTS:
+            return _json_error(
+                400,
+                f"Unsupported provider '{provider}'. Choose one of: {', '.join(PROVIDER_DEFAULTS)}.",
+                code="bad_request",
+            )
+        profile_name = str(body.get("profile_name", "")).strip()
+        existing = runtime.config.profiles.get(profile_name) if profile_name else None
+        model_id = str(body.get("model", "")).strip()
+        base_url = (
+            str(body.get("base_url", "")).strip()
+            or (existing.base_url if existing is not None else "")
+            or str(PROVIDER_DEFAULTS[provider]["base_url"])
+        )
+        if not base_url.startswith(("http://", "https://")):
+            return _json_error(400, "base_url must start with http:// or https://.", code="bad_request")
+
+        raw_key = str(body.get("api_key", "")).strip()
+        if not raw_key and existing is not None:
+            raw_key = existing.api_key
+        probe_profile = ModelProfile(
+            provider=provider,  # type: ignore[arg-type]
+            model=model_id or "probe",
+            base_url=base_url,
+            api_key=raw_key,
+        )
+        effective_key = probe_profile.effective_api_key()
+        if provider != "magpie" and not _is_loopback_url(base_url) and not effective_key:
+            return JSONResponse(
+                {
+                    "ok": False,
+                    "code": "missing_key",
+                    "latency_ms": 0,
+                    "message": "请先填写 API Key",
+                    "hint": "粘贴服务商控制台生成的 API Key 后再点击测试连接。",
+                    "suggest_proxy_compat": False,
+                }
+            )
+
+        started = time.monotonic()
+        try:
+            catalog = await asyncio.wait_for(
+                fetch_api_model_catalog(
+                    provider,  # type: ignore[arg-type]
+                    base_url=base_url,
+                    api_key=effective_key,
+                    timeout_seconds=10.0,
+                ),
+                timeout=12.0,
+            )
+        except Exception as exc:
+            latency_ms = int((time.monotonic() - started) * 1000)
+            diag = _diagnose_model_test_error(exc, provider=provider, base_url=base_url)
+            return JSONResponse({"ok": False, "latency_ms": latency_ms, **diag})
+
+        latency_ms = int((time.monotonic() - started) * 1000)
+        model_ids = list(catalog.keys())
+        model_matched: bool | None = (
+            (model_id in catalog) if (model_id and model_ids) else None
+        )
+        hint = (
+            ""
+            if model_matched is not False
+            else f"接口连通正常，但返回列表中未直接包含「{model_id}」，保存前可确认模型名称或从列表中选择。"
+        )
+        return JSONResponse(
+            {
+                "ok": True,
+                "code": "ok",
+                "latency_ms": latency_ms,
+                "model_count": len(model_ids),
+                "model_matched": model_matched,
+                "sample_models": model_ids[:15],
+                "message": f"连接成功（耗时 {latency_ms}ms，发现 {len(model_ids)} 个可用模型）",
+                "hint": hint,
             }
         )
 
@@ -518,19 +688,57 @@ def build_workspace_routes(
                 binding = target_rt.attach_bytes(clean_name, raw_bytes, mime=mime_hint)
         except ValueError as exc:
             return _json_error(400, str(exc), code="bad_request")
-        return JSONResponse(
-            {
-                "id": binding.id,
-                "filename": binding.filename,
-                "version": binding.version,
-                "artifact_id": binding.artifact_id,
-                "mime": binding.mime,
-                "size_bytes": binding.size_bytes,
-                "sha256": binding.sha256,
-                "status": binding.status,
-            },
-            status_code=201,
+        transcript_preview = ""
+        ext = Path(clean_name).suffix.lower()
+        from ..voice import (
+            AUDIO_EXTENSIONS,
+            polish_transcript,
+            resolve_voice_api_key,
+            transcribe_audio,
         )
+        from ..documents import parsed_cache_key, write_parsed_cache
+
+        voice_cfg = getattr(runtime.config, "voice", None) or getattr(target_rt.config, "voice", None)
+        if ext in AUDIO_EXTENSIONS and voice_cfg is not None and voice_cfg.enabled:
+            api_key, key_source = resolve_voice_api_key(runtime.config, voice_cfg)
+            if key_source and (api_key or key_source == "local"):
+                try:
+                    raw_text = await transcribe_audio(
+                        raw_bytes,
+                        filename=clean_name,
+                        voice_cfg=voice_cfg,
+                        api_key=api_key,
+                    )
+                    final_text = raw_text
+                    if raw_text and voice_cfg.polish_enabled:
+                        mem_snippet = ""
+                        if target_rt.paths.memory_md_path.is_file():
+                            try:
+                                mem_snippet = target_rt.paths.memory_md_path.read_text(encoding="utf-8")[:600]
+                            except OSError:
+                                mem_snippet = ""
+                        final_text, _ = await polish_transcript(
+                            raw_text, runtime=target_rt, memory_snippet=mem_snippet
+                        )
+                    if final_text:
+                        md = f"# 音频转写：{clean_name}\n\n{final_text}\n"
+                        write_parsed_cache(target_rt.blobs, parsed_cache_key(ext, raw_bytes), md)
+                        transcript_preview = final_text[:200]
+                except Exception as exc:
+                    logger.debug("Audio attachment auto-transcription skipped: %s", exc)
+        resp_body: dict[str, Any] = {
+            "id": binding.id,
+            "filename": binding.filename,
+            "version": binding.version,
+            "artifact_id": binding.artifact_id,
+            "mime": binding.mime,
+            "size_bytes": binding.size_bytes,
+            "sha256": binding.sha256,
+            "status": binding.status,
+        }
+        if transcript_preview:
+            resp_body["transcript_preview"] = transcript_preview
+        return JSONResponse(resp_body, status_code=201)
 
     async def api_revoke_file(request: Request) -> JSONResponse:
         if err := require_auth(request):
@@ -608,6 +816,7 @@ def build_workspace_routes(
                     for s in runtime.mcp_ext.statuses
                 ],
                 "browser": runtime.probe_browser_status().to_dict(),
+                "herdr": runtime.probe_herdr_status().to_dict(),
                 "tools": [
                     {"name": n, "tier": t, "description": d.splitlines()[0] if d else ""}
                     for n, t, d in runtime.list_tools_with_tiers()
@@ -650,6 +859,7 @@ def build_workspace_routes(
         Route("/api/sessions/{session_id}/clear", api_clear_session, methods=["POST"]),
         Route("/api/models", api_list_models, methods=["GET"]),
         Route("/api/models/catalog", api_model_catalog, methods=["GET"]),
+        Route("/api/models/test", api_test_model_connection, methods=["POST"]),
         Route("/api/models/select", api_select_model, methods=["POST"]),
         Route("/api/models/profiles", api_upsert_model_profile, methods=["POST"]),
         Route("/api/models/profiles/{profile_name}", api_delete_model_profile, methods=["DELETE"]),

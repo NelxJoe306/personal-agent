@@ -46,8 +46,10 @@ from .auth import (
 from .bot_pool import BotPool, BotSlot, GlobalEventHub, ServerEventHubNotifier
 from .routes_bots import build_bot_and_home_routes
 from .routes_feeds import build_feeds_and_lifecycle_routes
+from .routes_herdr import build_herdr_routes
 from .routes_mcp import build_mcp_routes
 from .routes_tasks import build_task_routes
+from .routes_voice import build_voice_routes
 from .routes_workspace import build_workspace_routes
 from .serializers import (
     MAX_UPLOAD_BODY_BYTES,
@@ -825,6 +827,16 @@ def create_server_app(
             runtime=runtime,
             bot_pool=bot_pool,
             require_auth=_require_auth,
+        ),
+        *build_herdr_routes(
+            runtime=runtime,
+            bot_pool=bot_pool,
+            require_auth=_require_auth,
+        ),
+        *build_voice_routes(
+            runtime=runtime,
+            require_auth=_require_auth,
+            bot_pool=bot_pool,
         ),
         *build_task_routes(
             runtime=runtime,

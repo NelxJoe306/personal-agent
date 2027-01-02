@@ -769,6 +769,18 @@ def _extract_subject(tool_name: str, args: dict[str, Any]) -> str:
         return " ".join(part for part in (act, adapter, target_path) if part).strip()
     if name == "browser_run":
         return str(args.get("script", "")).strip()
+    if name == "manage_herdr":
+        act = str(args.get("action", "")).strip()
+        target_path = str(args.get("path", "")).strip()
+        return " ".join(part for part in (act, target_path) if part).strip()
+    if name == "herdr_run":
+        return str(args.get("command", "")).strip()
+    if name == "herdr_send":
+        target = str(args.get("target", "")).strip()
+        text = str(args.get("text", "")).strip()
+        return f"{target}: {text}" if target else text
+    if name == "herdr_kill":
+        return str(args.get("target", "")).strip()
     return json.dumps(args, ensure_ascii=False, sort_keys=True)
 
 
@@ -828,6 +840,10 @@ def _session_allow_key(tool_name: str, subject: str) -> str:
         "manage_mail_account",
         "manage_browser",
         "browser_run",
+        "manage_herdr",
+        "herdr_run",
+        "herdr_send",
+        "herdr_kill",
     }:
         # Never bulk-allow background worker dispatches, outbound emails, mailbox or browser config mutations across a session.
         return ""
@@ -853,6 +869,15 @@ class PermissionGate:
             hard_reason = _is_hard_denied_shell(subject)
             if hard_reason is not None:
                 return "deny", hard_reason
+        if canonical_tool in {"herdr_run", "herdr_send"}:
+            shell_candidate = (
+                str(args.get("command", "")).strip()
+                if canonical_tool == "herdr_run"
+                else str(args.get("text", "")).strip()
+            )
+            hard_reason = _is_hard_denied_shell(shell_candidate)
+            if hard_reason is not None:
+                return "deny", f"{hard_reason} (herdr)"
         if canonical_tool == "browser_run":
             if _browser_script_references_sensitive_path(subject):
                 return "deny", "hard-denied sensitive credential or agent state path (browser script)"
@@ -873,12 +898,13 @@ class PermissionGate:
             "mail-send",
             "mail-config",
             "browser-config",
+            "herdr-config",
         }:
             return "deny", "denied in plan mode (read-only)"
         # Mandatory per-action interactive confirmation for outbound email, mailbox & browser mutations,
         # and protected control-plane writes (.git/hooks, .github/workflows, mcp.json, skills/*/SKILL.md):
         # evaluated BEFORE turbo mode, session_allows, and rules.allow so nothing can bypass [Y]/[N].
-        if tier in {"mail-send", "mail-config", "browser-config"}:
+        if tier in {"mail-send", "mail-config", "browser-config", "herdr-config"}:
             return "ask", f"explicit confirmation required ({tier})"
         if tier == "workspace-write" and _is_protected_control_plane_path(subject):
             return "ask", f"ask rule: protected control-plane path ({subject})"

@@ -1,18 +1,85 @@
 @import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
 
 :root {
-  --bg-canvas: #0e1621;
-  --bg-surface: #17212b;
-  --bg-bubble-user: #2b5278;
-  --bg-bubble-bot: #182533;
+  --bg-canvas: #0b1017;
+  --bg-sidebar: #0e141d;
+  --bg-surface: #131b26;
+  --bg-surface-elevated: #182230;
+  --bg-surface-hover: rgba(148, 163, 184, 0.08);
+  --bg-input: #0d141e;
+  --bg-overlay: rgba(5, 8, 13, 0.72);
+  --bg-bubble-user: #234a73;
+  --bg-bubble-user-border: rgba(106, 178, 242, 0.28);
+  --bg-bubble-bot: #151f2c;
+  --bg-bubble-bot-border: rgba(148, 163, 184, 0.12);
+  --bg-code-header: #101824;
+  --bg-code-body: #0a1018;
   --bg-quote: rgba(226, 135, 67, 0.12);
+  --bg-badge-subtle: rgba(148, 163, 184, 0.12);
+  --text-primary: #eef2f7;
+  --text-secondary: #94a3b8;
+  --text-muted: #64748b;
+  --text-on-accent: #ffffff;
+  --text-on-user-bubble: #f8fafc;
+  --border-subtle: rgba(148, 163, 184, 0.13);
+  --border-default: rgba(148, 163, 184, 0.2);
+  --border-strong: rgba(148, 163, 184, 0.32);
+  --accent-primary: #3b82f6;
+  --accent-primary-hover: #2563eb;
+  --accent-soft: rgba(59, 130, 246, 0.14);
+  --accent-ring: rgba(96, 165, 250, 0.45);
+  --accent-text: #7cc4fa;
   --accent-quote: #e28743;
-  --accent-code: #6ab2f2;
-  --accent-link: #64b5f6;
-  --text-primary: #f1f5f9;
-  --text-secondary: #8ea1b5;
-  --text-muted: #6c7f92;
-  --border-subtle: #22303c;
+  --accent-code: #7cc4fa;
+  --accent-link: #60a5fa;
+  --shadow-card: 0 4px 20px -4px rgba(0, 0, 0, 0.38);
+  --shadow-popover: 0 12px 32px -6px rgba(0, 0, 0, 0.55);
+  --scrollbar-thumb: rgba(148, 163, 184, 0.22);
+  --scrollbar-thumb-hover: rgba(148, 163, 184, 0.42);
+  --canvas-glow-1: rgba(59, 130, 246, 0.11);
+  --canvas-glow-2: rgba(56, 189, 248, 0.06);
+  --font-scale: 1;
+}
+
+:root[data-theme="light"] {
+  --bg-canvas: #f5f7fa;
+  --bg-sidebar: #edf1f6;
+  --bg-surface: #ffffff;
+  --bg-surface-elevated: #ffffff;
+  --bg-surface-hover: rgba(15, 23, 42, 0.05);
+  --bg-input: #f8fafc;
+  --bg-overlay: rgba(15, 23, 42, 0.38);
+  --bg-bubble-user: #2563eb;
+  --bg-bubble-user-border: rgba(37, 99, 235, 0.25);
+  --bg-bubble-bot: #ffffff;
+  --bg-bubble-bot-border: rgba(15, 23, 42, 0.09);
+  --bg-code-header: #edf2f7;
+  --bg-code-body: #f8fafc;
+  --bg-quote: rgba(217, 119, 6, 0.09);
+  --bg-badge-subtle: rgba(15, 23, 42, 0.06);
+  --text-primary: #0f172a;
+  --text-secondary: #475569;
+  --text-muted: #64748b;
+  --text-on-accent: #ffffff;
+  --text-on-user-bubble: #ffffff;
+  --border-subtle: rgba(15, 23, 42, 0.09);
+  --border-default: rgba(15, 23, 42, 0.14);
+  --border-strong: rgba(15, 23, 42, 0.24);
+  --accent-primary: #2563eb;
+  --accent-primary-hover: #1d4ed8;
+  --accent-soft: rgba(37, 99, 235, 0.1);
+  --accent-ring: rgba(37, 99, 235, 0.35);
+  --accent-text: #1d4ed8;
+  --accent-quote: #d97706;
+  --accent-code: #0369a1;
+  --accent-link: #2563eb;
+  --shadow-card: 0 2px 12px -2px rgba(15, 23, 42, 0.07), 0 1px 2px rgba(15, 23, 42, 0.04);
+  --shadow-popover: 0 12px 32px -6px rgba(15, 23, 42, 0.16), 0 2px 6px rgba(15, 23, 42, 0.06);
+  --scrollbar-thumb: rgba(100, 116, 139, 0.28);
+  --scrollbar-thumb-hover: rgba(71, 85, 105, 0.48);
+  --canvas-glow-1: rgba(37, 99, 235, 0.06);
+  --canvas-glow-2: rgba(14, 165, 233, 0.05);
 }
 
 * {
@@ -31,12 +98,21 @@ body {
   -webkit-font-smoothing: antialiased;
 }
 
-/* Subtle Telegram dark chat canvas depth */
+/* Electron frameless titlebar drag helpers */
+.pa-drag-region {
+  -webkit-app-region: drag;
+}
+
+.pa-no-drag {
+  -webkit-app-region: no-drag;
+}
+
+/* Subtle layered chat canvas depth for both Dark and Light themes */
 .pa-chat-canvas {
   background-color: var(--bg-canvas);
   background-image:
-    radial-gradient(circle at 20% 0%, rgba(43, 82, 120, 0.14), transparent 45%),
-    radial-gradient(circle at 85% 95%, rgba(82, 136, 193, 0.08), transparent 40%);
+    radial-gradient(circle at 18% 0%, var(--canvas-glow-1), transparent 46%),
+    radial-gradient(circle at 86% 96%, var(--canvas-glow-2), transparent 42%);
 }
 
 @keyframes paFadeIn {
@@ -50,11 +126,41 @@ body {
   }
 }
 
-.pa-turn-enter {
-  animation: paFadeIn 160ms ease-out;
+@keyframes paScaleIn {
+  from {
+    opacity: 0;
+    transform: scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
 }
 
-/* Custom slim dark scrollbars matching Telegram Desktop */
+@keyframes paSlideDown {
+  from {
+    opacity: 0;
+    transform: translateY(-6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.pa-turn-enter {
+  animation: paFadeIn 170ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.pa-modal-enter {
+  animation: paScaleIn 160ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.pa-popover-enter {
+  animation: paSlideDown 140ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* Adaptive slim scrollbars */
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;
@@ -65,18 +171,23 @@ body {
 }
 
 ::-webkit-scrollbar-thumb {
-  background: rgba(142, 161, 181, 0.22);
+  background: var(--scrollbar-thumb);
   border-radius: 9999px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(142, 161, 181, 0.42);
+  background: var(--scrollbar-thumb-hover);
 }
 
-/* Markdown styling inside assistant bubble matching reference screenshot */
+.pa-user-text {
+  font-size: calc(14.5px * var(--font-scale, 1));
+  line-height: 1.58;
+}
+
+/* Theme-aware Markdown styling inside assistant bubble */
 .pa-markdown {
-  font-size: 14.5px;
-  line-height: 1.62;
+  font-size: calc(14.5px * var(--font-scale, 1));
+  line-height: 1.64;
   color: var(--text-primary);
   word-break: break-word;
 }
@@ -93,9 +204,9 @@ body {
 .pa-markdown h2,
 .pa-markdown h3,
 .pa-markdown h4 {
-  color: #ffffff;
+  color: var(--text-primary);
   font-weight: 600;
-  margin: 0.75em 0 0.4em;
+  margin: 0.78em 0 0.4em;
   line-height: 1.35;
 }
 
@@ -112,8 +223,8 @@ body {
 }
 
 .pa-markdown strong {
-  color: #ffffff;
-  font-weight: 600;
+  color: var(--text-primary);
+  font-weight: 650;
 }
 
 .pa-markdown a {
@@ -127,16 +238,16 @@ body {
 
 .pa-markdown :not(pre) > code {
   color: var(--accent-code);
-  background: rgba(106, 178, 242, 0.11);
+  background: var(--accent-soft);
   padding: 0.1em 0.36em;
-  border-radius: 4px;
+  border-radius: 5px;
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 0.89em;
 }
 
 .pa-markdown pre {
   margin: 0;
-  padding: 0.75rem 0.9rem;
+  padding: 0.78rem 0.95rem;
   background: transparent;
   overflow-x: auto;
 }
@@ -144,10 +255,10 @@ body {
 .pa-markdown pre code {
   background: transparent;
   padding: 0;
-  color: #dbe7f3;
+  color: var(--text-primary);
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  font-size: 12.5px;
-  line-height: 1.55;
+  font-size: calc(12.5px * var(--font-scale, 1));
+  line-height: 1.56;
 }
 
 .pa-markdown ul,
@@ -162,34 +273,45 @@ body {
 
 .pa-markdown hr {
   border: 0;
-  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  border-top: 1px solid var(--border-subtle);
   margin: 0.75em 0;
 }
 
 .pa-markdown table {
   border-collapse: collapse;
   width: 100%;
-  font-size: 13px;
+  font-size: calc(13px * var(--font-scale, 1));
 }
 
 .pa-markdown th,
 .pa-markdown td {
   border: 1px solid var(--border-subtle);
-  padding: 0.38rem 0.65rem;
+  padding: 0.4rem 0.65rem;
   text-align: left;
 }
 
 .pa-markdown th {
-  background: rgba(255, 255, 255, 0.045);
-  color: #ffffff;
+  background: var(--bg-badge-subtle);
+  color: var(--text-primary);
   font-weight: 600;
 }
 
 .pa-markdown blockquote {
   margin: 0.55em 0;
-  padding: 0.3rem 0.75rem;
+  padding: 0.35rem 0.75rem;
   border-left: 3px solid var(--accent-quote);
   background: var(--bg-quote);
   border-radius: 0 6px 6px 0;
-  color: #d6e1ec;
+  color: var(--text-secondary);
+}
+
+mark.pa-search-hit {
+  background: rgba(250, 204, 21, 0.34);
+  color: inherit;
+  border-radius: 3px;
+  padding: 0 1px;
+}
+
+:root[data-theme="light"] mark.pa-search-hit {
+  background: rgba(250, 204, 21, 0.55);
 }

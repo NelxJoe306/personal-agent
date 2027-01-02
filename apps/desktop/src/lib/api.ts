@@ -8,13 +8,21 @@ import type {
   ConnectionInfo,
   FeedKind,
   FeedsSnapshotResponse,
+  HerdrPanesResponse,
+  HerdrStatus,
   HomeDashboardData,
   HomeEmailSummary,
   McpSnapshotResponse,
+  ModelConnectionTestResult,
   ModelsResponse,
   ServerStatus,
   StoredMessage,
   UserProfile,
+  VoiceCapsuleAction,
+  VoiceConfigResponse,
+  VoicePostAction,
+  VoiceTestResult,
+  VoiceTranscribeResult,
   WakeupResponse,
   WeatherResponse,
 } from "./types";
@@ -183,6 +191,22 @@ export async function fetchModelCatalog(
 ): Promise<{ profile: string; provider: string; models: string[] }> {
   const qs = profileName ? `?profile=${encodeURIComponent(profileName)}` : "";
   return requestJson(conn, `/api/models/catalog${qs}`);
+}
+
+export async function testModelConnection(
+  conn: ConnectionInfo,
+  payload: {
+    provider: string;
+    model?: string;
+    base_url?: string;
+    api_key?: string;
+    profile_name?: string;
+  }
+): Promise<ModelConnectionTestResult> {
+  return requestJson<ModelConnectionTestResult>(conn, "/api/models/test", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
 }
 
 export async function selectModel(
@@ -560,6 +584,132 @@ export async function runBriefingJobNow(
   return requestJson(conn, `/api/feeds/briefings/${encodeURIComponent(jobId)}/run`, {
     method: "POST",
     body: JSON.stringify({}),
+  });
+}
+
+// --- Optional Herdr Plugin ---
+
+export async function fetchHerdrStatus(
+  conn: ConnectionInfo,
+  checkDaemon = false
+): Promise<HerdrStatus> {
+  const qs = checkDaemon ? "?check_daemon=1" : "";
+  return requestJson(conn, `/api/herdr/status${qs}`);
+}
+
+export async function connectHerdr(
+  conn: ConnectionInfo,
+  herdrPath = ""
+): Promise<HerdrStatus> {
+  return requestJson(conn, "/api/herdr/connect", {
+    method: "POST",
+    body: JSON.stringify({ path: herdrPath }),
+  });
+}
+
+export async function disconnectHerdr(conn: ConnectionInfo): Promise<HerdrStatus> {
+  return requestJson(conn, "/api/herdr/disconnect", {
+    method: "POST",
+    body: JSON.stringify({}),
+  });
+}
+
+export async function fetchHerdrPanes(
+  conn: ConnectionInfo,
+  includeAll = false
+): Promise<HerdrPanesResponse> {
+  const qs = includeAll ? "?include_all=1" : "";
+  return requestJson(conn, `/api/herdr/panes${qs}`);
+}
+
+export async function readHerdrPaneOutput(
+  conn: ConnectionInfo,
+  target: string,
+  lines = 120
+): Promise<{ target: string; output: string }> {
+  return requestJson(
+    conn,
+    `/api/herdr/panes/${encodeURIComponent(target)}/output?lines=${Math.max(1, Math.min(500, lines))}`
+  );
+}
+
+export async function sendHerdrPaneInput(
+  conn: ConnectionInfo,
+  target: string,
+  text: string
+): Promise<{ ok: boolean; target: string; output: string }> {
+  return requestJson(conn, `/api/herdr/panes/${encodeURIComponent(target)}/send`, {
+    method: "POST",
+    body: JSON.stringify({ text }),
+  });
+}
+
+export async function killHerdrPane(
+  conn: ConnectionInfo,
+  target: string
+): Promise<{ ok: boolean; target: string; output: string }> {
+  return requestJson(conn, `/api/herdr/panes/${encodeURIComponent(target)}/kill`, {
+    method: "POST",
+    body: JSON.stringify({}),
+  });
+}
+
+// --- Voice Input (Stage 1 & Stage 2) ---
+
+export async function fetchVoiceConfig(conn: ConnectionInfo): Promise<VoiceConfigResponse> {
+  return requestJson(conn, "/api/voice/config");
+}
+
+export async function saveVoiceConfig(
+  conn: ConnectionInfo,
+  payload: {
+    enabled?: boolean;
+    preset?: string;
+    base_url?: string;
+    model?: string;
+    api_key?: string;
+    clear_api_key?: boolean;
+    reuse_profile_key?: boolean;
+    language?: string;
+    polish_enabled?: boolean;
+    post_action?: VoicePostAction;
+    capsule_action?: VoiceCapsuleAction;
+  }
+): Promise<VoiceConfigResponse> {
+  return requestJson(conn, "/api/voice/config", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function testVoiceConnection(
+  conn: ConnectionInfo,
+  payload: {
+    preset?: string;
+    base_url?: string;
+    model?: string;
+    api_key?: string;
+    reuse_profile_key?: boolean;
+    language?: string;
+  } = {}
+): Promise<VoiceTestResult> {
+  return requestJson(conn, "/api/voice/test", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function transcribeVoiceAudio(
+  conn: ConnectionInfo,
+  payload: {
+    audio_base64: string;
+    filename?: string;
+    polish?: boolean;
+  }
+): Promise<VoiceTranscribeResult> {
+  return requestJson(conn, "/api/voice/transcribe", {
+    method: "POST",
+    body: JSON.stringify(payload),
   });
 }
 

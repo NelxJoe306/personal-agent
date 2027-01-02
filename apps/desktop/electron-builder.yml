@@ -1,0 +1,44 @@
+appId: com.personalagent.pirobot
+productName: Piro-bot
+copyright: Copyright (c) 2026 Piro-bot
+artifactName: "Piro-bot-${version}-portable-win-${arch}.${ext}"
+
+directories:
+  buildResources: assets
+  output: release
+
+files:
+  - out/**/*
+  - electron/**/*
+  - assets/icon.png
+  - package.json
+
+extraResources:
+  - from: resources/backend
+    to: backend
+    filter:
+      - "**/*"
+
+win:
+  icon: assets/icon.ico
+  target:
+    - target: nsis
+      arch:
+        - x64
+    - target: zip
+      arch:
+        - x64
+
+nsis:
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: Piro-bot
+  installerLanguages:
+    - zh_CN
+    - en_US
+  language: "2052"
+  artifactName: "Piro-bot-Setup-${version}-win-${arch}.${ext}"
+  deleteAppDataOnUninstall: false

@@ -169,7 +169,7 @@ export function BotAvatar({
       )}
 
       {pinned && (
-        <span className="absolute -bottom-0.5 -right-0.5 flex h-4 w-4 items-center justify-center rounded-full bg-amber-500 text-white shadow ring-2 ring-[#17212b]">
+        <span className="absolute -bottom-0.5 -right-0.5 flex h-4 w-4 items-center justify-center rounded-full bg-amber-500 text-white shadow ring-2 ring-[var(--bg-sidebar)]">
           <Star className="h-2.5 w-2.5 fill-current" />
         </span>
       )}

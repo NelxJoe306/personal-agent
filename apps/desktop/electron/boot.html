@@ -1,0 +1,337 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Piro-bot</title>
+  <style>
+    :root {
+      --bg: #0b1017;
+      --surface: #131b26;
+      --border: rgba(148, 163, 184, 0.16);
+      --text: #eef2f7;
+      --text-sec: #94a3b8;
+      --text-muted: #64748b;
+      --accent: #3b82f6;
+      --accent-hover: #2563eb;
+      --accent-soft: rgba(59, 130, 246, 0.14);
+      --warn-bg: rgba(245, 158, 11, 0.12);
+      --warn-border: rgba(245, 158, 11, 0.35);
+      --warn-text: #fbbf24;
+      --code-bg: #0a1018;
+    }
+    :root[data-theme="light"] {
+      --bg: #f5f7fa;
+      --surface: #ffffff;
+      --border: rgba(15, 23, 42, 0.12);
+      --text: #0f172a;
+      --text-sec: #475569;
+      --text-muted: #64748b;
+      --accent: #2563eb;
+      --accent-hover: #1d4ed8;
+      --accent-soft: rgba(37, 99, 235, 0.1);
+      --warn-bg: rgba(245, 158, 11, 0.1);
+      --warn-border: rgba(217, 119, 6, 0.35);
+      --warn-text: #b45309;
+      --code-bg: #f1f5f9;
+    }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      -webkit-font-smoothing: antialiased;
+    }
+    .drag-bar {
+      position: fixed;
+      inset: 0 0 auto 0;
+      height: 42px;
+      -webkit-app-region: drag;
+    }
+    .wrap {
+      height: 100%;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+      background:
+        radial-gradient(circle at 20% 0%, var(--accent-soft), transparent 45%),
+        var(--bg);
+    }
+    .card {
+      width: 100%;
+      max-width: 460px;
+      text-align: center;
+    }
+    .card.error {
+      text-align: left;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 20px;
+      padding: 24px;
+      box-shadow: 0 18px 40px -12px rgba(0, 0, 0, 0.45);
+    }
+    .logo {
+      width: 68px;
+      height: 68px;
+      margin: 0 auto 18px;
+      border-radius: 20px;
+      background: linear-gradient(180deg, #162740 0%, #0a121e 100%);
+      border: 1px solid rgba(96, 165, 250, 0.28);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      box-shadow: 0 10px 28px -8px rgba(37, 99, 235, 0.42);
+      animation: float 2.4s ease-in-out infinite;
+    }
+    @keyframes float {
+      0%, 100% { transform: translateY(0); }
+      50% { transform: translateY(-4px); }
+    }
+    .mascot {
+      width: 38px;
+      height: 36px;
+      border-radius: 50%;
+      background: #3b82f6;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      transform: rotate(-8deg);
+    }
+    .eye {
+      width: 5px;
+      height: 12px;
+      border-radius: 99px;
+      background: #f8fafc;
+    }
+    h1 {
+      margin: 0;
+      font-size: 18px;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+    }
+    .sub {
+      margin: 8px 0 0;
+      font-size: 13px;
+      color: var(--text-sec);
+      line-height: 1.55;
+    }
+    .spinner-row {
+      margin-top: 20px;
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 14px;
+      border-radius: 999px;
+      background: var(--accent-soft);
+      color: var(--text-sec);
+      font-size: 12px;
+    }
+    .dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--accent);
+      animation: pulse 1.2s ease-in-out infinite;
+    }
+    .dot:nth-child(2) { animation-delay: 0.2s; }
+    .dot:nth-child(3) { animation-delay: 0.4s; }
+    @keyframes pulse {
+      0%, 80%, 100% { opacity: 0.35; transform: scale(0.85); }
+      40% { opacity: 1; transform: scale(1.1); }
+    }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--warn-text);
+      background: var(--warn-bg);
+      border: 1px solid var(--warn-border);
+      padding: 3px 10px;
+      border-radius: 999px;
+      margin-bottom: 12px;
+    }
+    ul.hints {
+      margin: 14px 0 0;
+      padding-left: 18px;
+      font-size: 12.5px;
+      color: var(--text-sec);
+      line-height: 1.65;
+    }
+    .actions {
+      margin-top: 18px;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+    button {
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--text);
+      border-radius: 10px;
+      padding: 8px 14px;
+      font-size: 12.5px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: background 140ms ease, border-color 140ms ease;
+    }
+    button:hover { border-color: var(--accent); }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    button.primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #ffffff;
+    }
+    button.primary:hover { background: var(--accent-hover); }
+    details {
+      margin-top: 16px;
+      border-top: 1px solid var(--border);
+      padding-top: 12px;
+    }
+    summary {
+      font-size: 12px;
+      color: var(--text-muted);
+      cursor: pointer;
+      user-select: none;
+    }
+    pre {
+      margin: 10px 0 0;
+      padding: 10px 12px;
+      border-radius: 10px;
+      background: var(--code-bg);
+      border: 1px solid var(--border);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 11px;
+      color: var(--text-sec);
+      max-height: 160px;
+      overflow: auto;
+      white-space: pre-wrap;
+      word-break: break-all;
+    }
+    .hidden { display: none !important; }
+  </style>
+</head>
+<body>
+  <div class="drag-bar"></div>
+  <div class="wrap">
+    <!-- Loading View -->
+    <div id="bootView" class="card">
+      <div class="logo">
+        <div class="mascot">
+          <div class="eye"></div>
+          <div class="eye"></div>
+        </div>
+      </div>
+      <h1>Piro-bot</h1>
+      <p id="bootMsg" class="sub">正在唤醒本地引擎，请稍候…</p>
+      <div class="spinner-row">
+        <span class="dot"></span>
+        <span class="dot"></span>
+        <span class="dot"></span>
+      </div>
+    </div>
+
+    <!-- Error / Recovery View -->
+    <div id="errView" class="card error hidden">
+      <div class="badge">启动异常</div>
+      <h1 id="errTitle">本地引擎启动遇到问题</h1>
+      <p id="errSummary" class="sub">后台服务未能正常初始化。</p>
+      <ul id="errHints" class="hints"></ul>
+      <div class="actions">
+        <button id="retryBtn" class="primary" type="button">重试启动</button>
+        <button id="resetBtn" type="button">重置配置并重试</button>
+        <button id="dataDirBtn" type="button">打开数据目录</button>
+      </div>
+      <details>
+        <summary>查看技术日志</summary>
+        <pre id="rawLog"></pre>
+      </details>
+    </div>
+  </div>
+
+  <script>
+    (function () {
+      try {
+        var raw = window.localStorage.getItem("pa_desktop_prefs_v1");
+        var prefs = raw ? JSON.parse(raw) : {};
+        var pref = prefs.theme === "light" || prefs.theme === "system" ? prefs.theme : "dark";
+        var dark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+        var resolved = pref === "system" ? (dark ? "dark" : "light") : pref;
+        document.documentElement.dataset.theme = resolved;
+      } catch (e) {}
+
+      var bootView = document.getElementById("bootView");
+      var errView = document.getElementById("errView");
+      var bootMsg = document.getElementById("bootMsg");
+      var errTitle = document.getElementById("errTitle");
+      var errSummary = document.getElementById("errSummary");
+      var errHints = document.getElementById("errHints");
+      var rawLog = document.getElementById("rawLog");
+      var retryBtn = document.getElementById("retryBtn");
+      var resetBtn = document.getElementById("resetBtn");
+      var dataDirBtn = document.getElementById("dataDirBtn");
+
+      function render(state) {
+        if (!state || state.phase === "booting") {
+          errView.classList.add("hidden");
+          bootView.classList.remove("hidden");
+          bootMsg.textContent = (state && state.message) || "正在唤醒本地引擎，请稍候…";
+          retryBtn.disabled = false;
+          resetBtn.disabled = false;
+          return;
+        }
+        bootView.classList.add("hidden");
+        errView.classList.remove("hidden");
+        var d = state.diagnosis || {};
+        errTitle.textContent = d.title || "本地引擎启动遇到问题";
+        errSummary.textContent = d.summary || "后台服务未能正常初始化。";
+        errHints.innerHTML = "";
+        (d.hints || []).forEach(function (text) {
+          var li = document.createElement("li");
+          li.textContent = text;
+          errHints.appendChild(li);
+        });
+        rawLog.textContent = state.rawError || "无详细信息";
+        retryBtn.disabled = false;
+        resetBtn.disabled = false;
+        resetBtn.style.display = d.canResetConfig === false ? "none" : "";
+      }
+
+      if (window.paDesktop) {
+        if (window.paDesktop.onBootState) {
+          window.paDesktop.onBootState(render);
+        }
+        if (window.paDesktop.getBootState) {
+          window.paDesktop.getBootState().then(render).catch(function () {});
+        }
+      }
+
+      retryBtn.addEventListener("click", function () {
+        retryBtn.disabled = true;
+        resetBtn.disabled = true;
+        render({ phase: "booting", message: "正在重新启动本地引擎…" });
+        window.paDesktop && window.paDesktop.retryBackend && window.paDesktop.retryBackend();
+      });
+
+      resetBtn.addEventListener("click", function () {
+        retryBtn.disabled = true;
+        resetBtn.disabled = true;
+        render({ phase: "booting", message: "正在备份旧配置并恢复默认启动…" });
+        window.paDesktop && window.paDesktop.resetCorruptConfig && window.paDesktop.resetCorruptConfig();
+      });
+
+      dataDirBtn.addEventListener("click", function () {
+        window.paDesktop && window.paDesktop.openDataDir && window.paDesktop.openDataDir();
+      });
+    })();
+  </script>
+</body>
+</html>

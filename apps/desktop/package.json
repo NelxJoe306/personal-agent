@@ -10,7 +10,9 @@
     "typecheck": "tsc --noEmit",
     "test": "tsx --test src/lib/__tests__/*.test.ts",
     "electron:dev": "electron . --dev",
-    "electron:start": "electron ."
+    "electron:start": "electron .",
+    "dist:dir": "npx --yes electron-builder@25 --dir --x64 --config electron-builder.yml",
+    "dist:win": "npx --yes electron-builder@25 --win --x64 --config electron-builder.yml"
   },
   "dependencies": {
     "lucide-react": "^0.511.0",

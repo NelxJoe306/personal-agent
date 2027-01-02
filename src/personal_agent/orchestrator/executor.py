@@ -123,10 +123,14 @@ class SubprocessCodingExecutor:
         self.python_executable = python_executable or sys.executable
 
     def build_command(self, handle: WorktreeHandle, *, emit_events: bool = True) -> list[str]:
-        argv = [
-            self.python_executable,
-            "-m",
-            "personal_agent.cli",
+        is_frozen_self = bool(getattr(sys, "frozen", False)) and (
+            self.python_executable == sys.executable
+        )
+        if is_frozen_self:
+            argv = [self.python_executable]
+        else:
+            argv = [self.python_executable, "-m", "personal_agent.cli"]
+        argv.extend([
             "--print",
             "-",
             "--cwd",
@@ -136,7 +140,7 @@ class SubprocessCodingExecutor:
             "--allow-shell",
             "--sandbox",
             self.sandbox_mode,
-        ]
+        ])
         if emit_events:
             argv.append("--emit-events")
         if self.sandbox_mode == "docker" and self.docker_image:
