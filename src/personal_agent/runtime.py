@@ -53,6 +53,13 @@ from .extensions import (
 )
 from .feeds import FeedsStore
 from .harness import ContextHarness
+from .herdr import (
+    HerdrAdapter,
+    HerdrConfig,
+    HerdrStatus,
+    is_inside_herdr,
+    schedule_herdr_state_report,
+)
 from .mail import (
     MailAdapter,
     MailConfig,
@@ -160,6 +167,7 @@ class AgentRuntime(_RuntimeMemoryAndFilesMixin):
         mail_config: MailConfig | None = None,
         mail_adapters: dict[str, MailAdapter] | None = None,
         browser_registry: BrowserRegistry | None = None,
+        herdr_adapter: HerdrAdapter | None = None,
     ) -> None:
         self.cwd = cwd.resolve()
         self.paths = paths or AgentPaths()
@@ -186,6 +194,10 @@ class AgentRuntime(_RuntimeMemoryAndFilesMixin):
         self._browser_status_cache: dict[tuple[str, BrowserConfig | None], BrowserStatus] = {}
         if self.config.browser is not None and self.config.browser.binary_dir:
             ensure_binary_dir_on_path(self.config.browser.binary_dir)
+        self.herdr_adapter: HerdrAdapter = herdr_adapter or HerdrAdapter()
+        self._herdr_status_cache: dict[HerdrConfig | None, HerdrStatus] = {}
+        if self.config.herdr is not None and self.config.herdr.binary_dir:
+            ensure_binary_dir_on_path(self.config.herdr.binary_dir)
         self.store = SQLiteSessionStore(self.paths.database_path, workspace=self.cwd)
         self.orchestrator_store: OrchestratorStore = orchestrator_store or OrchestratorStore(
             self.paths.orchestrator_db_path
@@ -552,7 +564,53 @@ class AgentRuntime(_RuntimeMemoryAndFilesMixin):
             sp = config.browser.skill_path.strip()
             if sp not in paths:
                 paths.append(sp)
+        if config.herdr is not None and config.herdr.skill_path.strip():
+            hsp = config.herdr.skill_path.strip()
+            if hsp not in paths:
+                paths.append(hsp)
         return paths
+
+    def invalidate_herdr_status_cache(self) -> None:
+        self._herdr_status_cache.clear()
+
+    def probe_herdr_status(
+        self, *, force_refresh: bool = False, check_daemon: bool = False
+    ) -> HerdrStatus:
+        cache_key = self.config.herdr
+        if not force_refresh and not check_daemon:
+            cached = self._herdr_status_cache.get(cache_key)
+            if cached is not None:
+                return cached
+        status = self.herdr_adapter.probe(self.config.herdr, check_daemon=check_daemon)
+        if not check_daemon:
+            self._herdr_status_cache[cache_key] = status
+        return status
+
+    def connect_herdr(self, herdr_cfg: HerdrConfig) -> HerdrStatus:
+        def _apply(cfg: AppConfig) -> bool:
+            cfg.herdr = herdr_cfg
+            return True
+
+        self.config = update_config(self.paths, _apply, initial=self.config)
+        self.invalidate_herdr_status_cache()
+        if herdr_cfg.binary_dir:
+            ensure_binary_dir_on_path(herdr_cfg.binary_dir)
+        self.skills_ext.set_extra_skill_paths(self._configured_extra_skill_paths(self.config))
+        self.skills_ext.reload()
+        self._rebuild_agent_tools()
+        return self.probe_herdr_status(force_refresh=True)
+
+    def disconnect_herdr(self) -> HerdrStatus:
+        def _clear(cfg: AppConfig) -> bool:
+            cfg.herdr = None
+            return True
+
+        self.config = update_config(self.paths, _clear, initial=self.config)
+        self.invalidate_herdr_status_cache()
+        self.skills_ext.set_extra_skill_paths(self._configured_extra_skill_paths(self.config))
+        self.skills_ext.reload()
+        self._rebuild_agent_tools()
+        return self.probe_herdr_status(force_refresh=True)
 
     def invalidate_browser_status_cache(self) -> None:
         self._browser_status_cache.clear()
@@ -715,7 +773,18 @@ class AgentRuntime(_RuntimeMemoryAndFilesMixin):
         )
 
     def set_approval_handler(self, handler: ApprovalHandler | None) -> None:
-        self.permissions.approval_handler = handler
+        if handler is None or not is_inside_herdr():
+            self.permissions.approval_handler = handler
+            return
+
+        async def _wrapped_approval(req: Any) -> Any:
+            schedule_herdr_state_report("blocked")
+            try:
+                return await handler(req)
+            finally:
+                schedule_herdr_state_report("working" if self._prompt_running else "idle")
+
+        self.permissions.approval_handler = _wrapped_approval
 
     def set_permission_mode(self, mode: str, *, persist: bool = False) -> PermissionMode:
         validated = validate_permission_mode(mode)
@@ -1119,10 +1188,12 @@ class AgentRuntime(_RuntimeMemoryAndFilesMixin):
             raise RuntimeError("当前已有请求正在运行。")
         self._prompt_running = True
         self.last_persisted_assistant_id = ""
+        schedule_herdr_state_report("working")
         try:
             return await self._prompt(text)
         finally:
             self._prompt_running = False
+            schedule_herdr_state_report("idle")
 
     def steer(self, text: str) -> bool:
         """Inject a mid-turn steering message into an actively running agent turn without aborting it."""
@@ -1171,16 +1242,21 @@ class AgentRuntime(_RuntimeMemoryAndFilesMixin):
             reloaded_cfg = load_config(self.paths)
             self.config.extra_skill_paths = list(reloaded_cfg.extra_skill_paths)
             self.config.browser = reloaded_cfg.browser
+            self.config.herdr = reloaded_cfg.herdr
             self.config.allow_fake_ip = reloaded_cfg.allow_fake_ip
             self.config.weather_cities = list(reloaded_cfg.weather_cities)
             if reloaded_cfg.browser is not None and reloaded_cfg.browser.binary_dir:
                 ensure_binary_dir_on_path(reloaded_cfg.browser.binary_dir)
+            if reloaded_cfg.herdr is not None and reloaded_cfg.herdr.binary_dir:
+                ensure_binary_dir_on_path(reloaded_cfg.herdr.binary_dir)
             self.skills_ext.set_extra_skill_paths(self._configured_extra_skill_paths(reloaded_cfg))
         else:
             self.config.extra_skill_paths = []
             self.config.browser = None
+            self.config.herdr = None
             self.skills_ext.set_extra_skill_paths(())
         self.invalidate_browser_status_cache()
+        self.invalidate_herdr_status_cache()
         skills, prompts, skill_diags = self.skills_ext.reload()
         statuses = await self.mcp_ext.reload() if self._owns_mcp_ext else list(self.mcp_ext.statuses)
         self._rebuild_agent_tools()

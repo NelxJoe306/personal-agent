@@ -17,6 +17,7 @@ from urllib.parse import SplitResult, urlsplit
 from uuid import UUID, uuid4
 
 import httpx
+from pi_python.models import ModelCatalog, ModelInfo
 from pi_python.providers import (
     AnthropicProvider,
     DeepSeekProvider,
@@ -25,7 +26,13 @@ from pi_python.providers import (
 )
 
 from .browser.base import BrowserConfig
+from .herdr.base import HerdrConfig
 from .paths import AgentPaths
+from .voice.base import (
+    VOICE_CAPSULE_ACTIONS,
+    VOICE_POST_ACTIONS,
+    VoiceConfig,
+)
 from .permissions import PERMISSION_MODES
 from .provider_router import FailoverProvider, ProviderTarget
 from .runtime_ext import RuntimeTimeouts
@@ -38,6 +45,7 @@ ThinkingLevel = Literal["off", "minimal", "low", "medium", "high"]
 
 THINKING_LEVELS: tuple[ThinkingLevel, ...] = ("off", "minimal", "low", "medium", "high")
 CONFIG_SCHEMA_VERSION = 2
+VOICE_CREDENTIAL_KEY = "__pa_voice_api_key__"
 
 
 def validate_thinking_level(level: str) -> ThinkingLevel:
@@ -150,6 +158,8 @@ class AppConfig:
     timeouts: RuntimeTimeouts = field(default_factory=RuntimeTimeouts)
     extra_skill_paths: list[str] = field(default_factory=list)
     browser: BrowserConfig | None = None
+    herdr: HerdrConfig | None = None
+    voice: VoiceConfig | None = None
     permission_mode: str = ""
     allow_fake_ip: bool = False
     weather_cities: list[WeatherCityConfig] = field(default_factory=list)
@@ -350,6 +360,46 @@ def _parse_browser_config(raw: Any) -> BrowserConfig | None:
     return BrowserConfig(adapter=adapter, skill_path=skill_path, binary_dir=binary_dir)
 
 
+def _parse_herdr_config(raw: Any) -> HerdrConfig | None:
+    if not isinstance(raw, dict):
+        return None
+    binary_dir = str(raw.get("binary_dir", "")).strip()
+    hc_path = str(raw.get("hc_path", "")).strip()
+    herdr_path = str(raw.get("herdr_path", "")).strip()
+    skill_path = str(raw.get("skill_path", "")).strip()
+    cfg = HerdrConfig(
+        binary_dir=binary_dir,
+        hc_path=hc_path,
+        herdr_path=herdr_path,
+        skill_path=skill_path,
+    )
+    return cfg if cfg.is_configured else None
+
+
+def _parse_voice_config(raw: Any, *, secret_key: str = "") -> VoiceConfig | None:
+    if not isinstance(raw, dict):
+        return None
+    inline_key = str(raw.get("api_key", "")).strip()
+    post_action = str(raw.get("post_action", "fill")).strip().lower()
+    if post_action not in VOICE_POST_ACTIONS:
+        post_action = "fill"
+    capsule_action = str(raw.get("capsule_action", "chief_send")).strip().lower()
+    if capsule_action not in VOICE_CAPSULE_ACTIONS:
+        capsule_action = "chief_send"
+    return VoiceConfig(
+        enabled=bool(raw.get("enabled", False)),
+        preset=str(raw.get("preset", "siliconflow")).strip() or "siliconflow",
+        base_url=str(raw.get("base_url", "https://api.siliconflow.cn/v1")).strip(),
+        model=str(raw.get("model", "FunAudioLLM/SenseVoiceSmall")).strip(),
+        api_key=secret_key or inline_key,
+        reuse_profile_key=bool(raw.get("reuse_profile_key", True)),
+        language=str(raw.get("language", "zh")).strip() or "zh",
+        polish_enabled=bool(raw.get("polish_enabled", True)),
+        post_action=post_action,  # type: ignore[arg-type]
+        capsule_action=capsule_action,  # type: ignore[arg-type]
+    )
+
+
 def _parse_permission_mode(raw: Any) -> str:
     if not isinstance(raw, str):
         return ""
@@ -385,6 +435,10 @@ def _load_config_file(path: Path, paths: AgentPaths, *, legacy_credentials: bool
     timeouts = _parse_timeouts(raw.get("timeouts"))
     extra_skill_paths = _parse_extra_skill_paths(raw.get("extra_skill_paths"))
     browser_cfg = _parse_browser_config(raw.get("browser"))
+    herdr_cfg = _parse_herdr_config(raw.get("herdr"))
+    voice_cfg = _parse_voice_config(
+        raw.get("voice"), secret_key=secrets.get(VOICE_CREDENTIAL_KEY, "")
+    )
     perm_mode = _parse_permission_mode(raw.get("permission_mode"))
     allow_fake_ip = bool(raw.get("allow_fake_ip", False))
     weather_cities = _parse_weather_cities(raw.get("weather_cities"))
@@ -405,6 +459,8 @@ def _load_config_file(path: Path, paths: AgentPaths, *, legacy_credentials: bool
             timeouts=timeouts,
             extra_skill_paths=extra_skill_paths,
             browser=browser_cfg,
+            herdr=herdr_cfg,
+            voice=voice_cfg,
             permission_mode=perm_mode,
             allow_fake_ip=allow_fake_ip,
             weather_cities=weather_cities,
@@ -421,6 +477,8 @@ def _load_config_file(path: Path, paths: AgentPaths, *, legacy_credentials: bool
             timeouts=timeouts,
             extra_skill_paths=extra_skill_paths,
             browser=browser_cfg,
+            herdr=herdr_cfg,
+            voice=voice_cfg,
             permission_mode=perm_mode,
             allow_fake_ip=allow_fake_ip,
             weather_cities=weather_cities,
@@ -431,6 +489,8 @@ def _load_config_file(path: Path, paths: AgentPaths, *, legacy_credentials: bool
         timeouts=timeouts,
         extra_skill_paths=extra_skill_paths,
         browser=browser_cfg,
+        herdr=herdr_cfg,
+        voice=voice_cfg,
         permission_mode=perm_mode,
         allow_fake_ip=allow_fake_ip,
         weather_cities=weather_cities,
@@ -499,7 +559,6 @@ def _snapshot_config(config: AppConfig, paths: AgentPaths) -> dict[str, Any]:
         profiles[name] = data
 
     snapshot = uuid4().hex
-    _atomic_json(_credential_snapshot_path(paths, snapshot), secrets)
     payload: dict[str, Any] = {
         "schema_version": CONFIG_SCHEMA_VERSION,
         "active_profile": config.active_profile,
@@ -511,6 +570,15 @@ def _snapshot_config(config: AppConfig, paths: AgentPaths) -> dict[str, Any]:
         payload["extra_skill_paths"] = _parse_extra_skill_paths(config.extra_skill_paths)
     if config.browser is not None and config.browser.is_configured:
         payload["browser"] = asdict(config.browser)
+    if config.herdr is not None and config.herdr.is_configured:
+        payload["herdr"] = asdict(config.herdr)
+    if config.voice is not None:
+        voice_data = asdict(config.voice)
+        voice_key = str(voice_data.pop("api_key", "")).strip()
+        if voice_key:
+            secrets[VOICE_CREDENTIAL_KEY] = voice_key
+        payload["voice"] = voice_data
+    _atomic_json(_credential_snapshot_path(paths, snapshot), secrets)
     clean_mode = _parse_permission_mode(config.permission_mode)
     if clean_mode:
         payload["permission_mode"] = clean_mode
@@ -600,24 +668,70 @@ def build_provider_and_model(profile: ModelProfile) -> tuple[Any, Any]:
         raise ValueError(f"Missing API key for {profile.provider} (set in /setup or {env_var})")
 
     if profile.provider == "deepseek":
-        provider = DeepSeekProvider(
+        resolved_base_url = base_url or PROVIDER_DEFAULTS["deepseek"]["base_url"]
+        if ModelCatalog.bundled().get("deepseek", model_id) is not None:
+            provider = DeepSeekProvider(
+                api_key=api_key,
+                base_url=resolved_base_url,
+            )
+            return provider, model_id
+        # `deepseek-chat` / `deepseek-reasoner` (and custom DeepSeek model IDs) are not in
+        # pi_python's Responses API catalog; route them through DeepSeek's Chat Completions API.
+        provider = OpenAICompletionsProvider(
+            base_url=resolved_base_url,
+            name="deepseek",
             api_key=api_key,
-            base_url=base_url or PROVIDER_DEFAULTS["deepseek"]["base_url"],
         )
-        return provider, model_id
+        model = provider.model(
+            model_id,
+            context_window=max(4096, profile.context_window),
+            max_tokens=max(256, profile.max_tokens),
+            reasoning=(
+                validate_thinking_level(profile.thinking_level) != "off"
+                or "reasoner" in model_id.lower()
+            ),
+            input=("text",),
+        )
+        return provider, model
 
     if profile.provider == "openai":
+        resolved_base_url = base_url or PROVIDER_DEFAULTS["openai"]["base_url"]
         provider = OpenAIProvider(
             api_key=api_key,
-            base_url=base_url or PROVIDER_DEFAULTS["openai"]["base_url"],
+            base_url=resolved_base_url,
         )
+        if provider.catalog.get(provider.name, model_id) is None:
+            return provider, ModelInfo(
+                id=model_id,
+                provider=provider.name,
+                api=provider.api,
+                name=model_id,
+                context_window=max(4096, profile.context_window),
+                max_tokens=max(256, profile.max_tokens),
+                reasoning=validate_thinking_level(profile.thinking_level) != "off",
+                input=("text", "image"),
+                base_url=resolved_base_url,
+            )
         return provider, model_id
 
     if profile.provider == "anthropic":
+        resolved_base_url = base_url or PROVIDER_DEFAULTS["anthropic"]["base_url"]
         provider = AnthropicProvider(
             api_key=api_key,
-            base_url=base_url or PROVIDER_DEFAULTS["anthropic"]["base_url"],
+            base_url=resolved_base_url,
         )
+        if provider.catalog.get(provider.name, model_id) is None:
+            return provider, ModelInfo(
+                id=model_id,
+                provider=provider.name,
+                api=provider.api,
+                name=model_id,
+                context_window=max(4096, profile.context_window),
+                max_tokens=max(256, profile.max_tokens),
+                reasoning=validate_thinking_level(profile.thinking_level) != "off",
+                input=("text", "image"),
+                base_url=resolved_base_url,
+            )
         return provider, model_id
 
     raise ValueError(f"Unsupported provider: {profile.provider}")

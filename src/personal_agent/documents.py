@@ -10,6 +10,8 @@ from pathlib import Path
 from pi_python import ImageContent, TextContent, ToolResult
 
 from .storage.blobs import LocalBlobStore
+from .voice.base import AUDIO_EXTENSIONS, MAX_AUDIO_BYTES
+from .voice.service import detect_audio_mime
 from .web_tools import wrap_untrusted_envelope
 
 MAX_IMAGE_BYTES = 5 * 1024 * 1024  # 5 MiB cap per image
@@ -32,7 +34,9 @@ MAX_DOC_CHARS = 32_000
 IMAGE_EXTENSIONS: frozenset[str] = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif"})
 OFFICE_EXTENSIONS: frozenset[str] = frozenset({".docx", ".pptx", ".xlsx"})
 PDF_EXTENSIONS: frozenset[str] = frozenset({".pdf"})
-RICH_DOCUMENT_EXTENSIONS: frozenset[str] = IMAGE_EXTENSIONS | OFFICE_EXTENSIONS | PDF_EXTENSIONS
+RICH_DOCUMENT_EXTENSIONS: frozenset[str] = (
+    IMAGE_EXTENSIONS | OFFICE_EXTENSIONS | PDF_EXTENSIONS | AUDIO_EXTENSIONS
+)
 
 
 def max_bytes_for_extension(ext: str) -> int | None:
@@ -43,7 +47,35 @@ def max_bytes_for_extension(ext: str) -> int | None:
         return MAX_OFFICE_BYTES
     if lower in PDF_EXTENSIONS:
         return MAX_PDF_BYTES
+    if lower in AUDIO_EXTENSIONS:
+        return MAX_AUDIO_BYTES
     return None
+
+
+def parsed_cache_key(ext: str, raw: bytes) -> str:
+    digest = hashlib.sha256(f"{ext.lower()}\0".encode("utf-8") + raw).hexdigest()
+    return f"parsed/{digest[:2]}/{digest}.md"
+
+
+def write_parsed_cache(blobs: LocalBlobStore, key: str, markdown_text: str) -> None:
+    """Atomically store converted/transcribed Markdown in LocalBlobStore."""
+    import os
+    import tempfile
+
+    dest = blobs._resolve_key(key)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{dest.name}-", dir=dest.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(markdown_text)
+            handle.flush()
+        os.replace(tmp_name, dest)
+    finally:
+        if os.path.exists(tmp_name):
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
 
 
 def check_rich_document_size(size_bytes: int, *, filename: str, label: str) -> None:
@@ -437,6 +469,25 @@ def read_rich_document(
             blobs=blobs if register_screenshot_artifact else None,
         )
 
+    if ext in AUDIO_EXTENSIONS:
+        if detect_audio_mime(raw, filename) is None:
+            raise ValueError(f"Audio file '{label}' has invalid or unsupported audio content.")
+        cached_audio_key = parsed_cache_key(ext, raw)
+        if blobs is not None and blobs.exists(cached_audio_key):
+            try:
+                cached_md = blobs.get_text(cached_audio_key)
+                return _paginate_markdown(
+                    cached_md, label=label, offset=offset, limit=limit, max_chars=max_chars
+                )
+            except Exception:
+                pass
+        notice = (
+            f"# 音频附件：{label}\n\n"
+            "该音频尚未转写。请在桌面端「设置 -> 语音输入」中启用语音转写服务后重新上传，"
+            "即可自动完成转写并供对话和记忆检索使用。"
+        )
+        return _paginate_markdown(notice, label=label, offset=offset, limit=limit, max_chars=max_chars)
+
     if ext in PDF_EXTENSIONS:
         if as_images:
             return _render_pdf_pages_as_images(raw, label=label, pages=pages)
@@ -447,8 +498,7 @@ def read_rich_document(
     _validate_office_zip(raw, label=label)
 
     # Cache converted Markdown in LocalBlobStore by sha256 to avoid repeated XML parsing
-    cache_key_bytes = hashlib.sha256(f"{ext}\0".encode("utf-8") + raw).hexdigest()
-    cached_key = f"parsed/{cache_key_bytes[:2]}/{cache_key_bytes}.md"
+    cached_key = parsed_cache_key(ext, raw)
     markdown_text: str | None = None
     if blobs is not None and blobs.exists(cached_key):
         try:
@@ -467,23 +517,7 @@ def read_rich_document(
             return None
         if blobs is not None:
             try:
-                import os
-                import tempfile
-
-                dest = blobs._resolve_key(cached_key)
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                fd, tmp_name = tempfile.mkstemp(prefix=f".{dest.name}-", dir=dest.parent)
-                try:
-                    with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                        handle.write(markdown_text)
-                        handle.flush()
-                    os.replace(tmp_name, dest)
-                finally:
-                    if os.path.exists(tmp_name):
-                        try:
-                            os.unlink(tmp_name)
-                        except OSError:
-                            pass
+                write_parsed_cache(blobs, cached_key, markdown_text)
             except Exception:
                 pass
 

@@ -509,11 +509,179 @@ export interface SystemLocationResult {
   error?: string;
 }
 
+export interface ModelConnectionTestResult {
+  ok: boolean;
+  code: string;
+  latency_ms: number;
+  message: string;
+  hint: string;
+  suggest_proxy_compat?: boolean;
+  model_count?: number;
+  model_matched?: boolean | null;
+  sample_models?: string[];
+}
+
+export interface WorkspaceInfoResult {
+  currentWorkspace: string;
+  suggestedDefaultWorkspace: string;
+}
+
+export interface WorkspacePickResult {
+  canceled: boolean;
+  path: string;
+}
+
+export interface WorkspaceSwitchResult {
+  ok: boolean;
+  connection?: ConnectionInfo;
+  error?: string;
+}
+
+export interface AppSystemSettings {
+  openAtLogin: boolean;
+  startMinimizedToTray: boolean;
+  dataDir: string;
+  appVersion: string;
+  isPackaged: boolean;
+}
+
+export interface BootStatePayload {
+  phase: "booting" | "ready" | "error";
+  message?: string;
+  diagnosis?: {
+    title: string;
+    summary: string;
+    hints: string[];
+    canResetConfig: boolean;
+  };
+  rawError?: string;
+}
+
+export interface HerdrStatus {
+  connected: boolean;
+  installed: boolean;
+  daemon_running: boolean;
+  hc_path: string;
+  herdr_path: string;
+  skill_path: string;
+  version: string;
+  install_command: string;
+  install_url: string;
+  detail: string;
+}
+
+export interface HerdrPaneSummary {
+  id: string;
+  name: string;
+  address: string;
+  agent: string;
+  state: string;
+  cwd: string;
+  turn: string;
+  alive: boolean;
+}
+
+export interface HerdrPanesResponse {
+  connected: boolean;
+  daemon_running: boolean;
+  panes: HerdrPaneSummary[];
+  error?: string;
+}
+
+export type VoicePostAction = "fill" | "send";
+export type VoiceCapsuleAction = "chief_send" | "fill_main" | "copy";
+
+export interface VoicePresetInfo {
+  id: string;
+  label: string;
+  description: string;
+  base_url: string;
+  model: string;
+  requires_key: boolean;
+  env_var: string;
+  key_guide_url?: string;
+  match_hosts: string[];
+}
+
+export interface VoiceConfigPublic {
+  enabled: boolean;
+  preset: string;
+  base_url: string;
+  model: string;
+  has_api_key: boolean;
+  reuse_profile_key: boolean;
+  language: string;
+  polish_enabled: boolean;
+  post_action: VoicePostAction;
+  capsule_action: VoiceCapsuleAction;
+  key_source: string;
+  ready: boolean;
+}
+
+export interface VoiceSuggestion {
+  preset: string;
+  label: string;
+  profile_name: string;
+  base_url: string;
+  model: string;
+}
+
+export interface VoiceConfigResponse {
+  config: VoiceConfigPublic;
+  presets: VoicePresetInfo[];
+  ready: boolean;
+  key_source: string;
+  suggestion: VoiceSuggestion | null;
+}
+
+export interface VoiceTestResult {
+  ok: boolean;
+  code: string;
+  latency_ms: number;
+  message: string;
+  hint: string;
+}
+
+export interface VoiceTranscribeResult {
+  raw_text: string;
+  text: string;
+  polished: boolean;
+  duration_ms: number;
+  preset: string;
+  model: string;
+  key_source: string;
+  post_action: VoicePostAction;
+  capsule_action: VoiceCapsuleAction;
+}
+
 export interface DesktopBridge {
+  hasCustomTitleBar?: boolean;
   getConnection: () => Promise<ConnectionInfo>;
+  getBootState?: () => Promise<BootStatePayload>;
+  onBootState?: (cb: (state: BootStatePayload) => void) => () => void;
+  retryBackend?: () => Promise<{ ok: boolean }>;
+  resetCorruptConfig?: () => Promise<{ ok: boolean }>;
+  openDataDir?: () => Promise<{ ok: boolean; path: string }>;
+  openHerdrAttach?: (target: string, hcPath?: string) => Promise<{ ok: boolean; error?: string }>;
+  getAppSettings?: () => Promise<AppSystemSettings>;
+  setAppSettings?: (patch: {
+    openAtLogin?: boolean;
+    startMinimizedToTray?: boolean;
+  }) => Promise<AppSystemSettings>;
+  getWorkspaceInfo?: () => Promise<WorkspaceInfoResult>;
+  pickWorkspace?: () => Promise<WorkspacePickResult>;
+  switchWorkspace?: (workspacePath: string, createIfMissing?: boolean) => Promise<WorkspaceSwitchResult>;
   getSystemLocation?: () => Promise<SystemLocationResult>;
+  setTitleBarTheme?: (theme: "dark" | "light") => void;
   notify: (title: string, body: string, sessionId?: string) => void;
   onFocusSession?: (cb: (sessionId: string) => void) => () => void;
+  toggleVoiceCapsule?: () => Promise<{ active: boolean }>;
+  closeVoiceCapsule?: () => void;
+  setCapsuleRecordingState?: (recording: boolean) => void;
+  deliverVoiceCapsule?: (payload: { mode: string; text?: string }) => Promise<{ ok: boolean }>;
+  onCapsuleCommand?: (cb: (cmd: { action: string }) => void) => () => void;
+  onVoiceInsertText?: (cb: (text: string) => void) => () => void;
+  onOpenSettingsTab?: (cb: (tabId: string) => void) => () => void;
 }
 
 declare global {

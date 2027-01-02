@@ -207,3 +207,101 @@ async def test_bots_crud_avatar_home_and_model_profiles(
         # Can delete inactive profile
         del_inactive = await client.delete("/api/models/profiles/p_init", headers=auth)
         assert del_inactive.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_model_connection_test_endpoint(
+    tmp_path: Path,
+    agent_paths: AgentPaths,
+    make_runtime: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import personal_agent.server.routes_workspace as routes_ws
+
+    rt = make_runtime(cwd=tmp_path, paths=agent_paths, model="mock")
+    token = "test-conn-token"
+    app = create_server_app(rt, config=ServerConfig(token=token))
+    auth = {"Authorization": f"Bearer {token}"}
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://127.0.0.1:8765",
+    ) as client:
+        # 1. Invalid provider returns 400
+        bad = await client.post(
+            "/api/models/test",
+            headers=auth,
+            json={"provider": "unknown-vendor", "api_key": "sk-test"},
+        )
+        assert bad.status_code == 400
+
+        # 2. Missing API key on remote provider returns friendly missing_key result
+        missing = await client.post(
+            "/api/models/test",
+            headers=auth,
+            json={"provider": "deepseek", "base_url": "https://api.deepseek.com", "model": "deepseek-chat"},
+        )
+        assert missing.status_code == 200
+        assert missing.json()["ok"] is False
+        assert missing.json()["code"] == "missing_key"
+
+        # 3. Successful catalog fetch returns ok=True and model_matched=True
+        async def fake_ok(*args: Any, **kwargs: Any) -> dict[str, str]:
+            return {"deepseek-chat": "DeepSeek Chat"}
+
+        monkeypatch.setattr(routes_ws, "fetch_api_model_catalog", fake_ok)
+        ok_resp = await client.post(
+            "/api/models/test",
+            headers=auth,
+            json={
+                "provider": "deepseek",
+                "base_url": "https://api.deepseek.com",
+                "model": "deepseek-chat",
+                "api_key": "sk-valid",
+            },
+        )
+        assert ok_resp.status_code == 200
+        ok_data = ok_resp.json()
+        assert ok_data["ok"] is True
+        assert ok_data["model_count"] == 1
+        assert ok_data["model_matched"] is True
+
+        # 4. 401 HTTPStatusError maps to auth_error
+        async def fake_401(*args: Any, **kwargs: Any) -> dict[str, str]:
+            req = httpx.Request("GET", "https://api.deepseek.com/v1/models")
+            resp = httpx.Response(401, request=req, text='{"error":"invalid_api_key"}')
+            raise httpx.HTTPStatusError("401 Unauthorized", request=req, response=resp)
+
+        monkeypatch.setattr(routes_ws, "fetch_api_model_catalog", fake_401)
+        err_401 = await client.post(
+            "/api/models/test",
+            headers=auth,
+            json={
+                "provider": "deepseek",
+                "base_url": "https://api.deepseek.com",
+                "api_key": "sk-bad",
+            },
+        )
+        assert err_401.status_code == 200
+        assert err_401.json()["ok"] is False
+        assert err_401.json()["code"] == "auth_error"
+        assert err_401.json()["suggest_proxy_compat"] is False
+
+        # 5. ConnectTimeout maps to timeout with suggest_proxy_compat=True
+        async def fake_timeout(*args: Any, **kwargs: Any) -> dict[str, str]:
+            raise httpx.ConnectTimeout("timed out")
+
+        monkeypatch.setattr(routes_ws, "fetch_api_model_catalog", fake_timeout)
+        err_to = await client.post(
+            "/api/models/test",
+            headers=auth,
+            json={
+                "provider": "openai",
+                "base_url": "https://api.openai.com/v1",
+                "api_key": "sk-openai",
+            },
+        )
+        assert err_to.status_code == 200
+        assert err_to.json()["ok"] is False
+        assert err_to.json()["code"] == "timeout"
+        assert err_to.json()["suggest_proxy_compat"] is True

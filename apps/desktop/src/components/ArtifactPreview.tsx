@@ -417,7 +417,7 @@ export function ArtifactGallery({ conn, artifactIds, onQuoteImage }: ArtifactGal
           {readyImages.map((img) => (
             <div
               key={img.artifactId}
-              className="group relative overflow-hidden rounded-2xl border border-[#22303c] bg-[#0b121b] shadow-md transition hover:border-[#5288c1]/70"
+              className="group relative overflow-hidden rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-code-body)] shadow-[var(--shadow-card)] transition hover:border-[var(--accent-primary)]/60"
             >
               <button
                 type="button"
@@ -425,7 +425,7 @@ export function ArtifactGallery({ conn, artifactIds, onQuoteImage }: ArtifactGal
                   setLightboxId(img.artifactId);
                   setActualSize(false);
                 }}
-                className="flex w-full cursor-zoom-in items-center justify-center bg-[#0b121b] p-1 text-left"
+                className="flex w-full cursor-zoom-in items-center justify-center bg-[var(--bg-code-body)] p-1 text-left"
               >
                 {/* eslint-disable-next-line @next/next/no-img-element */}
                 <img
@@ -513,7 +513,7 @@ export function ArtifactGallery({ conn, artifactIds, onQuoteImage }: ArtifactGal
           return (
             <div
               key={it.artifactId}
-              className="flex h-28 w-full max-w-md animate-pulse items-center justify-center rounded-2xl border border-[#22303c] bg-[#131e2a]/80 text-xs text-[#6c7f92]"
+              className="flex h-28 w-full max-w-md animate-pulse items-center justify-center rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-input)] text-xs text-[var(--text-muted)]"
             >
               正在加载产物 {it.artifactId}...
             </div>
@@ -523,7 +523,7 @@ export function ArtifactGallery({ conn, artifactIds, onQuoteImage }: ArtifactGal
           return (
             <div
               key={it.artifactId}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1 text-xs text-amber-300"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1 text-xs text-amber-600 dark:text-amber-300"
             >
               <ShieldOff className="h-3.5 w-3.5" />
               <span>产物 {it.artifactId} 已主动撤销</span>
@@ -536,7 +536,7 @@ export function ArtifactGallery({ conn, artifactIds, onQuoteImage }: ArtifactGal
               key={it.artifactId}
               type="button"
               onClick={() => triggerDownload(it.objectUrl!, it.filename, it.contentType)}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-[#22303c] bg-[#131e2a] px-2.5 py-1.5 text-xs text-[#6ab2f2] transition hover:border-[#5288c1]/60 hover:bg-[#182533]"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-input)] px-2.5 py-1.5 text-xs text-[var(--accent-text)] transition hover:border-[var(--accent-primary)]/50 hover:bg-[var(--bg-surface-hover)]"
             >
               <FileText className="h-3.5 w-3.5" />
               <span>{it.filename}</span>

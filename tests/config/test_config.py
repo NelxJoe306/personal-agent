@@ -137,3 +137,60 @@ def test_magpie_and_openai_compatible_enable_image_input() -> None:
         )
         assert "image" in model.input
         assert "text" in model.input
+
+
+def test_deepseek_chat_and_unknown_catalog_models_build_valid_model_info() -> None:
+    from pi_python.models import ModelInfo
+    from pi_python.provider import ModelRequest
+    from pi_python.providers import DeepSeekProvider, OpenAICompletionsProvider
+
+    from personal_agent.config import build_provider_and_model
+
+    # deepseek-chat is not in pi_python's Responses API catalog -> routes via OpenAICompletionsProvider
+    chat_prov, chat_model = build_provider_and_model(
+        ModelProfile(
+            provider="deepseek",
+            model="deepseek-chat",
+            api_key="sk-test",
+            thinking_level="medium",
+            context_window=128_000,
+        )
+    )
+    assert isinstance(chat_prov, OpenAICompletionsProvider)
+    assert isinstance(chat_model, ModelInfo)
+    assert chat_model.id == "deepseek-chat"
+    assert chat_model.provider == "deepseek"
+    resolved_chat = chat_prov.model_info(
+        ModelRequest(model=chat_model.id, messages=[], model_info=chat_model)
+    )
+    assert resolved_chat.id == "deepseek-chat"
+
+    # deepseek-flash IS in pi_python's bundled catalog -> preserves DeepSeekProvider (Responses API)
+    flash_prov, flash_model = build_provider_and_model(
+        ModelProfile(
+            provider="deepseek",
+            model="deepseek-flash",
+            api_key="sk-test",
+            thinking_level="medium",
+        )
+    )
+    assert isinstance(flash_prov, DeepSeekProvider)
+    assert flash_model == "deepseek-flash"
+
+    # Unknown openai / anthropic model IDs return a valid ModelInfo accepted by model_info()
+    for prov_name, mdl_id in (
+        ("openai", "gpt-custom-future-model"),
+        ("anthropic", "claude-custom-future-model"),
+    ):
+        prov, mdl = build_provider_and_model(
+            ModelProfile(
+                provider=prov_name,
+                model=mdl_id,
+                api_key="sk-test",
+                context_window=128_000,
+            )
+        )
+        assert isinstance(mdl, ModelInfo)
+        resolved = prov.model_info(ModelRequest(model=mdl.id, messages=[], model_info=mdl))
+        assert resolved.id == mdl_id
+        assert resolved.provider == prov_name

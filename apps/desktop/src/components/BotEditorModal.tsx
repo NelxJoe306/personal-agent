@@ -81,6 +81,18 @@ export function BotEditorModal({
     }
   }, [open, bot]);
 
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [open, onClose]);
+
   if (!open) return null;
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -128,22 +140,22 @@ export function BotEditorModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-[var(--bg-overlay)] p-4 backdrop-blur-sm"
       onClick={onClose}
     >
       <form
         onSubmit={handleSubmit}
         onClick={(e) => e.stopPropagation()}
-        className="flex max-h-[88vh] w-full max-w-lg flex-col overflow-hidden rounded-2xl border border-[#22303c] bg-[#17212b] shadow-2xl"
+        className="pa-modal-enter flex max-h-[88vh] w-full max-w-lg flex-col overflow-hidden rounded-2xl border border-[var(--border-default)] bg-[var(--bg-surface)] shadow-[var(--shadow-popover)]"
       >
-        <div className="flex items-center justify-between border-b border-[#22303c] px-5 py-3.5">
-          <span className="text-sm font-semibold text-white">
+        <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-5 py-3.5">
+          <span className="text-sm font-semibold text-[var(--text-primary)]">
             {bot ? `编辑 Bot · ${bot.name}` : "新建 Bot"}
           </span>
           <button
             type="button"
             onClick={onClose}
-            className="rounded-lg p-1 text-[#8ea1b5] hover:bg-white/[0.06] hover:text-white"
+            className="rounded-lg p-1 text-[var(--text-muted)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
           >
             <X className="h-4 w-4" />
           </button>
@@ -151,13 +163,13 @@ export function BotEditorModal({
 
         <div className="flex-1 space-y-4 overflow-y-auto p-5 text-xs">
           {error && (
-            <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-rose-200">
+            <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-rose-600 dark:text-rose-200">
               {error}
             </div>
           )}
 
           {/* Avatar Live Preview + Shape + Color */}
-          <div className="flex items-center gap-4 rounded-2xl border border-[#22303c] bg-[#0e1621]/80 p-3.5">
+          <div className="flex items-center gap-4 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-input)] p-3.5">
             <BotAvatar
               conn={conn}
               shape={shape}
@@ -176,8 +188,8 @@ export function BotEditorModal({
                     onClick={() => setShape(s.id)}
                     className={`rounded-lg px-2 py-1 text-[11px] transition ${
                       shape === s.id
-                        ? "bg-[#2b5278] text-white"
-                        : "bg-[#17212b] text-[#8ea1b5] hover:text-white"
+                        ? "bg-[var(--accent-primary)] text-white"
+                        : "bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
                     }`}
                   >
                     {s.label}
@@ -191,7 +203,9 @@ export function BotEditorModal({
                     type="button"
                     onClick={() => setColor(c)}
                     className={`h-6 w-6 rounded-full transition ${
-                      color === c ? "ring-2 ring-white ring-offset-2 ring-offset-[#0e1621]" : ""
+                      color === c
+                        ? "ring-2 ring-[var(--accent-primary)] ring-offset-2 ring-offset-[var(--bg-input)]"
+                        : ""
                     }`}
                     style={{ backgroundColor: c }}
                   />
@@ -208,7 +222,7 @@ export function BotEditorModal({
                     <button
                       type="button"
                       onClick={() => fileRef.current?.click()}
-                      className="ml-auto inline-flex items-center gap-1 rounded-lg border border-[#22303c] bg-[#17212b] px-2 py-1 text-[11px] text-[#6ab2f2] hover:border-[#5288c1]/60"
+                      className="ml-auto inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 text-[11px] text-[var(--accent-text)] hover:border-[var(--accent-primary)]/60"
                     >
                       <Camera className="h-3 w-3" />
                       传图
@@ -221,31 +235,35 @@ export function BotEditorModal({
 
           <div className="grid grid-cols-2 gap-3">
             <div>
-              <label className="mb-1 block text-[#8ea1b5]">Bot 名称 *</label>
+              <label className="mb-1 block text-[var(--text-secondary)]">Bot 名称 *</label>
               <input
                 value={name}
                 onChange={(e) => setName(e.target.value)}
                 placeholder="如 Dede / 科研助手"
-                className="w-full rounded-xl border border-[#22303c] bg-[#0e1621] px-3 py-2 text-white outline-none focus:border-[#5288c1]"
+                className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-input)] px-3 py-2 text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
               />
             </div>
             <div>
-              <label className="mb-1 block text-[#8ea1b5]">一句话定位</label>
+              <label className="mb-1 block text-[var(--text-secondary)]">一句话定位</label>
               <input
                 value={tagline}
                 onChange={(e) => setTagline(e.target.value)}
                 placeholder="如 每日情报、论文阅读"
-                className="w-full rounded-xl border border-[#22303c] bg-[#0e1621] px-3 py-2 text-white outline-none focus:border-[#5288c1]"
+                className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-input)] px-3 py-2 text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
               />
             </div>
           </div>
 
           <div>
             <div className="mb-1 flex items-center justify-between">
-              <label className="block text-[#8ea1b5]">人设与专属指令（共享全局长期记忆）</label>
+              <label className="block text-[var(--text-secondary)]">
+                人设与专属指令（共享全局长期记忆）
+              </label>
               <span
                 className={`text-[11px] tabular-nums ${
-                  persona.length >= MAX_BOT_PERSONA_CHARS ? "text-amber-400" : "text-[#6c7f93]"
+                  persona.length >= MAX_BOT_PERSONA_CHARS
+                    ? "text-amber-500"
+                    : "text-[var(--text-muted)]"
                 }`}
               >
                 {persona.length} / {MAX_BOT_PERSONA_CHARS}
@@ -257,18 +275,19 @@ export function BotEditorModal({
               value={persona}
               onChange={(e) => setPersona(e.target.value)}
               placeholder="描述这个 Bot 的说话风格、擅长领域和工作习惯..."
-              className="w-full resize-y rounded-xl border border-[#22303c] bg-[#0e1621] px-3 py-2 text-white outline-none focus:border-[#5288c1]"
+              className="w-full resize-y rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-input)] px-3 py-2 text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
             />
           </div>
 
-          {/* Optional Bot-specific model */}
           <div className="grid grid-cols-2 gap-3">
             <div>
-              <label className="mb-1 block text-[#8ea1b5]">专属模型 Profile（可选）</label>
+              <label className="mb-1 block text-[var(--text-secondary)]">
+                专属模型 Profile（可选）
+              </label>
               <select
                 value={prefProfile}
                 onChange={(e) => setPrefProfile(e.target.value)}
-                className="w-full rounded-xl border border-[#22303c] bg-[#0e1621] px-3 py-2 text-white outline-none focus:border-[#5288c1]"
+                className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-input)] px-3 py-2 text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
               >
                 <option value="">跟随全局默认</option>
                 {Object.keys(models?.profiles || {}).map((p) => (
@@ -279,18 +298,20 @@ export function BotEditorModal({
               </select>
             </div>
             <div>
-              <label className="mb-1 block text-[#8ea1b5]">专属 Model ID（可选）</label>
+              <label className="mb-1 block text-[var(--text-secondary)]">
+                专属 Model ID（可选）
+              </label>
               <input
                 value={prefModel}
                 onChange={(e) => setPrefModel(e.target.value)}
                 placeholder="留空用 Profile 默认"
-                className="w-full rounded-xl border border-[#22303c] bg-[#0e1621] px-3 py-2 text-white outline-none focus:border-[#5288c1]"
+                className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-input)] px-3 py-2 text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
               />
             </div>
           </div>
 
           <div className="flex flex-wrap gap-4 pt-1">
-            <label className="inline-flex cursor-pointer items-center gap-2 text-slate-200">
+            <label className="inline-flex cursor-pointer items-center gap-2 text-[var(--text-primary)]">
               <input
                 type="checkbox"
                 checked={pinned}
@@ -299,7 +320,7 @@ export function BotEditorModal({
               />
               设为置顶主 Bot（左侧顶部大卡片）
             </label>
-            <label className="inline-flex cursor-pointer items-center gap-2 text-slate-200">
+            <label className="inline-flex cursor-pointer items-center gap-2 text-[var(--text-primary)]">
               <input
                 type="checkbox"
                 checked={receivesPush}
@@ -311,13 +332,13 @@ export function BotEditorModal({
           </div>
         </div>
 
-        <div className="flex items-center justify-between border-t border-[#22303c] px-5 py-3">
+        <div className="flex items-center justify-between border-t border-[var(--border-subtle)] px-5 py-3">
           <div className="flex items-center gap-2">
             {bot && onResetBot && (
               <button
                 type="button"
                 onClick={() => void onResetBot(bot.id).then(onClose)}
-                className="inline-flex items-center gap-1 rounded-lg border border-[#22303c] px-2.5 py-1.5 text-xs text-[#8ea1b5] hover:bg-white/[0.06] hover:text-white"
+                className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] px-2.5 py-1.5 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
                 title="清空当前对话记录（共享长期记忆不受影响）"
               >
                 <RotateCcw className="h-3.5 w-3.5" />
@@ -328,7 +349,7 @@ export function BotEditorModal({
               <button
                 type="button"
                 onClick={() => void onDeleteBot(bot.id).then(onClose)}
-                className="inline-flex items-center gap-1 rounded-lg border border-rose-500/30 px-2.5 py-1.5 text-xs text-rose-300 hover:bg-rose-500/15"
+                className="inline-flex items-center gap-1 rounded-lg border border-rose-500/30 px-2.5 py-1.5 text-xs text-rose-600 hover:bg-rose-500/12 dark:text-rose-300"
               >
                 <Trash2 className="h-3.5 w-3.5" />
                 删除
@@ -339,14 +360,14 @@ export function BotEditorModal({
             <button
               type="button"
               onClick={onClose}
-              className="rounded-xl px-3.5 py-1.5 text-xs text-[#8ea1b5] hover:bg-white/[0.06]"
+              className="rounded-xl px-3.5 py-1.5 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)]"
             >
               取消
             </button>
             <button
               type="submit"
               disabled={saving}
-              className="rounded-xl bg-[#2b5278] px-4 py-1.5 text-xs font-medium text-white hover:bg-[#386996] disabled:opacity-40"
+              className="rounded-xl bg-[var(--accent-primary)] px-4 py-1.5 text-xs font-medium text-white hover:bg-[var(--accent-primary-hover)] disabled:opacity-40"
             >
               {saving ? "保存中..." : "保存"}
             </button>

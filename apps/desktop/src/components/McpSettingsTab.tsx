@@ -35,6 +35,7 @@ import type {
   McpServerRecord,
   McpSnapshotResponse,
 } from "@/lib/types";
+import { HerdrSettingsCard } from "./HerdrSettingsCard";
 
 interface McpSettingsTabProps {
   conn: ConnectionInfo;
@@ -354,17 +355,17 @@ export function McpSettingsTab({ conn, busy, onError, onInfo }: McpSettingsTabPr
   return (
     <div className="space-y-4">
       {/* Top Security Note + Actions */}
-      <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#22303c] bg-[#0e1621]/90 px-3.5 py-2.5">
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-input)]/90 px-3.5 py-2.5">
         <div className="min-w-0">
-          <div className="flex items-center gap-1.5 font-semibold text-white">
+          <div className="flex items-center gap-1.5 font-semibold text-[var(--text-primary)]">
             <ShieldCheck className="h-3.5 w-3.5 text-emerald-400" />
             <span>
               已连接 {connectedCount}/{servers.length} 个 MCP · {totalTools} 个工具
             </span>
           </div>
-          <p className="mt-0.5 text-[11px] text-[#8ea1b5]">
-            密钥独立存于受权限保护的 <code className="text-[#9ec4e6]">mcp_secrets.json</code>
-            ，配置中使用 <code className="text-[#9ec4e6]">{"${secret:NAME}"}</code> 占位符，聊天与终端不可读取明文。
+          <p className="mt-0.5 text-[11px] text-[var(--text-secondary)]">
+            密钥独立存于受权限保护的 <code className="text-[var(--text-secondary)]">mcp_secrets.json</code>
+            ，配置中使用 <code className="text-[var(--text-secondary)]">{"${secret:NAME}"}</code> 占位符，聊天与终端不可读取明文。
           </p>
         </div>
         <div className="flex shrink-0 items-center gap-1.5">
@@ -372,7 +373,7 @@ export function McpSettingsTab({ conn, busy, onError, onInfo }: McpSettingsTabPr
             type="button"
             disabled={reloading || busy}
             onClick={() => void handleReload()}
-            className="inline-flex items-center gap-1 rounded-lg border border-[#22303c] bg-[#17212b] px-2.5 py-1.5 text-[11px] font-medium text-[#6ab2f2] hover:border-[#5288c1]/60 disabled:opacity-40"
+            className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[11px] font-medium text-[var(--accent-text)] hover:border-[var(--accent-primary)]/60 disabled:opacity-40"
           >
             <RefreshCw className={`h-3 w-3 ${reloading ? "animate-spin" : ""}`} />
             {reloading ? "重载中..." : "重载 MCP"}
@@ -399,7 +400,7 @@ export function McpSettingsTab({ conn, busy, onError, onInfo }: McpSettingsTabPr
                 setShowForm(true);
               }
             }}
-            className="inline-flex items-center gap-1 rounded-lg bg-[#2b5278] px-2.5 py-1.5 text-[11px] font-medium text-white hover:bg-[#386996]"
+            className="inline-flex items-center gap-1 rounded-lg bg-[var(--accent-primary)] px-2.5 py-1.5 text-[11px] font-medium text-white hover:bg-[var(--accent-primary-hover)]"
           >
             <Plus className="h-3.5 w-3.5" />
             添加 MCP
@@ -411,10 +412,10 @@ export function McpSettingsTab({ conn, busy, onError, onInfo }: McpSettingsTabPr
       {showForm && (
         <form
           onSubmit={handleSaveServer}
-          className="space-y-3 rounded-xl border border-[#5288c1]/50 bg-[#0e1621] p-3.5"
+          className="space-y-3 rounded-xl border border-[var(--accent-primary)]/50 bg-[var(--bg-input)] p-3.5"
         >
           <div className="flex items-center justify-between">
-            <span className="font-semibold text-white">
+            <span className="font-semibold text-[var(--text-primary)]">
               {editingName ? `编辑 MCP 服务：${editingName}` : "新增 MCP 连接器"}
             </span>
             <button
@@ -423,7 +424,7 @@ export function McpSettingsTab({ conn, busy, onError, onInfo }: McpSettingsTabPr
                 setShowForm(false);
                 setEditingName(null);
               }}
-              className="text-[11px] text-[#8ea1b5] hover:text-white"
+              className="text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
             >
               取消
             </button>
@@ -432,7 +433,7 @@ export function McpSettingsTab({ conn, busy, onError, onInfo }: McpSettingsTabPr
           {/* Preset Quick Fill (only when adding new) */}
           {!editingName && presets.length > 0 && (
             <div>
-              <div className="mb-1.5 text-[11px] text-[#8ea1b5]">常用模板一键填充</div>
+              <div className="mb-1.5 text-[11px] text-[var(--text-secondary)]">常用模板一键填充</div>
               <div className="flex flex-wrap gap-1.5">
                 {presets.map((preset) => (
                   <button
@@ -442,8 +443,8 @@ export function McpSettingsTab({ conn, busy, onError, onInfo }: McpSettingsTabPr
                     title={preset.description}
                     className={`rounded-lg border px-2.5 py-1 text-[11px] transition ${
                       formName === preset.name && formTransport === preset.transport
-                        ? "border-[#5288c1] bg-[#2b5278]/50 text-white"
-                        : "border-[#22303c] bg-[#17212b] text-slate-300 hover:border-[#354c61] hover:text-white"
+                        ? "border-[var(--accent-primary)] bg-[var(--accent-soft)] text-[var(--text-primary)]"
+                        : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
                     }`}
                   >
                     {preset.label}
@@ -456,33 +457,33 @@ export function McpSettingsTab({ conn, busy, onError, onInfo }: McpSettingsTabPr
           {/* Basic Metadata */}
           <div className="grid grid-cols-3 gap-2">
             <div>
-              <label className="mb-1 block text-[11px] text-[#8ea1b5]">服务名称</label>
+              <label className="mb-1 block text-[11px] text-[var(--text-secondary)]">服务名称</label>
               <input
                 value={formName}
                 disabled={Boolean(editingName)}
                 onChange={(e) => setFormName(e.target.value)}
                 placeholder="如 notion"
-                className="w-full rounded-lg border border-[#22303c] bg-[#17212b] px-2.5 py-1.5 text-xs text-white outline-none focus:border-[#5288c1] disabled:opacity-60"
+                className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)] disabled:opacity-60"
               />
             </div>
             <div>
-              <label className="mb-1 block text-[11px] text-[#8ea1b5]">传输方式</label>
+              <label className="mb-1 block text-[11px] text-[var(--text-secondary)]">传输方式</label>
               <select
                 value={formTransport}
                 onChange={(e) => setFormTransport(e.target.value as "stdio" | "http")}
-                className="w-full rounded-lg border border-[#22303c] bg-[#17212b] px-2.5 py-1.5 text-xs text-white outline-none focus:border-[#5288c1]"
+                className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
               >
                 <option value="stdio">Stdio（本地进程）</option>
                 <option value="http">HTTP（远程地址）</option>
               </select>
             </div>
             <div>
-              <label className="mb-1 block text-[11px] text-[#8ea1b5]">工具前缀</label>
+              <label className="mb-1 block text-[11px] text-[var(--text-secondary)]">工具前缀</label>
               <input
                 value={formPrefix}
                 onChange={(e) => setFormPrefix(e.target.value)}
                 placeholder={formName || "prefix"}
-                className="w-full rounded-lg border border-[#22303c] bg-[#17212b] px-2.5 py-1.5 text-xs text-white outline-none focus:border-[#5288c1]"
+                className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
               />
             </div>
           </div>
@@ -491,26 +492,26 @@ export function McpSettingsTab({ conn, busy, onError, onInfo }: McpSettingsTabPr
             <>
               <div className="grid grid-cols-2 gap-2">
                 <div>
-                  <label className="mb-1 block text-[11px] text-[#8ea1b5]">启动命令</label>
+                  <label className="mb-1 block text-[11px] text-[var(--text-secondary)]">启动命令</label>
                   <input
                     value={formCommand}
                     onChange={(e) => setFormCommand(e.target.value)}
                     placeholder="npx / uvx / python / node"
-                    className="w-full rounded-lg border border-[#22303c] bg-[#17212b] px-2.5 py-1.5 font-mono text-xs text-white outline-none focus:border-[#5288c1]"
+                    className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 font-mono text-xs text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
                   />
                 </div>
                 <div>
-                  <label className="mb-1 block text-[11px] text-[#8ea1b5]">工作目录（可选）</label>
+                  <label className="mb-1 block text-[11px] text-[var(--text-secondary)]">工作目录（可选）</label>
                   <input
                     value={formCwd}
                     onChange={(e) => setFormCwd(e.target.value)}
                     placeholder="默认继承当前工作区"
-                    className="w-full rounded-lg border border-[#22303c] bg-[#17212b] px-2.5 py-1.5 text-xs text-white outline-none focus:border-[#5288c1]"
+                    className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
                   />
                 </div>
               </div>
               <div>
-                <label className="mb-1 block text-[11px] text-[#8ea1b5]">
+                <label className="mb-1 block text-[11px] text-[var(--text-secondary)]">
                   命令参数（每行一个参数，避免空格转义歧义）
                 </label>
                 <textarea
@@ -518,18 +519,18 @@ export function McpSettingsTab({ conn, busy, onError, onInfo }: McpSettingsTabPr
                   value={formArgsText}
                   onChange={(e) => setFormArgsText(e.target.value)}
                   placeholder={"-y\n@notionhq/notion-mcp-server"}
-                  className="w-full rounded-lg border border-[#22303c] bg-[#17212b] px-2.5 py-1.5 font-mono text-xs text-white outline-none focus:border-[#5288c1]"
+                  className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 font-mono text-xs text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
                 />
               </div>
             </>
           ) : (
             <div>
-              <label className="mb-1 block text-[11px] text-[#8ea1b5]">远程 MCP URL</label>
+              <label className="mb-1 block text-[11px] text-[var(--text-secondary)]">远程 MCP URL</label>
               <input
                 value={formUrl}
                 onChange={(e) => setFormUrl(e.target.value)}
                 placeholder="https://example.com/mcp"
-                className="w-full rounded-lg border border-[#22303c] bg-[#17212b] px-2.5 py-1.5 font-mono text-xs text-white outline-none focus:border-[#5288c1]"
+                className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 font-mono text-xs text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
               />
             </div>
           )}
@@ -537,7 +538,7 @@ export function McpSettingsTab({ conn, busy, onError, onInfo }: McpSettingsTabPr
           {/* Env / Headers Key-Value Editor */}
           <div>
             <div className="mb-1 flex items-center justify-between">
-              <span className="text-[11px] text-[#8ea1b5]">
+              <span className="text-[11px] text-[var(--text-secondary)]">
                 {formTransport === "stdio"
                   ? "环境变量（敏感值请写 ${secret:NAME}）"
                   : "HTTP Headers（敏感值请写 Bearer ${secret:NAME}）"}
@@ -552,14 +553,14 @@ export function McpSettingsTab({ conn, busy, onError, onInfo }: McpSettingsTabPr
                       : { key: "Authorization", value: "Bearer ${secret:MY_API_TOKEN}" },
                   ])
                 }
-                className="inline-flex items-center gap-0.5 text-[11px] text-[#6ab2f2] hover:text-white"
+                className="inline-flex items-center gap-0.5 text-[11px] text-[var(--accent-text)] hover:text-[var(--text-primary)]"
               >
                 <Plus className="h-3 w-3" />
                 添加一项
               </button>
             </div>
             {activeRows.length === 0 ? (
-              <div className="rounded-lg border border-dashed border-[#22303c] px-2.5 py-2 text-[11px] text-[#6c7f92]">
+              <div className="rounded-lg border border-dashed border-[var(--border-subtle)] px-2.5 py-2 text-[11px] text-[var(--text-muted)]">
                 暂无{formTransport === "stdio" ? "环境变量" : "请求头"}；需要 Token 时点右上角「添加一项」。
               </div>
             ) : (
@@ -570,18 +571,18 @@ export function McpSettingsTab({ conn, busy, onError, onInfo }: McpSettingsTabPr
                       value={row.key}
                       onChange={(e) => updateKvRow(setActiveRows, idx, "key", e.target.value)}
                       placeholder={formTransport === "stdio" ? "NOTION_TOKEN" : "Authorization"}
-                      className="w-40 rounded-lg border border-[#22303c] bg-[#17212b] px-2 py-1.5 font-mono text-[11px] text-white outline-none focus:border-[#5288c1]"
+                      className="w-40 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1.5 font-mono text-[11px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
                     />
                     <input
                       value={row.value}
                       onChange={(e) => updateKvRow(setActiveRows, idx, "value", e.target.value)}
                       placeholder="${secret:NOTION_TOKEN}"
-                      className="min-w-0 flex-1 rounded-lg border border-[#22303c] bg-[#17212b] px-2 py-1.5 font-mono text-[11px] text-white outline-none focus:border-[#5288c1]"
+                      className="min-w-0 flex-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1.5 font-mono text-[11px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
                     />
                     <button
                       type="button"
                       onClick={() => removeKvRow(setActiveRows, idx)}
-                      className="rounded-lg p-1.5 text-[#6c7f92] hover:bg-rose-500/15 hover:text-rose-300"
+                      className="rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-rose-500/15 hover:text-rose-300"
                       title="删除此项"
                     >
                       <Trash2 className="h-3.5 w-3.5" />
@@ -605,7 +606,7 @@ export function McpSettingsTab({ conn, busy, onError, onInfo }: McpSettingsTabPr
                 return (
                   <div key={secName}>
                     <div className="mb-1 flex items-center justify-between text-[11px]">
-                      <span className="font-mono font-medium text-white">
+                      <span className="font-mono font-medium text-[var(--text-primary)]">
                         {meta ? `${meta.label} (${secName})` : secName}
                       </span>
                       <span
@@ -630,10 +631,10 @@ export function McpSettingsTab({ conn, busy, onError, onInfo }: McpSettingsTabPr
                           ? "如需更新请粘贴新密钥，否则留空"
                           : meta?.placeholder || `粘贴 ${secName} 的密钥值`
                       }
-                      className="w-full rounded-lg border border-[#22303c] bg-[#17212b] px-2.5 py-1.5 font-mono text-xs text-white outline-none focus:border-emerald-400"
+                      className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 font-mono text-xs text-[var(--text-primary)] outline-none focus:border-emerald-500"
                     />
                     {meta?.hint && (
-                      <p className="mt-1 text-[11px] text-[#8ea1b5]">{meta.hint}</p>
+                      <p className="mt-1 text-[11px] text-[var(--text-secondary)]">{meta.hint}</p>
                     )}
                   </div>
                 );
@@ -642,19 +643,19 @@ export function McpSettingsTab({ conn, busy, onError, onInfo }: McpSettingsTabPr
           )}
 
           <div className="flex items-center justify-between pt-1">
-            <label className="inline-flex cursor-pointer items-center gap-2 text-[11px] text-slate-300">
+            <label className="inline-flex cursor-pointer items-center gap-2 text-[11px] text-[var(--text-secondary)]">
               <input
                 type="checkbox"
                 checked={formEnabled}
                 onChange={(e) => setFormEnabled(e.target.checked)}
-                className="rounded border-[#22303c] bg-[#17212b]"
+                className="rounded border-[var(--border-subtle)] bg-[var(--bg-surface)]"
               />
               <span>启用此 MCP 服务</span>
             </label>
             <button
               type="submit"
               disabled={saving}
-              className="inline-flex items-center gap-1.5 rounded-xl bg-[#2b5278] px-4 py-1.5 text-xs font-medium text-white hover:bg-[#386996] disabled:opacity-40"
+              className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--accent-primary)] px-4 py-1.5 text-xs font-medium text-white hover:bg-[var(--accent-primary-hover)] disabled:opacity-40"
             >
               <Check className="h-3.5 w-3.5" />
               {saving ? "保存并连接中..." : "保存并热重载"}
@@ -665,16 +666,16 @@ export function McpSettingsTab({ conn, busy, onError, onInfo }: McpSettingsTabPr
 
       {/* Configured MCP Servers List */}
       <div>
-        <div className="mb-2 font-semibold text-white">已配置的 MCP 连接器</div>
+        <div className="mb-2 font-semibold text-[var(--text-primary)]">已配置的 MCP 连接器</div>
         {loading && !snapshot ? (
-          <div className="rounded-xl border border-[#22303c] bg-[#0e1621] px-3.5 py-4 text-center text-[#8ea1b5]">
+          <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-input)] px-3.5 py-4 text-center text-[var(--text-secondary)]">
             加载 MCP 配置中...
           </div>
         ) : servers.length === 0 ? (
-          <div className="rounded-xl border border-dashed border-[#22303c] bg-[#0e1621]/60 px-4 py-5 text-center text-[#8ea1b5]">
-            <Plug className="mx-auto mb-1.5 h-5 w-5 text-[#6c7f92]" />
+          <div className="rounded-xl border border-dashed border-[var(--border-subtle)] bg-[var(--bg-input)]/60 px-4 py-5 text-center text-[var(--text-secondary)]">
+            <Plug className="mx-auto mb-1.5 h-5 w-5 text-[var(--text-muted)]" />
             <div>还没有配置任何 MCP 连接器</div>
-            <div className="mt-1 text-[11px] text-[#6c7f92]">
+            <div className="mt-1 text-[11px] text-[var(--text-muted)]">
               点右上角「添加 MCP」可一键接入 Notion、GitHub 或任意自定义 MCP 服务。
             </div>
           </div>
@@ -687,7 +688,7 @@ export function McpSettingsTab({ conn, busy, onError, onInfo }: McpSettingsTabPr
                   ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/30"
                   : srv.state === "error"
                     ? "bg-rose-500/15 text-rose-300 border-rose-500/30"
-                    : "bg-white/[0.06] text-[#8ea1b5] border-[#22303c]";
+                    : "bg-[var(--bg-badge-subtle)] text-[var(--text-secondary)] border-[var(--border-subtle)]";
               const stateLabel =
                 srv.state === "connected"
                   ? `已连接 · ${srv.tool_names.length} 工具`
@@ -700,20 +701,20 @@ export function McpSettingsTab({ conn, busy, onError, onInfo }: McpSettingsTabPr
               return (
                 <div
                   key={srv.name}
-                  className="rounded-xl border border-[#22303c] bg-[#0e1621] p-3"
+                  className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-input)] p-3"
                 >
                   <div className="flex items-start justify-between gap-2">
                     <div className="min-w-0 flex-1">
                       <div className="flex flex-wrap items-center gap-1.5">
-                        <span className="font-semibold text-white">{srv.name}</span>
-                        <span className="rounded bg-white/[0.06] px-1.5 py-0.5 font-mono text-[10px] text-[#8ea1b5]">
+                        <span className="font-semibold text-[var(--text-primary)]">{srv.name}</span>
+                        <span className="rounded bg-[var(--bg-badge-subtle)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-secondary)]">
                           {srv.transport}
                         </span>
                         <span className={`rounded border px-1.5 py-0.5 text-[10px] ${badgeStyle}`}>
                           {stateLabel}
                         </span>
                       </div>
-                      <div className="mt-1 truncate font-mono text-[11px] text-[#8ea1b5]">
+                      <div className="mt-1 truncate font-mono text-[11px] text-[var(--text-secondary)]">
                         {srv.transport === "stdio"
                           ? `${srv.command} ${srv.args.join(" ")}`.trim()
                           : srv.url}
@@ -759,7 +760,7 @@ export function McpSettingsTab({ conn, busy, onError, onInfo }: McpSettingsTabPr
                             onClick={() =>
                               setExpandedTools((prev) => ({ ...prev, [srv.name]: !prev[srv.name] }))
                             }
-                            className="inline-flex items-center gap-1 text-[11px] text-[#6ab2f2] hover:text-white"
+                            className="inline-flex items-center gap-1 text-[11px] text-[var(--accent-text)] hover:text-[var(--text-primary)]"
                           >
                             {isExpanded ? (
                               <ChevronDown className="h-3 w-3" />
@@ -773,7 +774,7 @@ export function McpSettingsTab({ conn, busy, onError, onInfo }: McpSettingsTabPr
                               {srv.tool_names.map((tName) => (
                                 <span
                                   key={tName}
-                                  className="rounded bg-[#17212b] px-1.5 py-0.5 font-mono text-[10px] text-slate-300"
+                                  className="rounded bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-secondary)]"
                                 >
                                   {tName}
                                 </span>
@@ -789,14 +790,14 @@ export function McpSettingsTab({ conn, busy, onError, onInfo }: McpSettingsTabPr
                         type="button"
                         disabled={saving}
                         onClick={() => void handleToggleEnabled(srv)}
-                        className="rounded-lg border border-[#22303c] px-2 py-1 text-[11px] text-[#8ea1b5] hover:bg-white/[0.06] hover:text-white disabled:opacity-40"
+                        className="rounded-lg border border-[var(--border-subtle)] px-2 py-1 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-badge-subtle)] hover:text-[var(--text-primary)] disabled:opacity-40"
                       >
                         {srv.enabled ? "禁用" : "启用"}
                       </button>
                       <button
                         type="button"
                         onClick={() => openEditServer(srv)}
-                        className="rounded-lg p-1.5 text-[#8ea1b5] hover:bg-white/[0.06] hover:text-white"
+                        className="rounded-lg p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-badge-subtle)] hover:text-[var(--text-primary)]"
                         title="编辑配置"
                       >
                         <Pencil className="h-3.5 w-3.5" />
@@ -805,7 +806,7 @@ export function McpSettingsTab({ conn, busy, onError, onInfo }: McpSettingsTabPr
                         type="button"
                         disabled={saving}
                         onClick={() => void handleDeleteServer(srv.name)}
-                        className="rounded-lg p-1.5 text-[#6c7f92] hover:bg-rose-500/15 hover:text-rose-300 disabled:opacity-40"
+                        className="rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-rose-500/15 hover:text-rose-300 disabled:opacity-40"
                         title="删除此 MCP"
                       >
                         <Trash2 className="h-3.5 w-3.5" />
@@ -820,13 +821,13 @@ export function McpSettingsTab({ conn, busy, onError, onInfo }: McpSettingsTabPr
       </div>
 
       {/* Standalone Secret Vault Section */}
-      <div className="rounded-xl border border-[#22303c] bg-[#0e1621]/80 p-3.5">
+      <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-input)]/80 p-3.5">
         <div className="mb-2 flex items-center justify-between">
-          <span className="inline-flex items-center gap-1.5 font-semibold text-white">
+          <span className="inline-flex items-center gap-1.5 font-semibold text-[var(--text-primary)]">
             <KeyRound className="h-3.5 w-3.5 text-emerald-400" />
             <span>MCP 独立密钥库（mcp_secrets.json）</span>
           </span>
-          <span className="text-[10px] text-[#6c7f92]">只展示键名，永不回显明文</span>
+          <span className="text-[10px] text-[var(--text-muted)]">只展示键名，永不回显明文</span>
         </div>
 
         {(snapshot?.secrets || []).length > 0 ? (
@@ -834,7 +835,7 @@ export function McpSettingsTab({ conn, busy, onError, onInfo }: McpSettingsTabPr
             {(snapshot?.secrets || []).map((sec) => (
               <div
                 key={sec.name}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-[#22303c] bg-[#17212b] px-2.5 py-1 font-mono text-[11px] text-emerald-200"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 font-mono text-[11px] text-emerald-200"
               >
                 <span>{sec.name}</span>
                 <button
@@ -843,7 +844,7 @@ export function McpSettingsTab({ conn, busy, onError, onInfo }: McpSettingsTabPr
                     setVaultName(sec.name);
                     setVaultValue("");
                   }}
-                  className="text-[10px] text-[#6ab2f2] hover:text-white"
+                  className="text-[10px] text-[var(--accent-text)] hover:text-[var(--text-primary)]"
                   title="轮换更新密钥"
                 >
                   更新
@@ -852,7 +853,7 @@ export function McpSettingsTab({ conn, busy, onError, onInfo }: McpSettingsTabPr
                   type="button"
                   disabled={savingSecret}
                   onClick={() => void handleDeleteVaultSecret(sec.name)}
-                  className="text-[#6c7f92] hover:text-rose-300"
+                  className="text-[var(--text-muted)] hover:text-rose-300"
                   title="删除密钥"
                 >
                   <Trash2 className="h-3 w-3" />
@@ -861,7 +862,7 @@ export function McpSettingsTab({ conn, busy, onError, onInfo }: McpSettingsTabPr
             ))}
           </div>
         ) : (
-          <div className="mb-3 text-[11px] text-[#6c7f92]">尚未保存独立密钥。</div>
+          <div className="mb-3 text-[11px] text-[var(--text-muted)]">尚未保存独立密钥。</div>
         )}
 
         <form onSubmit={handleSaveVaultSecret} className="flex flex-wrap items-center gap-2">
@@ -869,7 +870,7 @@ export function McpSettingsTab({ conn, busy, onError, onInfo }: McpSettingsTabPr
             value={vaultName}
             onChange={(e) => setVaultName(e.target.value)}
             placeholder="密钥名（如 NOTION_TOKEN）"
-            className="w-44 rounded-lg border border-[#22303c] bg-[#17212b] px-2.5 py-1.5 font-mono text-[11px] text-white outline-none focus:border-[#5288c1]"
+            className="w-44 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 font-mono text-[11px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
           />
           <input
             type="password"
@@ -877,17 +878,20 @@ export function McpSettingsTab({ conn, busy, onError, onInfo }: McpSettingsTabPr
             value={vaultValue}
             onChange={(e) => setVaultValue(e.target.value)}
             placeholder="粘贴密钥明文（受限权限文件落盘）"
-            className="min-w-[160px] flex-1 rounded-lg border border-[#22303c] bg-[#17212b] px-2.5 py-1.5 font-mono text-[11px] text-white outline-none focus:border-[#5288c1]"
+            className="min-w-[160px] flex-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 font-mono text-[11px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
           />
           <button
             type="submit"
             disabled={savingSecret}
-            className="rounded-lg bg-[#2b5278] px-3 py-1.5 text-[11px] font-medium text-white hover:bg-[#386996] disabled:opacity-40"
+            className="rounded-lg bg-[var(--accent-primary)] px-3 py-1.5 text-[11px] font-medium text-white hover:bg-[var(--accent-primary-hover)] disabled:opacity-40"
           >
             {savingSecret ? "保存中..." : "存入密钥"}
           </button>
         </form>
       </div>
+
+      {/* Optional advanced plugin: silent single-row banner when not installed */}
+      <HerdrSettingsCard conn={conn} onError={onError} onInfo={onInfo} />
     </div>
   );
 }

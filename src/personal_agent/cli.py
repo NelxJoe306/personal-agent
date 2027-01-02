@@ -41,7 +41,6 @@ from .sandbox import (
 )
 from .server import ServerConfig, generate_server_token, run_server, validate_loopback_host
 from .storage.blobs import LocalBlobStore
-from .tui import PersonalAgentApp
 
 _VALID_ROLES: frozenset[str] = frozenset({"interactive", "chief_router", "coding_worker", "verifier", "router"})
 
@@ -344,6 +343,9 @@ def _cmd_tui(
     except (KeyError, ValueError, PermissionError, FileNotFoundError) as exc:
         typer.echo(f"错误：{exc}", err=True)
         raise typer.Exit(code=1)
+    # Lazy-import Textual TUI so desktop `--serve` startups and frozen builds avoid loading it.
+    from .tui import PersonalAgentApp
+
     PersonalAgentApp(runtime).run()
 
 
